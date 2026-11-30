@@ -1,374 +1,171 @@
 ---
-title: "Biological modeling framework"
+title: "From a cell event to a learned response"
 ---
 
-Cellerator is a general machine-learning and computational framework organized
-around the computational structure of biological systems. It provides
-native numerical machinery, specialized operations, and model interfaces that
-can express biological structure directly. Its work includes sparse relations,
-state-dependent interactions, event-driven updates, and layouts organized for
-the geometry and dependencies of the modeled system.
+Consider two cells with the same trainable parameters. Each has its own
+regulatory state and history. A time-stamped event changes regulator $R$ in
+the first cell. What can that change affect, and how much computation does the
+model need to determine its next response?
 
-Cellerator is not defined by a tensor library or a particular cell ontology.
-State may be dense, sparse, ragged, relational, event based, latent, externally
-owned, or composed from several representations. Native CPU/GPU facilities and
-specialized kernels are first-class parts of the framework. PyTorch is a useful
-optional route for learned modules, autograd, and ecosystem composition; it does
-not define the scope of Cellerator.
-
-## A modeling vocabulary
-
-Biological models learn representations, relationships, and behavior through
-different computational formulations. The [neural foundation](nn_foundation.qmd)
-composes feature identities, contextual interactions, histories, and auxiliary
-readouts with ordinary trainable modules. Persistent state and explicit
-transitions are useful capabilities for models that need them. The following
-questions describe that dynamical vocabulary, rather than a universal schema:
-
-| Concept | Modeling question |
-|---|---|
-| State | What information does this model retain about the system now? |
-| Dynamics | Which deterministic, stochastic, learned, or event-driven changes can occur? |
-| Context | Which external signals, selected history, neighbors, or interventions affect an update? |
-| Observation | How does modeled state produce a measurement or derived output? |
-| Interaction | Which entities may jointly affect another state, and when is that relation active? |
-| Trajectory | What sequence of states, events, and branches follows, or remains possible? |
-
-The Python `cellerator.modeling` entry point provides a general `Cell` information
-handle, with optional program binding and prediction, and explicit
-`DynamicalModel`, `DynamicalCell`, `StepContext`, `StepResult`, `Experiment`, and
-`simulate` capabilities. Dynamical models carry reusable behavior and shared
-parameters; dynamical cell instances carry separate state and time.
-`Experiment` advances a dynamical
-cell in place through requested observation
-times, samples model observations, and records state snapshots and emitted
-events. Its input schedule can change at absolute times or be computed from
-time and state. Snapshot copying is an explicit policy for nonstandard state
-types.
-
-```python
-from cellerator.events import Event
-from cellerator.modeling import DynamicalCell, DynamicalModel, StepResult, simulate
-
-def update(state, context):
-    expression = state["expression"] + context.dt * context.inputs["production"]
-    event = Event("transcription", time=context.time + context.dt,
-                  target="gene-a", payload=expression)
-    return StepResult({"expression": expression}, events=(event,))
-
-model = DynamicalModel(update, observation=lambda state, context: state["expression"])
-cell = DynamicalCell(model, {"expression": 0.0}, id="cell-17")
-result = simulate(cell, times=(1.0, 2.0),
-                  input_schedule={0.0: {"production": 1.0},
-                                  1.0: {"production": 0.25}})
-```
-
-The runnable [trajectory experiment example](../examples/framework/trajectory_experiment.py)
-adds shared parameters, smaller integration steps, and printed observations.
-`ExperimentResult` exposes requested times, observations, an event-bearing
-trajectory, the complete emitted event list, final state and time, and the
-advanced cell. See the [framework examples index](../examples/framework/README.md)
-for runnable sparse, stochastic, spatial, reaction, population, and learned
-model examples.
-
-For NumPy or Torch vectors, a model can use ordinary numeric operations. A
-structured state can provide its own algebra or update operation. Stochastic
-rules can use the supplied random source; event driven rules can return events
-and effects with the resulting state. The state owner decides which information
-is retained and how changes are represented.
-
-## State, change, and history
-
-An event stream can act as an operational representation of change: an event
-occurs, the model applies its meaning to state, and subsequent updates depend
-on state and selected context. Cellerator's event tokenizer preserves caller
-identities, event order, repeats, and attributes. It does not decide which
-biological events occurred or what an event means. A stream of events and a
-persistent gene-addressed state can therefore be alternative or complementary
-modeling choices.
-
-`cellerator.state` provides named structured state, identity keyed sparse
-state, logical/physical layout mappings, ragged segments, state references,
-and shallow snapshots with separate structure/value generations.
-`SoAStateStore` is an optional NumPy reference store for populations with
-named per-entity fields and independently evolving records. Stable logical
-handles survive capacity growth and row compaction; incarnation numbers make a
-handle stale after an identity is removed and later inserted again. Physical
-row indices are explicitly ephemeral. The store is not substituted for
-caller-owned tensor or custom state.
-It also provides explicitly opt-in state quantization for callers who want a
-packed representation for numerical state values. `quantize_state` is a NumPy
-reference implementation supporting 1, 2, 4, and 8 bits: 1-bit binary
-thresholding, uniform quantization, or caller-supplied per-feature codebooks.
-The final axis carries feature identities, which remain attached to the packed
-state and govern ordering on decode or sparse feature updates. Quantization
-reports reconstruction error and packed size; its diagnostics are marked stale
-after incremental updates. It never happens implicitly. This operation
-quantizes modeled state values, not learned model weights.
-
-`QuantizationProfile` reuses feature-specific codebooks and calibration
-metadata across encoded states. Profiles can be calibrated from supplied
-samples using quantile or Lloyd methods, or constructed from caller-supplied
-per-feature codebooks. Namespace, species, measurement, transform, and version
-metadata contribute to the profile's compatibility identity; this records the
-chosen assay and transform, not a universal gene threshold. A full-shape
-`exact_mask` lets a model preserve state-dependent important values as exact
-overrides while quantizing the rest. Codebooks are shared across encoded
-payloads in memory.
-
-```python
-from cellerator.state import QuantizationProfile
-
-profile = QuantizationProfile.calibrate(
-    calibration_values, gene_ids,
-    namespace="gene", species="species-x",
-    measurement_id="rna-counts-v1", transform_id="log1p",
-    method="quantile", levels=16, bits=4,
-)
-encoded = profile.encode(cell_values, exact_mask=importance_mask)
-restored = encoded.dequantize(feature_ids=gene_ids)
-```
-
-Here `importance_mask` has the same shape as the values and marks entries the
-caller wants stored as overrides; it can vary by cell and update. The model
-defines that importance rule and its precision needs. `storage_bytes_for`
-estimates packed state arrays, shared codebooks, and a caller-supplied exact
-override budget, excluding Python object and identity metadata. Profiles can
-be saved and loaded without Python object deserialization; built-in string,
-integer, `None`, and tuple identities round-trip directly, while custom
-identity types need paired encoder/decoder functions.
-
-```python
-from cellerator.state import quantize_state
-
-packed = quantize_state(
-    state_values, bits=4, feature_ids=gene_ids,
-    value_range=(per_gene_min, per_gene_max),
-)
-state_values = packed.dequantize(feature_ids=gene_ids)
-packed = packed.update_at("gene-a", updated_value, leading_index=(cell_index,))
-```
-
-`cellerator.events` provides caller-defined events, histories, trajectories,
-explicit history ejection, and branching lineage records. Copying snapshots or
-branching state requires an explicit policy because state representations have
-different ownership and copy semantics.
-
-Context ejection and execution suspension answer different questions. Removing
-an old event from a model's active context does not automatically erase effects
-already incorporated into persistent state. Suspending a cell's computation
-retains its logical state while the containing system decides when to resume
-it. Model rules determine whether biological state changes over elapsed time.
-Neither operation alone implies that a cell has reached a stable biological
-state.
-
-## Relations and dynamics
-
-`cellerator.interactions` represents ordered directed, bipartite, and
-multi-input relations without dense all-pairs storage. It distinguishes
-structurally possible interactions from state-gated active work, builds a
-sparse worklist, evaluates joint participant callbacks against a shared
-snapshot, and requires an explicit output reduction policy.
-
-For cached pure callbacks, the native
-[incremental interaction engine](incremental_cellular.qmd) separately tracks
-declared source dependencies and marks affected relations dirty after source
-updates. Its CUDA changed-source frontier passed focused V100 numerical checks;
-see the [validation report](../planning/v100-framework-2026-10-29/REPORT.md).
-Invalidation and eligibility are distinct: a dirty relation excluded from the
-current eligibility worklist remains dirty until selected.
-
-`cellerator.spatial.SpatialIndex` is an incremental uniform-grid neighbor
-index for arbitrary stable identities in one to three Euclidean dimensions.
-Queries exact-filter nearby occupied bins without building an all-pairs
-distance matrix. The index can materialize a snapshot interaction graph and
-includes a reference scalar graph-diffusion step. Rebuild a graph after moving
-entities; the diffusion helper is not a continuous-space solver and does not
-guarantee stability for a chosen time step.
-
-The separate [cell/environment exchange operator](cellular_coupling.qmd)
-models sparse weighted transfer between arbitrary cell identities and finite
-compartments, with explicit amount and volume semantics and a conservation
-ledger. It is a host reference operator; composing it with graph diffusion
-requires the caller to choose a splitting order and timestep.
-
-`cellerator.dynamics` contains discrete updates, Euler and Runge-Kutta reference
-integrators, explicit state algebra hooks, event composition, and stochastic
-jump channels. These mechanisms supply executable mathematical forms while
-leaving units, state meaning, event semantics, and model validity to the
-scientific model.
-
-As one concrete model family, the host
-[reaction-network implementation](reaction_networks.qmd) keeps species counts
-and identities separate from observations, uses sparse stoichiometric updates
-and dependency-aware hazard refresh, and offers stochastic event simulation.
-Rates, units, and measurement assumptions remain the model author's choices.
-The native CUDA extension applies supplied sparse events to many private count
-states sharing one reaction bank and can emit changed-source records for a
-separate incremental frontier. It does not evaluate propensities, sample
-events, or run GPU SSA. Its supplied-event application kernel passed focused
-V100 numerical checks, with scope and tested cases in the
-[validation report](../planning/v100-framework-2026-10-29/REPORT.md). Thus
-discrete reaction state can compose with learned or spatial components through
-explicit observations and events without requiring them to share a numeric
-state representation.
-
-The experimental `cellerator.experimental.accessibility` package adds compact
-caller-defined open/closed rules with required or forbidden inputs. An
-`AccessibilityState` can gate an `InteractionGraph`, record state provenance,
-and fork into independent eligibility states while sharing rule structure.
-It supplies conditional eligibility machinery; users still define what each
-input or rule means biologically.
-
-The native [worklist regulatory gate](framework_regulatory_gates.qmd) evaluates
-caller-authored required/forbidden-input and accessibility programs for sparse
-`(instance, rule)` occurrences. It can consume ordinals from an explicit
-frontier-to-rule mapping but does not infer biological bits, update model
-state, or synchronize its device projection. Its occurrence and bitplane CUDA
-paths passed focused V100 checks; see the
-[validation report](../planning/v100-framework-2026-10-29/REPORT.md).
-
-`cellerator.inference` offers reusable observation and trajectory operations
-for explicit candidate models and supplied event hypotheses. These tools
-support model comparison and reconstruction tasks; they do not infer a unique
-biological mechanism by construction.
+This example combines a model of eligibility, an illustrative joint interaction,
+and a bounded operation that Cellerator already runs. The model author chooses
+what the events, regulators and participants mean. Cellerator provides identities,
+dependency indexes, numerical laws and execution contracts that can be reused
+across models. The general design applies when a known or learned restriction
+has a declared domain. [Cellular geometry](cellular_geometry.qmd)
 
 ## From a state change to planned work
 
-`cellerator.execution` supplies population-level identity, context, lifecycle,
-and local execution mechanisms. A `Population` can deliver events or values,
-retain and eject active context, suspend and resume cells, and apply explicit
-create/remove/fork effects. Its `LocalExecutor` runs selected work sequentially
-as a reference. Population orchestration does not decide which biological
-interactions or experts are appropriate.
+### Find the conditions that may have changed
 
-The modeling pieces can be connected as a caller-owned sequence. For example,
-a model may interpret an event as a state change; the caller identifies the
-changed features; `InteractionGraph.candidates` finds relations that read
-those features and its gated `worklist` filters active relations against a
-state snapshot. For cached native callbacks, the separate
-`IncrementalInteractions` path records dependencies, marks invalidated
-relations dirty, and uses explicit eligibility to decide which dirty callbacks
-may run now. A consumer can map the eligible interaction workload to selected
-parameter revisions. `ExpertWorklist` preserves every selected occurrence and
-row identity, while `PlacementPlanner` uses caller-supplied topology,
-placement, and cost estimates to propose where the work could run. A placement
-decision does not change the selected computation. This is an assembly path
-for model authors; Cellerator does not infer a universal mapping from event
-names to active relations or experts. The incremental cache and CUDA frontier
-are composable primitives, not an automatically synchronized device cache.
+Suppose a declared mechanism $M$ uses participant values $A$ and $B$,
+its eligibility reads regulators $R$ and $S$, and its contribution goes to
+target $T$. Another mechanism reads $Q$ to decide eligibility. The prepared
+reverse index maps the changed source $R$ to $M$. It can leave the condition
+on $Q$ alone when none of its declared inputs has changed. The caller supplies
+the changed sources and their generations. The choice of how to detect an event
+or map it to a state update belongs to the model.
 
-`ExecutionEngine` binds a placement plan to an immutable worklist revision,
-pins exact parameter versions through `ParameterStore` and `ResidencyManager`,
-and invokes a caller-supplied numerical backend. It can await a supplied
-completion future and restore occurrence order. The caller still owns state
-updates, reductions, actual activation movement, device launches, and biological
-meaning. Topology transfer costs and memory reservations are estimates;
-the Python planner and residency callbacks do not provide an autonomous
-multi-GPU scheduler. `RollingDemandPredictor` is advisory and cannot remove
-work selected by the model.
+Keep the list of possible mechanisms separate from their current eligibility.
+For example, a cell may inherit an accessibility flag and update it as its
+state changes. A closed flag can exclude a mechanism in this cell while the
+shared rule bank retains it for other cells. If a separately cached
+interaction is dirty and temporarily ineligible, its old result remains
+stale. Reopening eligibility must evaluate the current inputs. A condition
+that depends on time can also need refresh when the inbox is empty.
+[Incremental computation](incremental_cellular.qmd) · [Regulatory gates](framework_regulatory_gates.qmd) · [Prepared conditions](native_data.qmd#patterns-conditions-and-actual-operations)
 
-The separate [native conditional scheduler](native_scheduling.qmd) uses the C++20
-host planner and bounded callback queue over the existing dispatch identities
-and parameter store. It keeps exact revisions, selections, residency snapshots,
-and replica dependencies explicit. Its costs use caller estimates; snapshots
-do not reserve memory. The queue itself supplies no transport, CUDA event
-poller, kernels, thread pool, or collective runtime.
+### Evaluate the joint operation and its derivatives
 
-The native [revision-pinned CUDA parameter transfer](framework_parameter_transfer.qmd)
-adds an explicit asynchronous H2D copy for a selected immutable parameter
-revision, with staging, readiness, and consumer-lifetime leases. It is a
-device-transfer primitive; it does not reserve planner budgets, discover
-devices, evict residency, or provide network movement. Its focused V100 device
-checks are recorded in the
-[validation report](../planning/v100-framework-2026-10-29/REPORT.md); transfer
-performance and wider runtime integration remain unqualified.
+For a scalar example, let $a,b$ be participant values, $r,s$ be private
+regulatory values, and $\theta,\phi,\tau$ be shared parameters. The contribution
+of $M$ to $T$ is
 
-The optional Torch distributed adapter
-[`DistributedSparseExpertBank`](distributed_dispatch.qmd) transports selected
-expert activations to explicit process-group owners and returns their
-contributions. Logical expert routing and per-cell state remain with the
-caller; the adapter does not allocate replicas or turn placement estimates
-into transfers. Focused CPU Gloo collective checks have run; GPU/NCCL,
-multi-host execution, and performance remain separate validation questions.
-The [revisioned execution guide](distributed_execution.qmd) documents how
-planning, exact parameter versions, and the caller's numerical endpoint fit
-together. The source package's [population and resource execution reference](../python/cellerator/execution/README.md)
-lists the current `Population`, topology, residency, and worklist interfaces.
+$$
+u=r+\phi s-\tau,\qquad g(u)=\max(0,u)^2,\qquad
+\Delta T=\theta g(u)ab.
+$$
 
-The optional native [`Cellerator::framework_cuda` runtime](framework_cuda.qmd)
-provides resource ownership, immutable sparse dispatch plans, and packed state
-operations independent of Torch. Focused numerical checks now cover its V100
-smoke programs and Python bindings; this does not qualify performance or the
-full modeling workload. See the
-[validation report](../planning/v100-framework-2026-10-29/REPORT.md).
+Take $\theta=2$, $s=0$, and $\tau=1$. A change from $r=0$ to $r=2$
+opens the gate. For participants $a=3$, $b=4$, the resulting contribution
+is $24$, with $\partial \Delta T/\partial a=8$,
+$\partial \Delta T/\partial b=6$, and $\partial \Delta T/\partial r=48$.
+The derivative with respect to $r$ matters if the regulator is inferred by
+another learned component. Weight sharing allows many cells to use this law.
+Joint computation comes from reading both participants in the same product.
 
-The native [sparse relation attention](framework_sparse_attention.qmd) and
-[grouped linear](framework_grouped_linear.qmd) operators are specialized
-building blocks for explicit CSR neighborhoods and expert-major ragged work.
-They provide FP16 and FP32 storage paths with their declared accumulation and
-gradient contracts, and have focused V100 numerical checks. They do not decide
-what a relation or expert means, how work is selected, or where parameters are
-placed. The native [packed-state embedding bag](framework_packed_embedding.qmd)
-gathers embeddings for explicit active `(cell, feature)` occurrences directly
-from packed state codes and supports interpolated lookup for exact overrides;
-callers own the occurrences and state-to-feature mapping.
+When $u\leq 0$, the operation's declared closed branch returns zero and
+requires no participant reads. Its first derivatives are zero there,
+including at $u=0$. The derivative contract matters. With an open gate,
+$a=0$ also gives a zero output, but $\partial \Delta T/\partial a$ can
+still be nonzero. A different learned gate can send work to a surrogate
+backward calculation even when its forward branch was omitted.
+[Native gate and local derivatives](https://github.com/tumlinso/Cellerator/blob/main/include/Cellerator/ops/mechanism/gated_product.hh) · [Trainable joint interactions](factorized_interactions.qmd) · [Sparse support and learned gates](sparse_support_foundation.qmd)
 
-The optional `cellerator.adapters.torch` package includes `SparseExpertBank`:
-shared `torch.nn.Module` experts process only the rows assigned to them, with
-routes supplied explicitly or selected by a learned router. This is a
-model-level routing choice; it does not decide device placement or scheduling.
-The adapter does not require other state or dynamics to use Torch tensors.
+### Move only what the calculation requires
 
-The optional [ggml adapter](ggml.qmd) supplies a separate CPU block-quantization
-bridge for selected numeric arrays. It has block-width requirements and is
-distinct from identity-aware quantization of modeled state values.
+Cellerator's prepared two-device gated product implements the
+squared-positive-part law with caller-chosen group ownership and explicit data
+homes. It checks the condition before reading the participants for the
+projection. If the entire remote participant projection is inactive, its
+transfer is skipped. With mixed activity, the current operation transfers the
+full prepared projection, including placeholders for inactive entries.
+Forward retains the tape needed for first-order reverse computation and
+returns gradients to their owners.
 
-The experimental
-[response-sensitive precision tools](response_precision.qmd) use supplied
-model probes to test which current-state values need exact per-payload
-overrides under a chosen response tolerance. They do not establish universal
-biological thresholds or guarantee behavior outside those finite probes.
+The recorded two-V100 qualification checked both direct and staged peer
+paths, repeated participants, first-order gradients, and parameter updates
+with replica refresh. It established numerical agreement for the tested
+operation. Elapsed-time gains remain unmeasured.
+[Connected execution](native_data.qmd#connected-execution) · [Source-bound qualification](https://github.com/tumlinso/Cellerator/blob/main/planning/native-data-geometry-2026-11-01/IMPLEMENTATION.md)
 
-For learned dynamics, the optional Torch
-[trajectory training adapter](trajectory_training.qmd) runs ragged, bounded
-backpropagation windows across independent stateful trajectories sharing one
-trainable model. Callers supply schedules, differentiable dynamics, observation
-losses, and the optimizer. Discrete stochastic simulation does not become
-differentiable through this runner; sampling estimators and scientific
-interpretation remain model-specific.
+### Learn and dispatch selected work
 
-The new package surfaces are in rapid development. Their presence does not
-establish optimized performance, general GPU execution, biological validation,
-or a stable compatibility contract. See the dated
-[implementation record](current_implementation.qmd) for the current delivery
-and evidence boundary.
+Accessibility can bound the alternatives a learned router considers. An
+optional constitutive module can maintain the context that the router uses
+to score inducible modules. This reduces scoring only when candidate retrieval
+and condition evaluation cost less than evaluating all scores. The event
+learning fixture already indexes eligible history before scoring mechanisms.
+The ordinary learned expert bank requests all expert logits before taking
+top-$k$. Composing persistent accessibility with learned scoring on a
+prepared candidate set remains an open design. It needs a defined score and
+normalization domain, a training rule for alternatives, and evidence that the
+restriction preserves the intended predictions. A biological prior can guide
+exploration. Exact omission needs a declared model restriction.
+[Event learning](sparse_support_foundation.qmd#applications-and-evidence) · [Expert routing source](https://github.com/tumlinso/Cellerator/blob/main/python/cellerator/adapters/torch.py)
+
+Once the model has selected work, native dispatch can group occurrences by
+expert and exact parameter revision while preserving the originating cell,
+route weight and repeated uses. Regrouping is equivalent when the operation
+retains its semantics under the new batch, including any stochastic choices.
+A placement estimate can compare moving activations with moving or retaining
+weights. A forecast can guide when to prefetch a revision. The selected
+occurrences and revisions still determine the calculation.
+[Logical to physical execution](layout_execution.qmd) · [Dispatch contracts](https://github.com/tumlinso/Cellerator/blob/main/src/execution/program/conditional/README.md) · [Native scheduling](native_scheduling.qmd)
+
+## State, change, and history
+
+An event token can retain its identity, time, order and attributes. A
+gene-addressed state can retain the effects of earlier events. These choices
+can coexist. For example, the native event trace stores an anchor time and
+evaluates exponential decay at the time of a read or impulse. It can skip
+intermediate clock steps under that law. General recurrent or stochastic
+models need their own evolution across elapsed time and their own readiness
+rules for incoming messages or endogenous events. Suspending computation
+preserves the state according to the model's policy.
+[Tokenization](tokenization.qmd) · [Native event trace](https://github.com/tumlinso/Cellerator/blob/main/include/Cellerator/ops/sequence/event_memory.hh)
+
+A daughter cell can share a rule bank and initially inherit its parent's
+accessibility flags. Other fields may require partitioning, resetting or
+copying. Reusing an ancestral prediction or activation also requires a valid
+causal prefix, the same relevant conditioning and parameter revisions, and
+retention through all descendant uses. Training must accumulate contributions
+from each descendant loss. The accessibility fork and the local trajectory
+reference cover narrower contracts.
+[Accessibility state](https://github.com/tumlinso/Cellerator/blob/main/include/Cellerator/ops/condition/accessibility.hh) · [Inheritance rules](https://github.com/tumlinso/Cellerator/blob/main/include/Cellerator/ops/process/inheritance.hh) · [Trajectory branching](https://github.com/tumlinso/Cellerator/blob/main/python/cellerator/events/trajectory.py)
+
+Explicit dynamics are one authoring option. A host trajectory fixture shows
+a caller-supplied update, changing input schedule and observations at requested
+times. A trajectory training window specifies how far gradients follow those
+updates. The local population reference also supports explicit fork, suspend,
+resume and remove effects. General distributed population execution still
+requires the model's timing, message and state policies.
+[Trajectory fixture](https://github.com/tumlinso/Cellerator/blob/main/tests/framework/scenarios/trajectory_experiment.py) · [Trajectory training](nn_foundation.qmd#trajectory-training) · [Population reference](https://github.com/tumlinso/Cellerator/blob/main/python/cellerator/execution/README.md)
+
+## A static model predicts ATAC from RNA {#a-static-model}
+
+Suppose the input for each cell is an RNA measurement and the requested
+output is accessibility at specified peaks. Bind the input values, feature
+identities and observation mask to the model. A measured zero is an
+observation. A withheld gene supplies no observed value. Bind the output
+peaks independently and align predictions with measured ATAC targets where
+they are available. Feature IDs, model indices and physical positions have
+different meanings.
+
+One encoder can process all the RNA profiles and one shared readout can
+predict the requested peaks for each cell. Each result retains its cell and
+peak identities. A dense encoder with an aligned supervised loss is a
+complete model for this question. An event history, private recurrent
+state or auxiliary representation can be included when the question and
+measurements support it. If a condition should affect a prediction, feed it
+into the numerical computation. Descriptive metadata alone leaves the
+calculation unchanged.
+
+Choose held-out biological units that match the intended claim. A prediction
+for a held-out donor tests something different from reconstructing withheld
+peaks within a training donor. The resulting accuracy tests the predicted
+view. Assessing a regulatory mechanism requires observations or experiments
+that distinguish it from plausible alternative explanations.
+[Neural model authoring](nn_foundation.qmd) · [Native C++ model authoring](native_nn.qmd) · [Auxiliary views and representation choice](architecture.qmd#cells-representations-and-auxiliary-views)
 
 ## Consumers and boundaries
 
-Karyoplast's learned cellular dynamics, Cytoplast's interacting population,
-and Blastback's trajectory reconstruction are demanding consumers of general
-Cellerator capabilities. Each project owns its scientific assumptions and
-application-level decisions. Cellerator develops reusable state, numerical,
-interaction, dynamics, and inference machinery; no consumer's token format,
-expert topology, event semantics, or population policy is mandatory for every
-model.
-
-Cytoplast or another population runtime may own distributed orchestration,
-environment simulation, lifecycle policy, device allocation, and physical
-placement. Model routing chooses relevant learned computation. Scheduling can
-group compatible work to reuse parameters, while placement maps that work to
-available hardware. These decisions have different owners and should remain
-separately inspectable.
-
-Model and numerical contracts accept caller-prepared values and identities.
-AnnData++ provides file access and CCell provides native single-cell methods
-and optional view binding for acquired data. Sequence-specific meaning
-remains with Baseplane, and data persistence and delivery remain with their
-owning systems. See the
-[component ownership guide](development/component-ownership.md).
-
-For subsystem entry points, see [architecture](architecture.qmd),
-[model building](model_building.qmd), and the
-[developer source routing guide](development/routing.md). Current code and
-evidence are indexed in the [implementation record](current_implementation.qmd).
+Karyoplast motivates learned cellular behavior from shared parameters and
+private histories. Cytoplast motivates orchestration of many such instances.
+Cellerator owns reusable modeling and execution machinery, including
+identity, learned conditional work, derivatives, and native dispatch and
+placement. A scientific model chooses its observation law, routing,
+transition semantics and objective. A population application chooses
+environment, delivery and resource-use policies. Read the architecture for
+these interfaces and the implementation record for their current support.
+[Architecture](architecture.qmd#core-concepts-and-ownership) · [Implementation record](current_implementation.qmd)

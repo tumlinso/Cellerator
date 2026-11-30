@@ -21,9 +21,9 @@ sparse, ragged, relational, event-based, and hybrid state, including specialized
 native execution. Consumer projects own their scientific hypotheses and
 application-specific biological interpretation.
 
-The new [biological modeling framework](docs/biological_framework.qmd)
-describes the shared state/dynamics/context vocabulary and current package
-entry points.
+The biological modeling chapter follows a timed change in one cell through
+eligible interactions, gradients, and a remote transfer. It also shows a
+static RNA-to-ATAC readout. [Biological modeling](docs/biological_framework.qmd)
 
 The optional [single-cell methods](docs/development/single-cell-methods.md)
 provide native preprocessing and RNA velocity over caller-owned arrays.
@@ -65,10 +65,10 @@ boundaries and evidence.
   scientific consumers, or adjacent libraries.
 - [Cellular geometry](cellular_geometry.md): the scientific and computational
   rationale for specializing around cellular dependencies and their conditions.
-- [Model building](docs/model_building.qmd): composing real operations and
-  modules.
-- [Optional ggml quantization](docs/ggml.qmd): the separately enabled CPU
-  block-quantization bridge.
+- [Native model authoring](docs/native_nn.qmd) covers typed models, parameter
+  ownership, and reusable operations.
+- [Optional ggml quantization](docs/native_data.qmd#optional-ggml-quantization)
+  covers the separately enabled CPU block-quantization bridge.
 - [Operations](docs/operations.qmd): current operation families and their
   maturity.
 - [Layout and execution](docs/layout_execution.qmd): identity, support,

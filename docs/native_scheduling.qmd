@@ -1,112 +1,99 @@
 ---
-title: "Native conditional placement and scheduling"
+title: "Native placement and scheduling"
 ---
 
-`Cellerator::conditional` provides a C++20 host planner and event-driven execution
-queue for already selected conditional work. The public headers are
-`Cellerator/execution/conditional/topology.hh` and `run_queue.hh`. They reuse the
-existing `ExpertKey`, `Origin`, `Selection`, `DispatchPlan`, and `ParameterStore`;
-there is no second routing or parameter identity system.
+A model has selected expert 7 at parameter revision 3 for several rows on
+device A. Device B holds those weights. The placement planner can send the
+activations to B or copy the weights to A. In either case the expert, revision,
+row identities and combination weights in the selected work stay fixed.
+[Dispatch and parameter ownership](distributed_execution.qmd)
 
 ## Logical demand and physical placement
 
-`PlacementPlanner::plan` takes a `DispatchPlan`, an explicit mapping from logical
-origins to device IDs, input/output bytes per occurrence, and a caller-defined
-work revision. Every duplicate, signed or zero-weight selection survives with
-its original occurrence index. Demands group exact expert revision and origin
-device; the original `DispatchPlan` retains cell, rank and row provenance and the
-weighted inverse combine. Placement does not select different experts when a
-revision is unavailable.
+`PlacementPlanner::plan` groups selected occurrences by exact `ExpertKey`
+and origin device. It takes a `DispatchPlan`, a caller-supplied origin-to-device
+map, input and output bytes per occurrence, and a work revision. The original
+plan retains origin rank, instance and row, including duplicates and zero or
+signed weights. Each decision compares an exact ready or pending local copy,
+remote execution with activation and result transfer, a temporary weight
+copy, and a retained replica. A missing route or an infeasible capacity closes
+that physical candidate. If all candidates fail, the planner reports the
+selected demand and why it could not place it. [Placement
+contract](../include/Cellerator/execution/planning/conditional_placement.hh)
 
-`HardwareTopology` consumes device budgets and directed links with bandwidth and
-latency. It chooses a deterministic shortest transfer route for the actual
-message size, charging every store-and-forward hop. Missing links remain
-unreachable; zero-byte transfers have zero cost. Topology is supplied metadata,
-not hardware discovery or a claim about measured bandwidth or contention.
-
-`ResidencySnapshot` names immutable expert revisions and records resident and
-pending copies, their bytes, execution eligibility, pins and readiness events.
-All copies, including pinned old revisions and in-flight reservations, consume
-capacity. `other_usage` adds all remaining allocations, such as state,
-activation staging, master parameters and optimizer storage. Do not count copy
-bytes in both places. A zero device budget means zero capacity. Planning does not
-evict copies, so no pinned or pending allocation can be reclaimed implicitly.
-
-For each selected demand the planner compares:
-
-- Local execution against an exact ready or explicitly pending copy.
-- Remote activation transfer, execution and return of outputs.
-- Temporary weight transfer to the origin, released after that decision.
-- A retained replica at the origin, usable by later demands through an explicit
-  producer-decision dependency.
-
-Candidate enumeration and exact-cost ties are deterministic. Optional repeat
-hints amortize transfer cost when choosing a retained replica; they do not alter
-logical selection. Proposed replicas remain proposals and cannot be reported as
-actual ready residency. Existing pending sources attach their caller-supplied
-completion events to candidates. A failed plan reports the rejected candidates
-and the exact demand; it never falls back to another revision.
+`HardwareTopology` takes device budgets and directed links with bandwidth and
+latency. It finds a deterministic route for the actual message size and
+charges each store-and-forward hop. Link estimates use supplied metadata.
+A reverse link may cost more or be unreachable. Supply measurements
+appropriate to the intended workload if the estimate will drive placement.
+[Topology contract](../include/Cellerator/execution/preparation/conditional/topology.hh)
 
 ## Costs and memory boundary
 
-The optional cost callback supplies compute, preparation, allocation and
-synchronization seconds for a whole demand on a candidate device. Without it,
-compute uses `ExpertSpec::compute_seconds_per_use` and device compute scale; the
-other components are explicitly zero. Link estimates add parameter movement,
-activation movement and output return. Retention penalty is separately supplied
-in seconds per retained byte. These are estimates for a sequential horizon, not
-a measured distributed makespan or an overlap model. Repeat hints describe a
-forecast horizon; estimates with overlapping hints should not be interpreted as
-unique observed work.
+Suppose one batch sends 128 KiB of activations and returns 128 KiB of results.
+The weights occupy 1 MiB. A one-hop link in each direction with 1 µs latency
+and 10 GiB/s bandwidth gives the following **illustrative transfer estimates**.
+Assume equal compute costs on A and B, and omit preparation, contention
+and retention penalties for this comparison.
 
-The planner accounts for parameter copies, execution input/output workspace,
-and return-output storage at the origin. Retained replicas affect subsequent
-decisions. `projected_memory` excludes temporary workspace;
-`peak_memory` records component-wise high-water marks, which need not coincide;
-`peak_total_bytes` records the actual maximum total in this sequential model.
-Caller allocations and any intermediate-hop transport staging must be included
-in `other_usage`. The backend still admits real allocations and residency pins
-against current resources before launching work. A snapshot is not a resource
-reservation, and the planner does not implement a mutable residency manager.
+| Candidate | One batch | Five matching batches |
+|---|---:|---:|
+| Ship activations and return results | 26.4 µs | 132.1 µs |
+| Fetch weights for each batch | 98.7 µs | 493.3 µs |
+| Retain one weight copy on A for reuse | 98.7 µs | 98.7 µs |
+
+The one-batch estimate favors remote execution. The repeat estimate favors
+a retained copy only if A has room for the extra 1 MiB and its workspace for
+the whole retention interval. At the point of execution that includes
+another 256 KiB for this batch's input and output. The next publication of
+expert 7 can make the old copy irrelevant to new selections. Copies used by
+old work may remain pinned. Demand forecasts can guide prefetching or
+retention. They leave expert selection to the model.
+
+The planner accepts a whole-demand cost callback with compute, preparation,
+allocation and synchronization terms, and a retention cost per byte.
+Without a callback, compute uses the supplied per-use cost and device scale.
+The other callback terms contribute zero. Repeat hints apply to a sequential
+forecast horizon. They can overlap and do not establish a measured
+distributed makespan or communication overlap.
+
+A `ResidencySnapshot` accounts for ready and pending parameter copies,
+including pinned old revisions. Include cell state, gradients, optimizer
+storage and intermediate transport staging in `other_usage` where those
+bytes are not already counted. `projected_memory` leaves out temporary
+workspace. Per-category entries in `peak_memory` may peak at different times.
+`peak_total_bytes` records the high-water total for the simulated sequential
+run. A proposed replica may supply later decisions in that model. The actual
+allocation, readiness and any manual eviction still require a backend with
+current capacity and live pins. [Planner memory
+accounting](../include/Cellerator/execution/planning/conditional_placement.hh)
 
 ## Event-driven native execution
 
-`PlannedExecution` binds a plan to the exact work revision and residency snapshot
-generation. It validates occurrence identities/order and replica dependencies,
-checks parameter byte sizes, and acquires `ParameterStore` leases for all exact
-selected revisions. Publishing and retiring a newer revision cannot substitute
-the queued parameters. The caller must supply current generation values and
-serialize changes between snapshot admission and backend resource reservation.
+`PlannedExecution` validates the original occurrences, exact work revision,
+residency generation, expected parameter bytes and replica dependencies before
+it acquires parameter leases. The caller coordinates changes between snapshot
+admission and allocation. The queue holds a bounded set of decisions and runs
+callbacks sequentially, up to the supplied callback budget. CUDA or another
+backend owns allocations, transport, stream work and publication.
 
-The queue has a caller-chosen maximum decision count. `advance(callback, budget)`
-runs at most `budget` callbacks and schedules decisions sequentially, matching
-the memory model. Each task reports ready, running, yielded, completed or failed.
-An unsignaled source-readiness event prevents any callback. A callback returns
-`TaskPoll::yield(event)` after starting asynchronous work, then resumes the same
-decision after `signal(event)`. The callback must retain its own phase/state and
-must not replay transfers or kernels on resume. Signal only events that actually
-completed; event identities must not be reused for unrelated in-flight work.
+A callback can start a transfer and return `TaskPoll::yield(event)`. The
+caller signals that event only after completion. The callback then resumes
+the same decision from its retained phase. An already-pending source can
+also block the callback until its readiness event. Completion means all
+device reads and writes in that decision are finished and any promised copy
+is usable by dependent decisions. Keep event identities distinct across
+unrelated work. On failure the queue stops at its completed prefix. Drain
+submitted work before `close(true)`. On success retain the queue, or a
+separate parameter lease, for every asynchronous or backward read before
+releasing it. One owner serializes advances and event delivery. [Queue
+contract](../include/Cellerator/execution/program/conditional/run_queue.hh)
 
-Callbacks receive the original worklist, the decision and an exact immutable
-parameter lease. They own physical residency pins, allocations, transfers,
-streams, numerical work and output placement. A successful completion means
-all device reads/writes are finished and any promised replica is usable.
-CUDA/Cytoplast backends can use the same host queue with their own event polling
-and device launch adapters. No transport, CUDA copy, CUDA kernel, device event
-poller, thread pool or collective implementation is supplied by this queue.
-
-Leases remain until `close()` after completion. On failure, the queue stops
-without replay and preserves the completed prefix; the caller drains already
-submitted device/transport work before `close(true)`. Keep the queue alive while
-asynchronous work or backward still reads its leases. The queue is single-owner
-and not thread-safe; synchronize external event delivery. Its destructor is
-ordinary C++ lifetime release, not a device synchronization operation.
-
-The runnable [host example](../examples/framework/native/scheduler_example.cc)
-uses synthetic completion events and CPU callbacks, then combines results in
-original selection order. It demonstrates lifecycle and identity preservation,
-not hardware execution or speedup. The focused
-[native test](../tests/framework/native/scheduler_test.cc) covers directed
-message-size routing, exact revisions, replica dependencies, complete cost
-callbacks, pinned/in-flight capacity, stale snapshots, queue bounds and failure
-drain. Build target registration is in `cmake/CelleratorConditional.cmake`.
+The C++20 host example uses synthetic completion events and CPU callbacks.
+The focused test checks directed routes, exact revisions, capacity, replica
+dependencies, stale snapshots and failure draining. Both link the
+`Cellerator::conditional` target. GPU and network effects are properties of
+the supplied numerical backend. [Host
+example](../tests/framework/native/scheduler_example.cc) · [Scheduler
+tests](../tests/framework/native/scheduler_test.cc) · [Build
+owner](../cmake/CelleratorConditional.cmake)

@@ -7,7 +7,7 @@ allocation. Callers acquire storage, supply outputs and scratch, and choose
 threading and synchronization. See the [numerical contract](operations.md).
 
 Use `import cellerator.preprocess;` and call methods in `cellerator::preprocess`.
-For file-backed input, use `import cellerator.anndata;` to fill native buffers.
+For file-backed input, use `import cellerator.io.anndata;` to fill native buffers.
 The input owner stays with the caller.
 The API exposes reference operations and permits replacement of individual
 operations or larger regions with caller defined algorithms and layouts.

@@ -1,6 +1,6 @@
 #pragma once
 // Internal single-device/single-stream native contract. See
-// docs/semantic_spine_v1/native_contract.md for ownership and failure semantics.
+// docs/layout_execution.qmd#prepared-relation-lifetime for ownership and failure semantics.
 #include <Cellerator/ops/relation/relation_semantics.hh>
 #include <cuda_runtime_api.h>
 #include <cstdint>

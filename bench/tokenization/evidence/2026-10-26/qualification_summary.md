@@ -53,6 +53,6 @@ Project Control task lookup and supported plan preview returned
 store or generated projections were edited. Existing unrelated worktree changes
 were preserved. No broad ATen migration, commit or push was performed.
 
-See the [API and HPC tool paths](tokenization.qmd) for usage. The generic HPC
+See the [API and HPC tool paths](../../../../docs/tokenization.qmd) for usage. The generic HPC
 profiler wrappers selected an absent 13.1 tree; qualification used explicit
 installed 12.9 tool paths. These are software checks, not biological validation.

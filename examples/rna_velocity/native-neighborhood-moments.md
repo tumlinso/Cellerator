@@ -86,27 +86,11 @@ fixtures remain read-only.
 
 ## Build and run
 
-From a Cellerator source worktree, the repository build helper records
-configure/build commands, tool versions, source hashes, and generated binary
-hashes in its build directory:
-
-    python tests/native_numeric/build_probe.py \
-      --build /tmp/moments-probe-20261006/ce-build \
-      --cuda-root /opt/nvidia/hpc_sdk/Linux_x86_64/26.1/cuda/12.9
-
-The helper enables the optional Semantic Spine examples and builds
-ceNativeNeighborhoodMoments. It does not run GPU work.
-
-Run correctness, Compute Sanitizer, and timing through the shared-host CUDA
-controller, using a task-bound spec and the same CUDA toolkit for nvcc and
-the sanitizer:
-
-    python /home/tumlinson/.agents/skills/cuda/scripts/cuda_controller.py \
-      run --spec /path/to/task-spec.json --json
-
-The controller owns GPU admission and quiescence. Select one admitted device;
-the executable uses device ordinal zero within the controller-provided
-visibility. Do not invoke it directly for GPU qualification or timing.
+Build `ceNativeNeighborhoodMoments` and run the pinned scVelo comparison
+using the [RNA velocity example](../../examples/rna_velocity/README.md).
+The build helper enables the prepared CUDA relation and records source and
+binary hashes. The comparison accepts those hashes and records its own input
+and upstream provenance alongside the numerical results.
 
 ## Measurement boundaries
 

@@ -1,47 +1,57 @@
 # CellShard server handoff
 
-CellShard is detached from supported Cellerator builds and installs. The
-tracked subtree contains the legacy formats and tools, sparse packing
-experiments, and the distributed runtime and JBC experiments.
+Build the CPU `cellshard` executable in the standalone package pinned at
+`packages/CellShard`. Its optional Cellerator integration consumes compiled
+C++20 modules and static libraries from a separate Cellerator build. Use the
+same Clang version, target, C++ ABI and build configuration on both sides.
+See the [CellShard build and server guide](https://github.com/tumlinso/CellShard/blob/fc9195517da0e05736f3e8da163d25dd53421cb5/README.md).
 
-## Preserve the source and recover useful data
+## Build the CPU executable
 
-1. Archive `components/CellShard` on a branch of the
-   [standalone CellShard repository](https://github.com/tumlinso/CellShard).
-   The audited Cellerator revision is `17cb31cc946ccc2f54e892619435db484c2e96d1`
-   and its CellShard tree is `8d227d570486336c5f3dc477451b628f2243e76e`.
-   Verify the archived branch has the same tree. Record the matching
-   Cellerator revision because the standalone build uses its headers. If the
-   server has newer CellShard work, preserve it with its own source identity.
-2. Inventory legacy files on the server. For `.csh5` datasets worth keeping,
-   preserve the reader, CSR materializer, and a representative fixture. Use
-   the existing `cellshardH5adExport` utility if useful. It uses Python for the
-   final H5AD write. Check shapes, sparse values, ordered observation and
-   feature IDs, assay row maps where applicable, and needed annotations in
-   the recovered data. Keep representative `.cspack` fixtures and any packs
-   that would be expensive to regenerate.
-3. At cutover, remove the tracked subtree and retire the detached CellShard
-   interop header and Torch example hooks. Preserve source-linked format
-   specs, fixtures, and JBC evidence on the archive branch. JBC's exact
-   coverage tests and its recorded no-promotion result belong with that
-   experiment, along with placement, residency, transport, and publication.
+Use Clang 18 with matching `clang-scan-deps`, Ninja, HDF5 and an installed
+AnnData++ package with HDF5 enabled. Pass
+`-Danndatapp_DIR=/path/to/lib/cmake/anndatapp` to the CellShard configure
+when the package is outside CMake's search paths.
 
-## Reuse the existing owners
+```sh
+git submodule update --init -- packages/CellShard
+cmake -S . -B build/cellerator-host-modules -G Ninja \
+  -DCMAKE_CXX_COMPILER=clang++-18 -DCMAKE_BUILD_TYPE=Release \
+  -DCELLERATOR_ENABLE_CUDA=OFF -DCELLERATOR_ENABLE_MODULES=ON \
+  -DCELLERATOR_BUILD_TESTS=OFF -DCELLERATOR_BUILD_NATIVE_DATA_TESTS=OFF \
+  -DCELLERATOR_ENABLE_TOKENIZATION=OFF -DCELLERATOR_ENABLE_HARDWARE_PROBE=OFF
+cmake --build build/cellerator-host-modules --target cellerator_module
+cmake -S packages/CellShard -B build/cellshard-host -G Ninja \
+  -DCMAKE_CXX_COMPILER=clang++-18 -DCMAKE_BUILD_TYPE=Release \
+  -DCELLSHARD_ENABLE_CUDA=OFF -DCELLSHARD_BUILD_INGEST=OFF \
+  -DCELLSHARD_ENABLE_PYTHON=OFF -DCELLSHARD_BUILD_TESTS=ON \
+  -DCELLSHARD_CELLERATOR_BUILD_DIR="$PWD/build/cellerator-host-modules"
+cmake --build build/cellshard-host --target cellshard cellShardCshardTest
+ctest --test-dir build/cellshard-host -R '^cellShardCshard' --output-on-failure
+```
 
-AnnData++ already owns H5AD and Zarr reads, writes, and backed block access.
-CellShard delegated H5AD input to it. The optional
-[Cellerator AnnData component](anndata.md) reads backed selections into native
-host buffers. Keep the specialized 10x, Matrix Market, and Loom importers in
-the archive and revisit individual readers when a caller needs them.
+Keep the producer checkout and build paths stable because the imported
+module build artifacts refer to them. After changing Cellerator source or
+configuration, rebuild its module before rebuilding the CellShard consumer.
+For preloaded matrices and caller-owned read buffers, see [native I/O](io.md).
 
-Cellerator owns sparse geometry planning, native layouts and execution images,
-and routed CUDA search. Evaluate CellShard's byte-cost scoring for Blocked-ELL,
-Sliced-ELL bucketing, and compact reorder maps individually against the native
-packers when a workload warrants it.
+## Preserve source identity and validate recovery
 
-The first candidate to carry forward is reusable packing by biological identity.
-Store the assembly, annotation release, and ordered canonical feature IDs with
-the packing. Compare them once against the dataset's feature metadata, prepare
-a reusable column map when the order differs, and validate sparse topology when
-the packing depends on it. The [reference catalog](../../components/annotation/catalogs/README.md#why-this-exists)
-supplies the metadata. Binding a dataset to a prepared packing is proposed work.
+CellShard owns the canonical archive and its storage and delivery formats.
+Derived packs and served generations belong to a particular source and
+selection. Preserve that binding when recovering or republishing a generation.
+Match source identity and ordered selection before comparing packed and
+canonical data. Sparse scalar bytes and dense block fill measure different
+costs. A small scalar payload can still require substantial block padding or
+conversion for a given consumer. See the [server design record](../../planning/archive/docs/cellshard_behavior.qmd)
+and [historical ingest and publication guide](../../planning/archive/docs/ingest_and_runtime.qmd).
+
+For a legacy `.csh5` or `.cspack`, keep a representative fixture with the reader
+and revision that can open it. Recover a copy and compare sparse values,
+ordered observation and feature IDs, assay row maps, and annotations. The
+original handoff preserves the compatibility snapshot, JBC evidence route,
+and proposed biological-ID remapping and packing comparisons. AnnData++
+owns standalone H5AD and Zarr access. Cellerator's optional buffer adapter
+reads backed selections into consumer storage. See the
+[original handoff](../../planning/archive/docs/development/cellshard-server-handoff.md)
+and [AnnData buffer reads](anndata.md).

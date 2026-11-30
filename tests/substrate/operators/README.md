@@ -32,13 +32,13 @@ records report these limits; no allocation-free/capture claim is made.
 | Card | Callable owner or preserved alternative | Current boundary |
 | --- | --- | --- |
 | M01 patch | `matrix/patch.hh`; original `src/ops/matrix/patch_provider.cc` | FP32 contiguous square nonlinear patch, forward/VJP/JVP; no arbitrary sparse lowering or decay interpretation. Plain LXR is a distinct restricted family. |
-| M02 polynomial | `Cellerator::frontier`; original `trajectory/polynomial.py` in the [Moonshot archive](../../../docs/history/baseplane.md) | Native host polynomial forward, JVP, and VJP have their own frontier checks. |
-| M03 Sylvester | Original `trajectory/flow.py` and `trajectory/test_flow.py` in the [Moonshot archive](../../../docs/history/baseplane.md) | Differentiable Torch exponential reference for the declared local flow. |
-| M04 micro-MMA | Original `mma/quad` candidate in the [Moonshot archive](../../../docs/history/baseplane.md) | Recorded SM70 FP16-input/FP32-output fixture checks. |
+| M02 polynomial | `Cellerator::frontier`; original `trajectory/polynomial.py` in the [Moonshot archive](../../../planning/archive/docs/history/baseplane.md) | Native host polynomial forward, JVP, and VJP have their own frontier checks. |
+| M03 Sylvester | Original `trajectory/flow.py` and `trajectory/test_flow.py` in the [Moonshot archive](../../../planning/archive/docs/history/baseplane.md) | Differentiable Torch exponential reference for the declared local flow. |
+| M04 micro-MMA | Original `mma/quad` candidate in the [Moonshot archive](../../../planning/archive/docs/history/baseplane.md) | Recorded SM70 FP16-input/FP32-output fixture checks. |
 | M05 private ports | `process/ports.hh`; original `src/ops/process/ports_provider.cc` | Ragged contiguous FP32 transport, forward/VJP/JVP; local nonlinear law and scientific port interpretation stay with caller. |
 | M06 process product | `compute/operation/product2/product2.hh` | Existing typed native prepared owner, FP32 forward/VJP/JVP, ordered/repeated arguments, canonical coefficients and generation admission. Link `Cellerator::product2`. The original SM70 process-packet candidate remains at `mma/product/product.cu` with its narrower receipt. |
 
-The [Moonshot archive](../../../docs/history/baseplane.md) retains the SM70
+The [Moonshot archive](../../../planning/archive/docs/history/baseplane.md) retains the SM70
 patch candidate and its original receipts. The maintained native Product2 CUDA
 provider is `src/ops/mechanism/product2/product2.cu`. This host operator gate
 checks the selected host contracts.

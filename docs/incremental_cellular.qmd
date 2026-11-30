@@ -2,227 +2,124 @@
 title: "Incremental cellular computation"
 ---
 
-The native `execution::IncrementalInteractions<State, Output>` class evaluates
-pure callbacks from a declared `geometry::dependency::ExplicitPattern` and
-caches their results. A localized source update invalidates only interactions
-that read that source. Parameter or context epoch changes invalidate the whole
-cache. An explicit eligibility worklist determines which invalid results may
-be recomputed now. This is reusable computation machinery; a consumer supplies
-the biological interpretation, equations, event semantics, and scientific
-validation.
+A state change can invalidate a computed interaction without making it
+eligible to run. The host `IncrementalInteractions<State, Output>` cache
+tracks both facts. Its `ExplicitPattern` records ordered reads, and its reverse
+postings map each role and entity to interactions that read that source.
+The caller supplies the law, eligibility and event semantics. [Host cache
+contract](../include/Cellerator/execution/preparation/dependency/incremental.hh)
 
 ## Dependency and cache contract
 
-An immutable `geometry::dependency::ExplicitPattern` declares callback
-**read dependencies**. Its stable edge IDs identify interactions; each
-participant identifies a source by `(role, entity_id)`. Role is part of source
-identity. A destination that is only written by the consumer does not need to
-be a read dependency. Repeated participants remain repeated callback inputs,
-even though the pattern's reverse postings deduplicate them for invalidation.
-The pattern's structure epoch remains separate from source generations and
-parameter/context epochs.
+Consider interactions 10, 20 and 30. Interaction 10 reads A, B and B again,
+20 reads B and C, and 30 reads D. A B update marks 10 and 20 dirty. The reverse
+index lists 10 once for invalidation, while a callback evaluating 10 receives B
+in both input positions. If `(regulator, B)` and `(participant, B)` are
+different sources, submit each changed role explicitly.
 
-The cache is exact under these requirements:
+At each step, the cache forms the union of the existing dirty set and reverse
+postings of changed source keys. A parameter or context epoch change marks the
+whole pattern dirty. The cache then intersects this set with the supplied
+`ActiveWorklist`. Passing no worklist admits all dirty entries. An empty
+worklist admits none.
 
-- Every state read, including a state-dependent eligibility decision performed
-  inside the callback, appears in the declared dependencies.
-- Every changed source is submitted with a strictly increasing generation.
-  Updates are explicit; the cache does not compare values or infer changes.
-- The callback is pure. External parameter or context changes use a different
-  `EvaluationEpochs` value. Time, random draws, hidden mutable state and external
-  I/O are not implicit dependencies. A stochastic consumer must include its
-  random state or explicit realization in declared inputs/context.
-- `State` and `Output` behave as immutable values once published. Copying a
-  pointer to mutable external storage does not make that storage immutable.
-
-There is no built-in tolerance, hysteresis, approximate change suppression,
-dtype conversion, or automatic numerical precision selection. Template types
-make storage/output choices explicit; callback arithmetic determines multiply
-and accumulation precision. A consumer introducing tolerance-based updates
-owns the approximation and its validation.
-
-`SourceReadSnapshot` records each input's role, stable entity ID, generation,
-and immutable value in original participant order. Each cached record owns its
-reads and output. Retaining a `cached(id).record` keeps an old evaluation
-inspectable after subsequent steps. `result(id)` returns a reference valid
-until its record is replaced; retain the record when a longer lifetime is
-needed. `PreparedReadIndex`, exposed by `cache.incidence()`, builds a dense
-source-key lookup over the pattern's existing postings; it does not duplicate
-their ownership.
+The cache is exact when every callback read is declared, changed source values
+have strictly increasing generations, and every external dependency such as
+time or a random realization is included in a source or an evaluation epoch.
+State and results must remain immutable after publication. The template types
+specify storage and output. Callback arithmetic determines precision. A model
+that suppresses small changes with a tolerance defines an approximation and
+must evaluate it against its objective. [Pattern
+owner](../include/Cellerator/geometry/dependency/explicit_pattern.hh) ·
+[Prepared read index](../include/Cellerator/execution/preparation/dependency/read_index.hh)
 
 ## State change, events, and publication
 
-`step(updates, epochs)` recomputes all dirty interactions. Its optional
-`ActiveWorklist` restricts eligibility. A null eligibility pointer means all
-dirty work; an empty worklist means no work. `event_eligibility(event_sources)`
-forms a worklist through the pattern's native reverse-posting query. A clean
-interaction receiving an event remains cached; an event that changes the
-callback's mathematical inputs must also update a source or context epoch.
+Suppose 10 is eligible and 20 is closed after B changes. The step runs 10 and
+retains 20 as dirty. When 20 reopens, a step can rebuild it using the latest
+B and C without submitting another B update. A clean interaction stays
+cached when its source appears solely in `event_eligibility`. Submit a source
+update or an epoch change when an event changes the mathematical inputs.
 
-Ineligible dirty interactions stay dirty across steps. `cached(id)` exposes
-their last record together with `valid == false`; `result(id)` rejects stale or
-absent output. Reopening eligibility eventually reevaluates the latest source
-values. Consumers must not treat an old cached record as a current output.
+`cached(id)` can expose an earlier record with `valid == false`. Use
+`result(id)` for a current result. A record owns its output and an ordered
+snapshot of the read sources, including revisions and repetitions. Retain the
+record if it must survive later replacements. Eligibility must refer to the
+same immutable pattern object. Prepare a new cache for a changed dependency
+structure.
 
-The class stages source updates and all selected callback results before
-publishing any of them. Invalid updates, allocation failures, or thrown
-callbacks leave the previously committed sources, epochs, dirty work and
-cached results intact. External callback side effects cannot be rolled back
-and violate the purity requirement. The engine is single-owner host code;
-concurrent mutation is unsupported.
+One host owner serializes mutation. It stages every new source and every
+selected result before publication. If a callback throws, the previous
+sources, epochs, dirty set and results remain available. Callback purity is
+needed because effects outside that cache cannot be rolled back. [Native
+incremental test](../tests/framework/native/incremental_test.cc)
 
-Eligibility must retain the same immutable pattern object as the cache.
-Changes to dependency structure require a new cache for the new snapshot;
-cross-epoch cache migration and dependency discovery are not implemented.
+## Conditions that change with time
+
+Some condition outcomes expire while the input values stay fixed. For example,
+a condition permitting 20 may refer to the elapsed time since its last
+event. If that window closes at time 12, advancing the clock from 11 to 12 can
+make its cached outcome stale even when B and C retain their generations.
+
+`PreparedConditionIndex` indexes declared source and coordinate selections.
+An overlapping write invalidates its affected conditions. A time-dependent
+condition records that dependency in `ConditionDefinition`. Calling
+`ConditionState::time_changed` with an increased generation invalidates
+time readers even when no source is written, and disabled conditions can
+remain dirty. An evaluation ticket pins identities and revisions for
+publication. Retain source ownership and readiness separately through the
+actual reads. This condition cache and the interaction-output cache have
+distinct lifetimes. A caller can map newly excluded or eligible conditions
+into the next `ActiveWorklist`. [Condition index
+contract](../include/Cellerator/execution/preparation/dependency/condition_index.hh) ·
+[Condition invalidation fixture](../tests/native_data/condition_index_test.cc)
 
 ## Native usage
 
-```cpp
-#include <Cellerator/geometry/dependency/explicit_pattern.hh>
-#include <Cellerator/execution/dependency/incremental.hh>
-
-#include <cassert>
-#include <cstddef>
-#include <cstdint>
-#include <memory>
-#include <vector>
-
-namespace dep = cellerator::geometry::dependency;
-namespace execution = cellerator::execution;
-
-int main() {
-    auto reads = std::make_shared<dep::ExplicitPattern>(
-        std::vector<dep::PatternEdge>{
-            {10, {{0,0,100}, {0,0,200}}},
-            {20, {{0,0,200}, {0,0,300}}},
-            {30, {{0,0,400}}}});
-
-    execution::IncrementalInteractions<float,float> cache(reads,
-        {{{0,0,100},0,1}, {{0,0,200},0,2},
-         {{0,0,300},0,3}, {{0,0,400},0,4}},
-        [](auto interaction_id, const auto& snapshot, auto epochs) {
-            (void)interaction_id;
-            (void)epochs;
-            float total = 0;
-            for (std::size_t i = 0; i < snapshot.size(); ++i)
-                total += snapshot.at(i).value;
-            return total;
-        });
-
-    const execution::PreparedReadIndex& index = cache.incidence();
-    assert(index.source_ordinal({0,0,100}) == 0);
-    auto initial = cache.step({}, {});
-    assert((initial.evaluated_ids == std::vector<std::uint64_t>{10, 20, 30}));
-    assert(cache.result(10) == 3 && cache.result(20) == 5 && cache.result(30) == 4);
-
-    auto changed = cache.step({{{0,0,100},1,8}}, {});
-    assert((changed.evaluated_ids == std::vector<std::uint64_t>{10}));
-    assert(cache.result(10) == 10 && cache.result(20) == 5 && cache.result(30) == 4);
-
-    auto no_events = cache.event_eligibility({});
-    cache.step({{{0,0,200},1,7}}, {}, &no_events);
-    assert(cache.pending_invalid() == 2);
-    auto event = cache.event_eligibility({{0,0,100}});
-    cache.step({}, {}, &event); // evaluates 10; 20 remains dirty
-    assert(cache.result(10) == 15 && cache.pending_invalid() == 1);
-    cache.step({}, {});            // evaluates 20 from latest sources
-    assert(cache.result(20) == 10);
-}
-```
-
-`PreparedReadIndex` handles source-to-interaction invalidation. For numerical
-operations over values in a physical entity layout, `execution::PreparedIncidence`
-supplies addresses and `ops::incidence` supplies gather, joint-reduce, and
-scatter arithmetic. Those APIs solve a separate addressing-and-computation
-problem; the callback cache does not require them.
-
-The executable [native test](../tests/framework/native/incremental_test.cc)
-uses an independent full-recompute loop to verify identical outputs after a
-localized update while observing one callback instead of three. It also checks
-repeated incidences, role identity, source snapshots, epoch invalidation,
-eligibility, malformed updates and callback-failure rollback. Callback-count
-reduction is not a measured elapsed-time speedup.
+Prepare one `ExplicitPattern`, construct the cache with one current value per
+source key, and call `step(updates, epochs, active)` to publish or refresh
+affected results. `PreparedReadIndex` borrows the pattern's reverse postings.
+Use it to map a changed key to its dense source ordinal. The native test
+demonstrates role identity, repeated reads, epoch changes and recovery from
+callback failure. Its independent comparison observed one callback after a
+localized update versus three in the full-recompute loop. That is a
+callback count. [Native test source](../tests/framework/native/incremental_test.cc)
+· [Native data and ownership](native_data.qmd)
 
 ## CUDA changed-source frontier
 
-`execution::PreparedReadIndex` exposes source keys and CSR offsets while
-borrowing postings owned by `ExplicitPattern`. Its
-`make_device_ordinal_projection()` explicitly creates dense interaction
-ordinals for upload. Map changed keys with `source_ordinal`; never cast
-biological entity IDs directly to dense slots. Retain the immutable pattern and
-the projection buffer through device use.
+The CUDA primitive `build_changed_frontier` takes changed source ordinals and
+a prepared CSR projection of reverse postings. Prepare the latter with
+`PreparedReadIndex::make_device_ordinal_projection()`. Device claims deduplicate
+the union. When changed sources B and C are supplied together, both can name 20,
+and it still appears once. The output order is unspecified. Map each ordinal
+back through its retained projection or sort explicitly when deterministic
+occurrence order is required.
 
-`cellerator::execution::dependency::cuda::build_changed_frontier` visits those
-changed-source posting rows and
-forms a compact, deduplicated interaction worklist. A warp processes a changed
-source row; device-wide atomic claims handle duplicates across rows. It uses
-no numerical arithmetic, dense all-pairs scan, allocation, device switch,
-implicit synchronization or host status copy. Its output order is unspecified;
-sort separately when a consumer requires stable edge order.
+Supply disjoint device buffers for changed keys, postings, a claim per
+interaction, the output and status, with an explicit stream. Reuse scratch and
+status only after the preceding use or in stream order. Check launch and
+completed status before publishing the frontier. Any flagged result has
+`written == 0`. On overflow without input errors, `required` gives the exact
+capacity for a retry. The frontier enumerates invalidations. Carry forward the
+ones that subsequent eligibility excludes. [CUDA frontier
+contract](../include/Cellerator/execution/program/dependency/frontier_cuda.hh) ·
+[Eligibility operation](framework_regulatory_gates.qmd)
 
-The declaration is in `<Cellerator/execution/dependency/frontier_cuda.hh>` and
-its CUDA owner is `Cellerator::dependency_frontier_cuda`. The host pattern and
-read index are available through `Cellerator::native_data`. The caller supplies
-device buffers and controls synchronization and host-cache publication.
-
-The borrowed device buffers, explicit CUDA stream, scratch capacity and output
-capacity are part of the call. Scratch/status storage cannot be used
-concurrently; sequential reuse on one stream is supported. Each call clears
-one claim per interaction, so its work includes **O(number of interactions)**
-scratch initialization plus changed rows and their postings. It is not a claim
-of total cost proportional only to the active frontier. Host source preparation,
-upload, allocation, output ordering and synchronization also belong in any
-complete-path measurement.
-
-The function returns launch or argument errors immediately. After stream
-completion, `FrontierStatus.flags` reports invalid source indices, malformed
-selected posting ranges/ordinals, or insufficient output capacity. On any flag,
-`written` is zero and output storage must not be consumed. `required` reports
-the exact union size when no input-content error occurred, including an
-overflow-only result. Retry overflow with adequate capacity; do not execute a
-partial frontier. Output storage may have been touched before a flag was set.
-
-This primitive produces **invalidations**. A later eligibility decision must
-preserve dirty interactions it excludes. The host cache and CUDA frontier are
-composable primitives, not an automatically synchronized device cache: the
-caller owns transfers and GPU callback dispatch.
+The kernel clears one claim for **every interaction** before visiting changed
+posting rows. For one changed source with a single dependent edge in a
+million-edge projection, that still means clearing a million claims. Include
+the clear, posting preparation, upload, output ordering, dispatch, and any
+required synchronization in a complete cost. `Cellerator::dependency_frontier_cuda`
+exposes the CUDA provider. [Provider
+owner](../cmake/CelleratorFrameworkCUDA.cmake)
 
 ## Validation boundary
 
-The complete example above and the focused native check compiled with C++20,
-`-Wall -Wextra -Werror`, against the current host owners. The installed
-consumer interface is `Cellerator::native_data`. Compile the test directly to
-check the same contract from the source tree.
-
-```sh
-g++ -std=c++20 -Wall -Wextra -Werror -Iinclude \
-  tests/framework/native/incremental_test.cc \
-  src/containers/posting_index.cc \
-  src/geometry/dependency/compact_support.cc \
-  src/geometry/dependency/explicit_pattern.cc \
-  src/geometry/dependency/posting_index.cc \
-  src/execution/dependency/read_index.cc \
-  src/execution/dependency/workset.cc \
-  -o /tmp/cellerator-incremental-test
-/tmp/cellerator-incremental-test
-```
-
-The CUDA frontier and its [smoke test](../tests/framework/cuda/frontier_smoke.cu)
-compiled and linked with CUDA 12.9 for `sm_70`. The device test compares with a
-set-union oracle across duplicate and empty rows, output-capacity boundaries,
-and malformed source/posting cases. Focused V100 results and sanitizer outcomes
-are in the [validation report](../planning/v100-framework-2026-10-29/REPORT.md).
-Performance remains unmeasured. GPU execution must use the repository's
-existing admitted execution route. The validation result above predates the
-current C++20 minimum; the command below expresses the current compiler floor
-and does not revise the source-bound historical result.
-
-```sh
-nvcc -std=c++20 -arch=sm_70 -Iinclude \
-  tests/framework/cuda/frontier_smoke.cu src/execution/dependency/frontier.cu \
-  -o /tmp/cellerator-frontier-smoke
-```
-
-The scoped [implementation draft](incremental_cellular/draft.md) records the
-design alternatives and consumed KDA/KernelWiki guidance. No biological
-validity, generalized adaptive execution, or measured acceleration is implied.
+The host fixture compares outputs against full recomputation. The historical
+V100 frontier fixture compares the returned union with a host set oracle,
+including duplicate and empty rows, capacity failures, skewed rows and malformed
+postings. The evidence covers those host and device contracts. Transitive
+scheduling of arbitrary operation graphs and a wall-time comparison for a
+whole model are open. [Frontier fixture](../tests/framework/cuda/frontier_smoke.cu) ·
+[V100 qualification](../planning/v100-framework-2026-10-29/REPORT.md)

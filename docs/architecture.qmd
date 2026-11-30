@@ -1,783 +1,255 @@
 ---
-title: "Architecture"
+title: "Designing biological learning systems"
 ---
 
 ## Product direction
 
-Cellerator is an extensible machine-learning framework whose computational
-abstractions are developed around the structure of the cell and the systems it
-comprises. Its governing architectural question is:
+Cellerator is a machine-learning framework whose abstractions follow the
+structure of the cell and the systems it comprises. Its aim is to make
+cellular representations, relationships and dynamics natural to learn while
+preserving general neural composition. A biochemical relation can inform
+which operands a learned interaction reads, which outputs it predicts and
+which gradients deserve computation. Model authoring, numerical preparation
+and execution should preserve those meanings together.
+[Framework scope](scope.qmd)
 
-> What would machine learning look like if its computational abstractions were
-> developed around the structure of the cell and the systems it comprises,
-> rather than cellular systems being translated into abstractions originally
-> developed for language?
-
-The aim is to make learning cellular representations, relationships, and
-dynamics as natural as learning sequences is in language-model frameworks,
-without compromising general neural-network expressiveness and while exploiting
-biological structure for computational efficiency. PyTorch provides tensors and
-differentiable operations; sequence-model libraries provide convenient sequence
-architectures. Cellerator should make cellular systems equally natural
-computational subjects through a richer vocabulary for constructing models of
-cells and their behavior, without imposing a particular mathematical cell object.
-
-This original biological ML ambition governs subsequent design choices and
-ecosystem analogies. Representation, architecture, learning objectives, and
-execution should develop together. Stable molecular identities, conditional
-interactions, overlapping regulatory modules, history, and shared learned rules
-can motivate both neural abstractions and specialized layouts or kernels.
-Compiler, scheduler, and distribution machinery serve those models; they do not
-replace the biological modeling purpose. Building, training, and sharing cell
-models describes the experience this architecture should make possible.
-
-Biological structure adds a vocabulary and computational opportunities without
-restricting general neural-network expressiveness. Dense networks, ordinary
-attention, transformers, recurrent models, mixtures of experts, sparse
-conditional models, dynamical systems, and arbitrary combinations remain valid.
-This is an ambition for practical modeling expressiveness, not a claim of a
-larger universal-approximation class. A model should gain useful choices from
-biological structure rather than be required to follow a biological metaphor.
-
-Dynamics remains a central motivation alongside learning representations and
-relationships. Optional state-transition APIs preserve freedom to learn behavior
-through event histories, recurrent memory, latent dynamics, and other forms;
-they do not demote dynamics or privilege static encoders. No single formulation
-defines every permissible biological learning problem.
-
-PyTorch is an optional and useful integration route for learned modules,
-autograd, and ordinary tensor computation. Cellerator also owns native numerical
-operations, specialized CPU/GPU execution, and representations that may be dense,
-sparse, ragged, event based, relational, externally owned, custom, or hybrid.
-An optional framework adapter is an implementation boundary; it does not make
-learning secondary to a simulation runtime. Cellerator provides reusable machinery;
-Karyoplast, Cytoplast, Blastback, and future consumers own application-specific
-biological assumptions and scientific validation.
-
-The library is early and not near complete. The target architecture is a
-direction for organizing new work and moving complete units, not a claim that
-all target packages or APIs exist.
-
-For the user facing modeling vocabulary and the new Python packages, see the
-[biological modeling framework](biological_framework.qmd). Its APIs are in
-rapid development; package presence does not imply scientific validation or
-accelerated backend support.
+Static expression encoders, dense attention, recurrent models, conditional
+modules and explicit dynamical systems are first-class choices. A biological
+model can use exact identities and relationships with ordinary dense layers.
+An event model can retain private memory and share parameters across many
+instances. The observation, question and required prediction determine
+which ingredients it needs. The modeling chapter works through both a
+time-dependent interaction and a static RNA-to-ATAC readout.
+[Modeling chapter](biological_framework.qmd)
 
 ## Organizing the learning problem
 
-The architecture serves three connected ambitions: **expressiveness** in
-describing models, **learning** suited to biological questions, and **efficiency**
-from structure a model contains or discovers. Design a capability across these
-concerns rather than beginning with a required cell lifecycle or sparse format.
+Begin with what was observed, what the model should predict, and the
+assumptions that connect those two. A transcriptional profile may conceal the
+regulator that controls a transition. A history, condition or extra assay
+can supply information about that regulator. Specify which information the
+model receives at training and prediction time, then choose representations
+and an objective that use it. Numerical conditioning must enter the actual
+calculation. Record missingness and align supervision with the output cell,
+feature and observation time.
 
-| Concern | Architectural responsibility |
-|---|---|
-| Representations and observations | Express what is measured, what the model represents, and how they relate, without treating a transcriptional profile, embedding, or latent state as a complete cell by definition. |
-| Neural composition and relationships | Compose ordinary neural operators with learned or supplied biological relationships, contextual interactions, overlapping modules, and optional memory. Allow relationships beyond those already known. |
-| Objectives and training | Express the biological question through conditioning, supervision, observation models, losses, and training procedures. Distinguish what the objective constrains from what a representation is hoped to contain. |
-| Optional dynamics and coupling | Provide state transitions, continuous evolution, stochastic events, histories, and interacting populations when a model needs them. These are composable capabilities rather than a mandatory model form. |
-| Numerical and physical execution | Implement the chosen mathematical computation with appropriate derivatives, layouts, precision, reuse, scheduling, and resource ownership. Exploit structure without silently changing model semantics. |
-
-These are responsibilities, not a required sequence of runtime stages or a new
-mandatory object hierarchy. A static representation learner can use biological
-attention without a transition rule; a perturbation model can predict responses
-without simulating every intermediate state; a recurrent model can maintain
-persistent cellular state. Each is a first-class use case.
-
-Attention already expresses learned, context-dependent interactions. The
-architectural question is which participants, representations, conditioning,
-and objectives best express the biological problem. A sequence encoding or
-masked reconstruction objective is one choice, not the default definition of
-cellular learning. Reconstruction of observations alone does not establish that
-the responsible dynamics or intervention responses have been learned.
-
-Explicit transitions, observations, events, and trajectories serve models that
-need them. Conventional neural modules and alternative representations can
-compose directly through their own operations.
+A learned interaction can use known participants, infer new participants,
+or combine both. Participants and condition inputs can differ and both can
+change over time. Given the same training data, two models can predict
+similar outputs while depending on different mechanisms. Change the
+experiment or constrain the model family when the distinction matters.
+[Cellular geometry](cellular_geometry.qmd) · [Scientific questions and identifiability](#scientific-questions-and-identifiability)
 
 ## Virtual models and structural specialization {#virtual-models-and-structural-specialization}
 
-The [cellular geometry definition](cellular_geometry.qmd) establishes the
-scientific and computational rationale: some direct dependencies are excluded
-throughout a declared regime, while others have conditions determined by
-restricted context. Models define and evaluate those conditions. Cellerator
-enables their expression and exploits the declared dependencies throughout
-learning, layout, and execution. Hidden regulators and incomplete measurement
-can obscure this structure; broad observed context does not establish equally
-broad direct physical dependencies.
+A virtual model has logical entities, relationships, optional state and
+learned computations whose meaning persists across storage and placement.
+Several instances can share one set of learned parameters while holding
+different observations, histories and regulatory values. One model can span
+devices. One device can batch work from different instances and return each
+value or gradient to its logical owner.
 
-This foundation should be as model-agnostic as possible. Structural knowledge
-should remain reusable across compatible architectures, objectives, and
-readouts, so a new question for a foundation model need not require learning
-the same core structure again. Execution preparation is one consequence of
-that reuse, rather than its entire purpose.
+Prepare admissible dependencies and the inputs that decide them wherever the
+model can state those restrictions. A structural exclusion can avoid even
+constructing a candidate. A runtime condition can narrow the current work
+before reading participants. An observed zero and a small learned score each
+need their own derivative contract before they justify skipping work.
+Changing a numerical value usually advances a value generation. Changing
+identity, membership or the dependency law requires checking the affected
+structural epoch and preparation.
 
-Cellerator models are virtual: their logical entities, relationships, learned
-computations, and optional state are independent of the allocations, processes,
-and devices that realize them. One logical model may be materialized lazily,
-executed in parts, batched across cellular contexts, or distributed across
-devices. Its meaning survives changes in physical organization. Virtual refers
-to this separation of model meaning from storage and execution placement.
-
-This is a source of computational opportunity. Designing a model around a
-system whose structure can legitimately be established before repeated
-evaluation allows representation, neural composition, memory, and execution to
-be specialized together. Cellerator should make these choices accessible as
-reusable computational building blocks beneath cells and models. Their purpose
-is to make biological modeling more expressive and efficient, including during
-training, rather than merely to store a dataset in another format.
-
-### Structure can be prepared and reused
-
-Structure may be supplied, discovered from data, or learned. Predetermined
-structure includes admissibility restrictions and the inputs required to
-evaluate conditions, even while the active interactions change. Applicable
-biological or model constraints establish these restrictions; a reuse interval
-records how long preparation remains valid. Values, parameters, and activity
-may change while compatible structural preparation remains reusable. Changes to
-membership, connectivity, or the assumptions behind eligibility must invalidate
-the affected preparation explicitly.
-
-For example, labelled expression data can supply canonical feature identities
-and measurements from which Cellerator derives candidate feature groups and
-blocking layouts. A model may use dense learned interactions inside selected
-groups and selective or dense interactions between them. Reordering an existing
-computation preserves its logical interactions; choosing to exclude interactions
-is a separate model assumption or learned structural decision. Data-derived
-grouping alone does not establish biological independence or causality. Supplied
-and learned structure remain possible, and models that need ordinary dense
-computation remain first-class.
-
-With a reusable structure, Cellerator can aim to prepare address maps,
-incidences, work grouping, and operation-specific schedules once; reserve
-persistent buffers for the required extents and capacities; and specialize
-kernels around the resulting layouts. Many logical blocks can occupy one or a
-few large allocations with lightweight descriptors. A block is a unit of
-structure or work, not necessarily a separate allocation. Preparation can remove
-repeated discovery, indexing, allocation, and some conversion or routing from
-the repeated evaluation path. Forward and backward operations must preserve the
-mapping between physical values or gradients and their logical identities.
-
-### Physical realization and library reuse
-
-Cellerator owns useful specialist numerical representations and the kernels
-that consume them. Conventional dense and sparse representations, including CSR,
-should reuse established implementations such as ATen where suitable. Native
-C++ can link ATen directly and use its device buffers without Python dispatch.
-Specialist containers may use ATen allocations, native allocations, or borrowed
-external storage according to their contracts. Extending the available tensor
-representations does not require recreating a general tensor, autograd, or
-optimizer system. A universal tensor superclass, namespace reorganization, or
-one tensor allocation per biological module is not prescribed here.
-
-Distribution is another realization of the same logical model. Shared structure
-can describe blocks consumed by device-local learned heads or other components,
-with values and parameters placed where their computations benefit from
-locality. The runtime may share supported allocations, replicate data, or move
-it explicitly; actual device accessibility, ownership, synchronization, and
-communication costs remain part of the execution contract. A virtual model
-need not be fully materialized on every device or have one physical copy for
-every cell that uses shared computation.
-
-This section records design intent. The [implementation record](current_implementation.qmd)
-bounds existing containers, preparation, numerical operations, and distributed
-execution. The performance opportunity is to specialize around reusable system
-structure; a demonstrated advantage still requires measurements that include
-discovery, preparation, packing, movement, maintenance, and execution over the
-intended reuse interval. [Layout and execution](layout_execution.qmd) separates
-those lifetimes and costs.
+Reusable biological constraints can serve several compatible architectures,
+objectives and readouts. Per-cell conditions, tapes, device readiness and
+parameter revisions have shorter or different lifetimes. A packing plan maps
+the same calculation to new addresses. A change in which interactions the
+model allows changes the model being evaluated. Price discovery, preparation,
+refresh, packing, movement and synchronization over the actual reuse interval.
+[Layout and execution](layout_execution.qmd) · [Performance and validation](performance_validation.qmd)
 
 ## Modeling and neural-network backbone
 
-**Conceptual direction recorded 2026-10-31.** The missing backbone is the coherent
-modeling experience that connects biological information, learned computation,
-and the questions a model is trained to answer. Existing numerical, interaction,
-state, and execution mechanisms are foundations for it. Their presence does not
-by itself provide a complete biological neural-network framework.
-
-The following six concerns are complementary responsibilities, not a mandatory
-pipeline, package layout, class hierarchy, or implementation plan. They preserve
-the biological ML ambition above while keeping the public experience minimal.
+A model author should be able to combine the following responsibilities
+directly. A single model component can serve several of them, and a
+particular learning problem may need only a subset.
 
 ### Biological information and learned representations
 
-Distinguish molecular identity, measured values, experimental context, history,
-and inferred information. Feature identity should survive storage reordering;
-repeated events involving one gene remain distinct occurrences. Models may use
-expression features, event histories, molecular graphs, latent arrays, regulatory
-memory, or hybrids. A cell makes the cellular subject and relevant information
-addressable without asserting a complete or uniquely defined biological state.
-Compatibility between representations depends on their meaning and available
-information, not merely matching dimensions.
+Keep molecular and cell identities, measured values, observation status,
+experimental context, history and inferred values explicit. Repeated events
+involving one gene are distinct occurrences. Models can use arrays, events,
+graphs, regulatory memory or a combination. Representation reuse depends on
+what the coordinates mean and what information they retain.
 
 ### General trainable composition
 
-Provide coherent composition of learned modules, shared parameters, gradients,
-and ordinary neural operations with structured biological computations. Dense
-transformations, normalization, residual connections, attention, recurrence,
-and conditional modules should remain natural choices. Reuse established neural
-infrastructure where it serves these needs; the ambition does not require
-reimplementing every conventional layer or optimizer. Cellerator's contribution
-is preserving useful biological identities and relationships through composition
-without repeatedly reconstructing them in application-specific glue. Native
-execution and alternative backends remain possible.
+Compose ordinary transformations, normalization, attention, residual and
+recurrent layers with biological operators and learned readouts. Share
+parameter owners and accumulate the derivatives of all uses. Reuse established
+layers, differentiation and optimizers when they serve the computation.
+Cellerator's native operations and data contracts also support direct use.
 
 ### Learned interactions
 
-Make it natural to express which participants interact, under what context,
-through what learned computation, and how their contributions combine.
-Participants may be genes, peaks, proteins, latent features, overlapping modules,
-or cells. Relationships may be supplied, discovered, dense, sparse, or conditional;
-attention belongs naturally in this family. Models should be able to learn
-participation as well as interaction strengths without assigning every module a
-predetermined biological role. Known regulatory structure may inform a model
-without delimiting the relationships it can discover.
+Specify which features, proteins, modules or cells participate jointly, what
+regulates the interaction and how contributions combine. Participants can
+overlap. Known relations may constrain a model in a declared domain or guide
+a search that includes other relationships. Dense attention, restricted
+attention and explicitly parameterized joint mechanisms make different
+assumptions and can compose in the same model.
 
 ### History, memory, and conditional behavior
 
-Histories, interventions, environmental conditioning, recurrent memory, and
-temporal prediction should be natural architectural ingredients. Autoregressive
-event models, recurrent networks, and explicit dynamical systems express
-different forms of this capability. Shared parameters, cell-specific computational
-context, and biological observations remain distinct. A model may learn behavior
-through distributed history-dependent computation without declaring one explicit
-biological state vector. Static models need neither a clock nor a transition rule.
+An event model, recurrent program or explicit transition law can use
+interventions, environmental signals, neighbors and selectively retained
+history. Shared parameters can support different behaviors as the private
+states diverge. A lineage model specifies which fields daughters inherit,
+partition or reset. A static model can use labeled measurements directly.
 
 ### Readouts and learning questions
 
-Connect representations to conditioning information, requested predictions,
-available observations, targets, and objectives. Masked reconstruction, event
-prediction, perturbation response, trajectory learning, and multimodal prediction
-provide different constraints; preserve those differences instead of imposing a
-universal loss or observation model. A shared auxiliary model can derive ATAC
-predictions from suitable Karyoplast representations or context and be trained
-separately or jointly, as the experiment requires. Preserve the distinction
-between a measured view and a predicted one. Neither representation structure
-nor an objective's name establishes the resulting scientific claim.
+Masked reconstruction, event forecasting, perturbation response and
+multimodal prediction constrain different aspects of a system. Declare
+the requested predictions, actual numerical conditions, observed targets and
+loss. A shared auxiliary model can learn an additional view when its input
+retains the necessary information and appropriate supervision exists.
 
 ### Reusable model construction and training
 
-Make these components fit together into complete trainable models, including
-selected trainable or frozen components, combined objectives, heterogeneous
-batches, and reusable pretrained components. Cellular encoders, conditional
-predictors, event models, recurrent models, and interacting-population models
-are useful conceptual families and compositions, not a fixed model catalog.
-The framework should support individual and collective learning questions;
-cell-level addressability does not require statistical independence or a
-separate loss for every cell. Model definitions should retain their meaning
-across efficient execution and reuse.
-
-### Existing foundations and remaining capability gaps
-
-This is the source-oriented architectural assessment recorded before the
-2026-10-31 NN foundation implementation, not a
-completion checklist or a replacement for the dated
-[implementation record](current_implementation.qmd). The existing mechanisms
-have different backend and validation boundaries. The remaining work includes
-coherence and generalization of interfaces, not just adding more kernels or
-renaming existing classes.
-
-The 2026-10-31 implementation provides a general Python `Cell`, explicit
-dynamical wrappers, feature encoding, relation attention, shared readouts, and a
-trainable grouped-linear adapter. The current native C++ interface passes
-concrete data directly to models. Read the [NN foundation guide](nn_foundation.qmd) and
-[dated implementation record](current_implementation.qmd) for current contracts
-and qualification. The table below preserves the motivation for that work;
-the broader modeling capabilities remain open-ended.
-
-The subsequent biological-meaning pass adds optional model-local feature
-bindings, prepared occurrence relations, identity-labelled prediction queries,
-explicit supervision alignment/reduction, and biological manifests beside
-weights. Shared interaction programs compose existing attention with contextual
-learned queries. These connect neural operations to declared participants and
-learning questions while retaining raw tensor composition. Numerical conditioning
-must actually alter the registered computation; descriptive context alone does
-not do so. None of these interfaces supplies a universal ontology, complete
-cellular state, automatic hard-topology discovery, or scientific identifiability.
-Their current implementation is Python-facing; the first-class native modeling
-target below remains broader.
-
-| Concern | Existing machinery to build on | Remaining conceptual capability |
-|---|---|---|
-| Information and representations | Feature identities, ranked/event vocabularies, sparse and ragged state, event histories, and explicit caller-prepared data boundaries. | A coherent model-facing vocabulary spanning measured, historical, and learned information without requiring one persistent state representation. |
-| Trainable composition | A small `nn` surface for Product2, mechanisms, and shared-support relations; optional Torch learned dynamics, gated interactors, event heads, and expert banks. | Natural general neural composition across structured biological representations and ordinary modules, with clear parameter and gradient ownership. |
-| Interactions | Directed, bipartite, and hyperedge computations, activity gates, sparse support, worklists, and numerical attention/dispatch operations. | A unified modeling experience for learned participation, contextual computation, and aggregation across dense, sparse, and overlapping relationships. |
-| History and behavior | Explicit model/cell transition APIs, external state references, trajectories, events, and population context/lifecycle mechanisms. | General history-conditioned and recurrent modeling that composes with static encoders and does not make `advance()` the universal model operation. |
-| Readouts and questions | Observation callbacks, an event prediction head, observation-conditioned inference, and trajectory loss contexts. | Shared trainable auxiliary views and composable biological objectives with explicit conditioning, target, and representation dependencies. |
-| Model construction and training | A trajectory-window training adapter, shared-parameter expert execution, and focused differentiable dispatch paths. | A coherent construction and training experience across static, generative, recurrent, multimodal, and population models; complete-model validation remains separate. |
-
-Useful source entry points are the [neural interface](../python/cellerator/nn.py),
-[learned adapters](../python/cellerator/adapters/torch.py),
-[trajectory training adapter](../python/cellerator/adapters/training.py),
-[interaction mechanisms](../python/cellerator/interactions/core.py), and
-[current model/cell contracts](../python/cellerator/modeling/core.py). Read their
-actual contracts before operationalizing this direction; a named module or
-working primitive does not establish the broader capability in the final column.
-
-### How the concerns combine
-
-| Modeling case | Combination of concerns |
-|---|---|
-| Geneformer-like encoder | Biological feature representations, contextual interactions, aggregation, and reconstruction or representation objectives. |
-| Karyoplast | Event representations, history-dependent computation, shared conditional modules, generative objectives, and auxiliary readouts. |
-| Cytoplast | Many private cellular contexts using shared learned computation, with coupling, environmental inputs, and individual or collective objectives. |
-
-These are motivating design cases, not instructions to implement those projects
-inside Cellerator. Execution should exploit identities, conditional participation,
-reuse, and interaction locality through suitable layouts, kernels, batching, and
-placement while preserving mathematical meaning. Model sharing preserves that
-meaning for reuse. Both serve the modeling and learning backbone.
-
-Operationalization remains a separate user-directed step. This section does
-not select APIs, prescribe an implementation sequence, or authorize development.
-The architectural test is whether a researcher can express a biological learning
-question more directly and turn it into a trainable, efficient model because
-Cellerator supplies the appropriate computational vocabulary.
+Complete models can combine trained and frozen components, multiple
+objectives, ragged batches and pretrained computations. An individual cell
+can remain addressable in a joint population objective. Preserve model
+meaning when changing physical execution or loading a reusable component.
+The native and optional Python guides describe the authoring routes and their
+current contracts. The dated implementation record gives the evidence
+boundary for each capability.
+[Native model authoring](native_nn.qmd) · [Python neural foundation](nn_foundation.qmd) · [Implementation record](current_implementation.qmd)
 
 ## First-class C++ and Python modeling {#cpp-and-python-modeling}
 
-**Design direction recorded 2026-10-31.** Cellerator should be an intuitive
-biological ML modeling framework in C++ as well as Python. Its C++ interface
-should be at least as expressive for the framework's biological and neural
-abstractions, with room for native extensions beyond the Python bindings.
-Authoring, composing, training, and extending a model belong in both languages.
-A collection of native kernels beneath a Python-only modeling layer would not
-fulfil this requirement.
+Authoring, composition, training and extension belong in both languages.
+C++ should be at least as expressive for Cellerator's neural and biological
+abstractions. Typed models and result objects are ordinary C++ structs or
+callables. Models use explicit parameter owners and numeric groups, with
+concrete borrowed data views and caller-controlled preparation where needed.
+Templates support useful specialization. Explicit storage and asynchronous
+lifetimes support native HPC use. These conventions give the native interface
+its own shape. No common model superclass, named registration protocol or
+universal tensor facade is needed.
 
-The C++ API should originate as an idiomatic C++ library in which models are
-authored directly. Its types and composition should follow C++ needs rather
-than mirror a Python class hierarchy, constructor vocabulary, or registration
-pattern. Backend reuse must not turn the public API into a cosmetic wrapper
-around LibTorch's frontend. Native biological components should be usable and
-extensible as ordinary C++ library facilities, with Python bindings and adapters
-exposing shared mechanisms rather than determining their native design.
-Python-specific model composition and extensions remain legitimate.
-
-The shared foundation is the biological meaning of the computation: feature
-identities and occurrences, eligible interactions, conditioning and history,
-learned representations, readouts, supervision, and parameter sharing. Neither
-language should impose an explicit cell lifecycle or a universal tensor layout.
-Equivalent model definitions should preserve those meanings across interfaces,
-even when their syntax and extension mechanisms differ.
-
-### Strengths to foreground
-
-| C++ | Python |
-|---|---|
-| Typed model composition, generic algorithms, and compile-time specialization where they improve usability or execution. | Interactive model exploration, runtime composition, and rapid experiments with representations and objectives. |
-| Direct inheritance, callables, and templates for extending biological modules and operators without a Python dependency. | Ordinary Python and `torch.nn.Module` composition, callable readouts, and custom-operation prototyping. |
-| Predictable ownership and lifetimes, reusable workspaces, borrowed storage, and specialized dynamic layouts. | Convenient integration with scientific data tools, training utilities, notebooks, and analysis workflows through explicit owner-defined data boundaries. |
-| Native HPC embedding, CPU parallelism, CUDA integration, and control over batching, memory, and communication when needed. | Orchestration of the same native work through coarse batched calls, with access to advanced execution controls when needed. |
-
-These are complementary strengths, not exclusive roles. C++ should support
-exploratory model construction and ordinary training; Python should support
-large-scale execution and novel native extensions. Python orchestration can
-invoke the same native computation, so language choice alone establishes no
-performance advantage.
-
-### Intuitive authoring with an explicit advanced path
-
-A C++ model author should be able to compose a feature encoder, a contextual
-interaction, ordinary neural layers, and selected readouts around a biological
-objective without writing binding code or manually wiring every allocator,
-stream, and backend registration. Safe ownership defaults and ordinary C++
-composition should make the common case concise. Explicit views, preparation,
-storage, and stream controls should remain available when the model needs them.
-Value and reference semantics, constructors, containers, and generic interfaces
-should fit ordinary C++ practice. Extension should not require imitating a
-Python object's attribute machinery or registration conventions.
-RAII ownership must account for asynchronous work retaining borrowed resources;
-returning from a host call does not necessarily end their use.
-
-Inheritance is useful for runtime substitution and heterogeneous collections;
-templates and callables are useful for typed specialization and local
-composition. Use each where it helps, rather than forcing every model through
-one base class or duplicating Python's object conventions. Batch execution
-should not require per-cell cross-language callbacks. Native-only consumers
-should be able to build and link the selected facilities without an interpreter.
-
-Reuse existing tensor libraries, differentiation, conventional layers,
-optimizers, and communication facilities. LibTorch can supply useful machinery;
-its module registration and C++ ergonomics need not define Cellerator's public
-modeling experience. A more convenient Cellerator interface should preserve
-backend interoperability and parameter ownership rather than hide a second
-parameter copy. This direction does not require a new universal autograd engine,
-operator registry, or reimplementation of standard neural layers.
-
-### Shared contracts and the current gap
-
-Native mathematical operations should have explicit contracts independent of a
-particular binding. C++ and Python composition should agree on identity/layout
-effects, precision, mutation, derivatives, ownership, and lifetime. Preserve one
-logical owner for shared parameters across readouts and adapters. Keep
-language-specific extension points open: not every C++ template or Python
-callable needs a counterpart in the other language. Supported cross-language
-model exchange must declare its limits rather than promise serialization of
-arbitrary user code.
-
-For example, a gene-aware expression encoder should be natural to define and
-train in C++; a Karyoplast-style history model should permit custom native
-interactions and shared auxiliary readouts; a Cytoplast-style population should
-embed shared learned computation in a native HPC application. Python should
-offer the corresponding biological concepts alongside its data and training
-ecosystem. These remain motivating model families, not architectures imposed
-by the framework.
-
-The [native NN foundation](native_nn.qmd) now provides a C++ authoring route
-alongside the Python-facing foundation. Its parameter owner is explicit and
-separate from composition: ordinary model structs allocate through numeric
-groups, invoke concrete callable components, and return their own result types.
-It has no named module registration or member visitor protocol. Typed readout
-objects and prepared queries preserve biological meaning without requiring a
-runtime view registry or duplicated string labels in computation.
-
-Primitive borrowed views, explicit allocation owners, typed identities, and
-compile-time composition are part of the native experience. The first training
-backend uses ATen tensors honestly; Cellerator-specific data representations
-remain separate. Cellerator C++ and CUDA targets require at least C++20; its
-C++20 named modules are available through the normal package when enabled. The
-language compiler is maintained separately in
-[Texo](https://github.com/tumlinso/Texo). CUDA translation units use Cellerator's
-public headers and do not compile named modules.
-The [dated implementation record](current_implementation.qmd) and qualification
-artifacts bound these capabilities. They do not establish complete parity for
-every backend or the framework's full biological ML ambition.
+Python supports interactive experiments, runtime composition and integration
+with scientific data and training tools. Bindings adapt native contracts and
+can use coarse batched calls. Both languages preserve identities, extents,
+mutation and derivative semantics. LibTorch and ATen may supply standard
+layers, tensors and autograd while models keep explicit ownership. The
+optional C++20 named module is a host interface. CUDA translation units use
+the public headers.
+[Native model composition and parameters](native_nn.qmd) · [Python bindings](development/python-bindings.md)
 
 ## Cells, representations, and auxiliary views
 
-Native C++ models are ordinary typed callables. Operations take the specific
-data they consume, including event ranges, expression rows, pooled state, or
-model-specific representations. Ordered token ranges and expression values can
-use borrowed array or matrix views over caller-owned storage. The caller keeps
-biological identity and feature labels distinct from storage position.
+A model can make a cell and its relevant information addressable through
+an observation, learned features, a history, private memory, or a reference
+to distributed context. The design calls for a minimal interface that can use
+these sources without requiring one materialized state vector. Native C++
+uses typed inputs and a caller-controlled lifetime. The Python information
+handle can refer to an existing program. Explicit transitions add state,
+time and effects for models that need them.
 
-A continuing model can evaluate a transition into caller-provisioned storage
-and publish state, clock, and generation after validation. The storage owner
-controls snapshot retention, asynchronous completion, and reuse. Observation
-and learned readouts are separate operations. See the
-[native guide](native_nn.qmd#use-native-data-views-directly) and the
-[relation example](../tests/framework/native/cell_relation_example.cc).
+### An auxiliary ATAC model for Karyoplast
 
-The modeling goal remains to make the information relevant to a question
-addressable without requiring one complete, persistently materialized cell
-vector. Relevant information may be distributed across features, inferred
-context, event history, recurrent memory, or learned representations. Static
-and limited-domain objectives are first-class. A model evaluates conditions;
-the operation's typed arguments expose the information it requires.
+A researcher should be able to train an auxiliary model that predicts selected
+ATAC peaks from a Karyoplast cell. Its source may be named regulatory
+features, a learned intermediate, relevant history or a combination of
+these. A static encoder can use the same readout idea. Attach the auxiliary
+model to the shared computation so that each prediction uses the cell's
+own context while every cell can use the same auxiliary weights. Train
+the auxiliary model against an aligned measurement, either with the base
+frozen or jointly through appropriately retained gradient paths.
 
-### Motivating request: an auxiliary ATAC model for Karyoplast
-
-Given suitable supporting data, a user should be able to train a separate
-auxiliary model that derives another view of a Karyoplast cell, such as its
-ATAC peaks. Attach the readout to the shared learned program so many cells can
-use the same auxiliary parameters. A cell's individual history or context
-determines its prediction without requiring its own copy of either model.
-The auxiliary readout may itself be a substantial learned model; it is not
-restricted to a linear head.
-
-The readout's source must be selectable: a named representation, intermediate
-features, history-dependent context, or a composition of available features.
-Do not require all readouts to consume a single canonical cell embedding. A
-convenient final embedding may discard information useful to an auxiliary
-task. The availability of training data does not by itself establish that a
-particular representation retains the information needed for the new readout.
-
-Training only the auxiliary model with a frozen base and jointly training the
-base and auxiliary model are distinct, explicit choices. Preserve the
-appropriate gradient paths. Measured ATAC data and model-predicted ATAC views
-must remain distinguishable; auxiliary predictions are not new measurements.
-The same mechanism should accommodate other readouts and model families.
-
-Illustrative syntax only; these methods are not established public APIs:
-
-```python
-karyoplast.add_view("atac", atac_decoder, source="regulatory_features")
-
-cell = karyoplast.bind(history=events)
-peaks = cell.predict("atac")
-
-# The same request over a batch of cell handles.
-peaks = karyoplast.predict(cells, view="atac")
-```
-
-The durable requirement is this small modeling experience, not these exact
-spellings. Users should not have to construct separate task, view, and session
-objects for every prediction. Those concepts may support the implementation
-and advanced composition without imposing a mandatory public object hierarchy.
-Auxiliary views should be usable with static encoders, autoregressive models,
-recurrent systems, and explicit dynamical models alike.
-
-### Performance and ownership requirements
-
-- Keep shared base and auxiliary parameters separate from lightweight cell
-  handles and cell-specific context. Avoid parameter duplication per cell.
-- Compute requested views lazily and reuse valid intermediate representations.
-  Do not require dense state decoding, permanent materialization of every
-  possible view, or unnecessary host/device copies.
-- Make batches a native execution path rather than a Python loop over cell
-  objects. Preserve sparse, ragged, structured, and device-resident data where
-  their operation contracts permit it.
-- Retain gradients when training requires them; a view must not silently detach
-  a representation or force a conversion through a non-differentiable format.
-- Cache reuse must account for the source history/context, selected
-  representation and conditioning, and base/readout parameter revisions.
-  Updating a model or changing the cell's available information must not return
-  a stale prediction as current.
-- Distinguish semantically necessary recurrent memory from reconstructible
-  caches and temporary activations. Physical eviction must preserve the
-  model's declared information dependencies.
-
-Native readout and query composition works with caller-defined models and
-concrete results. The requirements above guide representation and execution
-choices for each model.
+Evaluate a requested view lazily and batch compatible requests. Reuse an
+intermediate when the source representation, conditioning, history and
+model revisions still match. Preserve the distinction between measured ATAC
+and a predicted view, and return cell and peak identities with predictions.
+This design request guides future work. Current typed and optional Python
+compositions have specific support described by their authoring guides.
+[Native readout composition](native_nn.qmd#compose-interactions-readouts-and-learning-questions) · [Python neural foundation](nn_foundation.qmd) · [Static readout example](biological_framework.qmd#a-static-model)
 
 ## Scientific questions and identifiability
 
-Preserving identities and making context-dependent interactions explicit may
-make a question clearer in the architecture and its learning objective. This
-can make relevant components easier to investigate. Biological naming or
-structure alone does not establish causality, molecular interpretation, or
-identifiability, and known regulatory relationships need not be hardcoded.
-
-Identifiability is relative to a question, an admissible model family,
-assumptions, and the observation experiment. Appropriately sampled dynamics,
-natural excitation, lineage, interventions, or other forcing can constrain a
-feature within a defensible model class. Identifying a dynamical feature does
-not require identifying every latent coordinate or biochemical realization.
-Latent-state ambiguity therefore cannot justify a universal impossibility claim.
-
-Cellerator should make the intended question and available constraints natural
-to express in models and training. GlassHelix investigates which inferential
-conclusions are formally justified under those conditions. Keep the model's
-representational choices, the constraints supplied by observations and losses,
-and the resulting scientific claims distinct.
+Identifiability is relative to the scientific question, admissible model
+family, assumptions and experiment. A measurement can constrain a predicted
+view while leaving multiple explanations for its regulation. Perturbations,
+time-resolved observations, natural excitation and lineage can help
+distinguish explanations within a model class. Some questions can be resolved
+even when latent coordinates remain ambiguous. Relate the empirical claim
+to the observations and objective that support it. GlassHelix investigates
+formal inferability. Cellerator supplies reusable representations, learning
+and numerical machinery.
 
 ## Core concepts and ownership
 
-Keep these concepts related but distinct:
+Cellerator owns biological representations and sequence meaning, composable
+neural and numerical operations, derivatives, support and layout preparation,
+and reusable execution services. For each operation, declare logical domain
+and order, participating occurrences, parameter and value generations, physical
+mappings, runtime bindings and lifetimes. A learned router selects a
+mathematical computation. Placement and scheduling preserve those selections
+and their revisions when they choose where and when to evaluate it.
 
-1. **Learning question and objective:** what is to be learned, what observations
-   and conditioning are available, and which claims the loss and experiment
-   can constrain.
-2. **Representations and composition:** how observations, learned features,
-   optional persistent state, and neural components fit together.
-3. **Identity and structure:** which modeled entities and relations exist, with
-   stable domain and order identity.
-4. **Activity and eligibility:** which entities or relations participate in a
-   particular evaluation; dense participation remains a valid choice.
-5. **Values and parameters:** learned parameters, activations, optional persistent
-   state, and their distinct ownership and generations.
-6. **Logical and physical layout:** how logical identities map to storage and
-   execution representations, including the inverse mapping needed for values
-   and gradients.
-7. **Prepared execution and runtime state:** reusable operation preparation,
-   allocations, streams, device bindings, and actual execution lifetime.
+| Project | Role |
+|---|---|
+| Cellerator | Reusable learning, routing, state and history, dispatch, placement and execution. Current backends and qualifications are operation-specific. |
+| Karyoplast | Scientific model of cellular behavior. Its “shared genome” refers to one set of trainable parameters. The model chooses its biological laws, private state, observations and objectives. |
+| Cytoplast | Proposed population application for shared learned computation. It can use Cellerator's mechanisms while choosing deployment, lifecycle, environment and resource-use policies. |
+| FrameShift | Logical lifecycle and orchestration. Resuming numerical work also requires valid model state, pending inputs and parameter revisions. |
+| Texo | Language compiler, its intermediate representation, tools and compiler validation. Cellerator owns numerical geometry planning and preparation of operation-specific execution. |
+| AnnData++ and Cellerator native I/O | AnnData++ owns standalone file and array access. Cellerator's optional I/O adapters fill native buffers, and its single-cell components operate on native views. |
 
-A value update should not imply a structure rebuild unless the operation
-contract requires it. Discovering eligible work is not the same as choosing a
-physical layout, and neither alone proves adaptive execution. Keep biological
-identity separate from an ordering selected for physical efficiency. Record
-conversion, allocation, reuse, invalidation, stream, and complete-cost
-boundaries per operation.
-
-| Concern | Owner | Cellerator boundary |
-|---|---|---|
-| Tensors, standard layers, autograd, optimizers | PyTorch and other numerical/ML backends | Reuse established infrastructure where useful; keep Cellerator's native operations and backend choices first-class. |
-| Biological representations, neural compositions, reusable objectives and training mechanisms | Cellerator | Make biological learning natural without requiring cell instances, transition rules, or a particular network family. |
-| Model configuration, serialization, pretrained loading, and sharing interfaces | Cellerator | Preserve the model's biological input/output meaning and dependencies; integrate with existing artifact services. |
-| Reusable cellular relations, support, dynamics, and operations | Cellerator | Define composable contracts and native entry points, with dynamics as one capability. |
-| Scientific interpretation and model assumptions | Karyoplast, Cytoplast, Blastback, other consumers | Consumers choose biological meaning and validate their models. |
-| Formal inferability of mechanisms or features | GlassHelix | Investigate question-specific identifiability and assumptions; Cellerator supplies reusable modeling and learning machinery. |
-| Sequence-grounded representations | Cellerator | Preserve exact sequence, strand, validity, and source coordinates through packing and prepared regulatory execution. Use shared native layout and execution owners. |
-| Single-cell methods | Cellerator Preprocess and Velocity components | Own preprocessing and RNA velocity over native views. |
-| AnnData buffer reads | Cellerator | Read backed selections into native buffers through the optional AnnData component. |
-| Persistence, sharding, transport, delivery | Owning systems | Cellerator consumes explicit data boundaries and does not own dataset custody. CellShard source is retained but detached from supported Cellerator builds and installs. |
-| Native H5AD and Zarr I/O | AnnData++ | Maintain the file and array APIs independently. The standard build bundles a pinned source revision. |
-| Broader single-cell analysis | AnnData ecosystem, Scanpy, RAPIDS-singlecell | Retain the wider analysis ecosystem and its own method contracts. |
+The Cytoplast bootstrap charter includes numerical execution, a boundary that
+overlaps Cellerator's existing scope. The division above describes the design
+direction for reusable mechanisms and application policy. Karyoplast and
+Cytoplast remain motivating use cases with their own validation.
+[Karyoplast terminology](https://github.com/tumlinso/Karyoplast#the-conceptual-vocabulary) · [Cytoplast charter](https://github.com/tumlinso/Cytoplast#project-boundaries) · [Current source ownership](development/routing.md) · [Component boundaries](development/component-ownership.md)
 
 ## Model reuse and sharing support {#building-training-and-sharing-cell-models}
 
-**Supporting product framing recorded 2026-10-31.** A coherent model library and
-ecosystem should make the biological ML abstractions above usable and reusable.
-The Transformers analogy concerns this experience; it is subordinate to the
-governing biological ML ambition. Researchers should be able to construct and
-train cell models, load and adapt pretrained models, attach additional learned readouts, and share usable
-model packages. This is an architectural direction; it does not assert that
-these interfaces are already implemented or settle their method names.
+A reusable model package should carry its architecture, weights, dependencies,
+biological input identities and order, preprocessing, conditioning and declared
+outputs. An attached view needs its source representation, base revision and
+own weights. Record the objective, assumptions and validation so another
+researcher can determine which questions the model serves. Keep model packages
+independent of a cell's private history, transient device placement or a
+particular population checkpoint.
 
-Keep this experience minimal across different model families. A Geneformer-like
-encoder can operate on expression observations, Karyoplast can condition on a
-cell's event history, and Cytoplast can coordinate many private contexts using
-shared learned modules. Common construction, training, and sharing conventions
-should preserve those differences. They must not require tokenization, a
-transformer, a clock, a state-transition rule, or one canonical latent vector.
-
-A reusable model package should preserve enough information to instantiate and
-interpret the model, with explicit references to any external dependencies:
-
-| Concern | Information to preserve where applicable |
-|---|---|
-| Learned computation | Architecture configuration, shared parameters, and required component implementations. |
-| Biological inputs | Feature identities, ordering, species or reference vocabulary, modality and representation conventions, and required preprocessing or conditioning. |
-| Available outputs | Supported predictions and views, attached readout parameters, and the source representations and base-model revisions those readouts depend on. |
-| Learning meaning | Documented objectives, supervision and conditioning, intended questions, assumptions, and bounded evaluation evidence. |
-| Reuse and compatibility | Versioned loading contracts, component dependencies, and execution requirements needed to reproduce the declared computation. |
-
-These are information responsibilities, not a fixed file format, mandatory
-class hierarchy, or promise that every model answers every biological question.
-For example, sharing an auxiliary ATAC readout should preserve its relationship
-to the base model and source representation; loading it does not turn a
-prediction into a measured ATAC profile.
-
-Keep shared model artifacts distinct from individual cellular histories,
-private recurrent memory, and training or population checkpoints. Those may
-have their own save/resume contracts without becoming prerequisites for loading
-every model. Device placement, expert residency, batching, and specialized
-layouts remain execution concerns. Portable model meaning must not depend on
-one transient placement, and portability must not force dense materialization
-or replace native C++/CUDA execution with a mandatory Torch implementation.
-
-Cellerator should own the model serialization, loading, and sharing interfaces
-while reusing established artifact hosting and delivery. A possible
-[Hugging Face Hub integration](https://huggingface.co/docs/hub/models-adding-libraries)
-would be one supporting interoperability route, and library registration could
-be a later milestone. Neither defines Cellerator's distinctive purpose or
-implies scientific endorsement, package maturity, or measured speedup. This framing authorizes no integration, registration, publication, or
-code change by itself.
-
-## Proposed package shape
-
-This layout shows durable ownership destinations. The current-source route map
-is maintained separately in [developer routing](development/routing.md); it
-records current paths, owner, consumers, evidence, disposition, and maturity.
-Until a unit has moved with its build targets, consumers, tests, and evidence,
-its current path remains authoritative.
-
-Package placement does not define a mandatory modeling pipeline. In particular,
-existing state-transition packages and the current small `nn` surface do not
-make dynamics the framework core or impose a ceiling on learned architectures.
-This clarification changes architectural intent, not implementation paths.
-
-```text
-include/Cellerator/                 # public native contracts, including concrete data views
-  structure/ support/ indexing/     # identity and reusable work preparation
-  layout/                           # logical-to-physical mapping contracts
-  ops/<family>/                     # open-ended native operation families
-src/                                 # native implementations, grouped by owner
-  common/ structure/ support/ indexing/ gating/ layout/
-  ops/<family>/                     # numeric, matrix, process, sparse, etc.
-  interop/torch/                    # optional native LibTorch and ATen adapters
-python/bindings/                     # compiled Python extension sources
-python/cellerator/                   # installed Python package
-  nn/ ops/ adapters/ torch/           # neural compositions, operations, integrations
-  interactions/ inference/            # relationships and inference mechanisms
-  modeling/ state/ events/ dynamics/  # optional model state, histories and evolution
-  execution/ experimental/            # execution services and research candidates
-bench/ experiments/                  # candidates and bounded evidence
-```
-
-Native source and public header paths follow their owners. Structure owns
-identity and indexing. Geometry owns declared support and grouping, and layout
-owns physical projections. Operation families live under `ops/`, with candidate
-selection, preparation, and program submission under `execution/`. Runtime
-owns device sessions and handles. See the [contributor routing guide](development/routing.md)
-for the current source owners. The language compiler is maintained in [Texo](https://github.com/tumlinso/Texo).
-
-### Operation families
-
-Group reusable computation by mathematical and model contract rather than by
-one downstream application. A family should specify its inputs, outputs,
-derivatives, precision, preparation/reuse behavior, supported backend, and
-required identity/layout mappings. Keep the family space open. Do not add
-placeholder modules for imagined future operations.
-
-The `nn` namespace and other model-facing APIs should grow from reusable
-representation, architecture, and learning needs. Their current small size is
-an implementation fact. Reuse normal layers, autograd, and optimizers where
-they already serve the computation; add biological compositions, objectives,
-or native implementations where they improve modeling or execution. Avoid
-duplicating established infrastructure without a concrete purpose. A useful
-learned component need not be a new kernel or a state-transition wrapper.
-
-### Sparse indexing, routing, and gating
-
-Sparse indexing, support, routing, and gating are optional computational
-opportunities. They help identify and execute eligible work when the model's
-structure justifies it; they must not constrain which relationships a model may
-learn or require a dense architecture to adopt sparse machinery. Dense attention
-and dense learned transformations remain first-class. Keep general paths usable
-without unnecessary routing or conversion overhead. Identity-preserving
-structure, support selection, mapping work to mechanisms, and conditional execution each
-need explicit contracts and invalidation rules. The existence of one fast
-candidate does not establish a universal dispatcher or prove complete-model
-speedup. Preserve dense, sparse, and alternate candidates when evidence does
-not select one globally.
-
-### Layout and execution semantics
-
-The [native data structures guide](native_data.qmd) describes the concrete C++
-boundaries for dependency knowledge, specialist value formats, physical maps,
-allocation owners and prepared bindings. Its connected CUDA example has a
-bounded operation/placement contract; it does not define every model or a
-general distributed scheduler.
-
-Layout describes how logical model values are represented physically. It
-must retain mappings that allow values, outputs, and derivatives to return to
-their logical identities. Execution semantics state what is prepared, what is
-reused, what values or structure invalidate it, and who owns device resources.
-Separate discovery from physical realization and actual runtime state. Include
-conversion, setup, allocation, and synchronization in a performance comparison
-when those costs are part of the workload.
-
-Execution fields are an experimental composition layer, not a prerequisite for
-using operations. The current field composes a narrow prepared Product2 Torch
-module on CPU and exposes explicit structure rebinding. It has no JIT or live
-recompilation. Texo owns the language compiler and its IR; Cellerator retains
-numerical geometry planning and operation preparation as separate concerns.
-
-### Experimental and upstream boundaries
-
-Texo owns the language compiler; consult its repository for compiler source and
-current evidence. Cellerator's adaptive fields, tokenization, and candidate
-layout work remain separately labeled by their actual maturity. An
-experimental implementation can still be useful and routed; its location does
-not promote it to a stable API. The single-cell methods use the same
-caller-owned view contracts as Cellerator. For file-backed inputs, Cellerator
-uses AnnData++ to fill native buffers. Scanpy
-and RAPIDS-singlecell remain upstream analysis tools.
+The ecosystem goal is to make learning from cellular structure straightforward
+when researchers construct, train, adapt and share models. Existing artifact
+hosting can support that workflow. Pretrained loading and hub integration
+are prospective facilities with their own implementation and qualification
+boundaries. Current manifests preserve selected biological semantics beside
+weights. [Neural foundation](nn_foundation.qmd) · [Implementation record](current_implementation.qmd)
 
 ## Numerical policy
 
-FP16 is Cellerator's general computation default when an operation's contract
-supports it. It is a first-class arithmetic type for both SIMT and Tensor Core
-implementations; Tensor Core use is an implementation choice, not a condition
-for using FP16. FP32 and FP64 remain available as explicit alternatives, along
-with other types already supported by a particular operation. FP32
-accumulation is appropriate when it improves the operation's error behavior,
-but each operation declares its own policy for storage, multiplication,
-accumulation, and output.
+Use FP16 as the general computation default where the operation supports it.
+FP32, FP64 and other supported precision types remain explicit alternatives.
+Each operation declares its storage, multiplication, accumulation and output
+types. FP32 accumulation can improve error behavior. SIMT and Tensor Core
+paths are implementation choices evaluated under the operation's numerical
+contract. Share type-independent implementations where possible and keep
+type-specific arithmetic or instructions explicit.
 
-Each implemented operation specifies its available precision combinations and
-chooses any default arithmetic at the operation boundary. Author-reported
-tests on biological data support FP16
-as a reasonable approximation so far, but exhaustive scientific validation
-and a general error bound have not been established. Preserve per-operation
-evidence and compare against the upstream/native computation or a suitable
-higher-precision reference. See [Performance and Validation](performance_validation.qmd)
-for the evidence and reporting contract.
+Choose a numerical path using per-operation comparisons with the upstream
+or native computation and a higher-precision reference where useful. Biological
+observations provide workload-specific evidence. Model and data variation
+leave general error bounds and scientific fidelity to be established for
+the intended use. Include conversion, setup, movement and downstream error
+in comparisons that depend on them.
+[Performance and validation](performance_validation.qmd)
 
-Use templates when an algorithm is independent of numeric type; this keeps
-one implementation and one semantic contract across types. Add type-specific
-specialization only where arithmetic semantics, supported instructions, or
-measured performance require it, and keep the declared precision contract
-explicit.
+## Source layout and migration
 
-## Migration rule
-
-Move complete implementation units, not directory names. Before changing a
-route, identify its callers, build targets, installed API, tests, evidence
-records, and archived history. Keep unique native entry points and compatibility
-consumers until each is deliberately redirected. The [routing document](development/routing.md)
-shows current versus target placement; it is an inventory, not a mutable task
-status report. Cleanup is complete only when every current artifact has an
-explicit disposition and every gap is visible.
+Find current paths and ownership through the contributor routing guide and
+numerical operation index. Move source, public entry points, tests, build
+targets and callers together when carrying out an implementation cutover.
+Treat experimental fields and execution routes according to their demonstrated
+contracts and capabilities. [Contributor routing](development/routing.md) · [Operations](operations.qmd) · [Experimental execution fields](development/experimental-fields.md)

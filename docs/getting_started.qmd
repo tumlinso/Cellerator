@@ -1,79 +1,61 @@
 ---
-title: "Getting started"
+title: "Run a host example"
 ---
 
-## Current supported route
+## Continue an event history in C++
 
-The host Python package includes a native Product2 operation and a small Torch
-adapter. The operation accepts CPU FP32 vectors and int64 packet indices. Its
-module owns trainable coefficients through ordinary `torch.nn.Parameter` and
-uses first-order Torch autograd for input and coefficient gradients. This is a
-bounded example, not a claim that all operations work on CPU or that the
-package already provides a full model-building API.
+A cell has observed events `[2, 5, 5]`. Keep that prefix, append two predictions
+to the caller’s storage, and inspect both views. This example exercises the
+lifetime of a history a model could consume. Its prediction rule is deterministic.
 
-Build the host package from the repository root:
+Run these commands from the repository root with CMake 3.28+, Ninja 1.11+ and
+Clang 18+. The executable uses the core C++ headers and runs entirely on the CPU.
 
 ```sh
-CMAKE_GENERATOR=Ninja \
-CMAKE_ARGS='-DCMAKE_CXX_COMPILER=clang++-18 -DCMAKE_CXX_COMPILER_CLANG_SCAN_DEPS=clang-scan-deps-18' \
-python -m pip install .
+cmake -S . -B build/quickstart -G Ninja \
+  -DCMAKE_CXX_COMPILER=clang++-18 \
+  -DCELLERATOR_ENABLE_CUDA=OFF \
+  -DCELLERATOR_ENABLE_HARDWARE_PROBE=OFF \
+  -DCELLERATOR_BUILD_TESTS=OFF
+cmake --build build/quickstart --target cellerator_cell_event_forward_example
+./build/quickstart/cellerator_cell_event_forward_example
 ```
 
-The default Python build enables Python and Product2 while disabling CUDA and
-the optional compiled Torch adapters. `Product2Module` is a Python Torch
-module backed by the native CPU operation; installing it does not require the
-optional CUDA indexed-mechanism adapter.
+Look for these lines in the output.
+
+```text
+extended prefix identity=cell-K prefix=[2,5,5,16] limit=4
+copied earlier prefix identity=cell-K prefix=[2,5,5] limit=3
+second extension identity=cell-K prefix=[2,5,5,16,15] limit=5
+```
+
+The views share the same backing array. Each keeps its own length. Appending
+from the earlier prefix, a foreign buffer or a full buffer is rejected before
+another prediction runs. [C++ example](../tests/cell/event_forward.cc)
+
+## Train shared pair coefficients with Torch
+
+With the [host Python package](development/python-bindings.md) and its Torch
+extra installed, `Product2Module` computes one product per supplied pair.
+For pair $(a_j,b_j)$, the output is $k_j x_{a_j}x_{b_j}$. The index arrays
+fix the two pairs. Torch owns their trainable coefficients.
 
 ```python
 import torch
 from cellerator.nn import Product2Module
 
-coefficients = torch.tensor([0.5, 1.25], dtype=torch.float32)
-a = torch.tensor([0, 1], dtype=torch.int64)
-b = torch.tensor([1, 2], dtype=torch.int64)
-operation = Product2Module(coefficients, a, b)
-
-x = torch.tensor([2.0, 3.0, 4.0], dtype=torch.float32)
-prediction = operation(x)
-loss = prediction.square().mean()
-loss.backward()
-
-optimizer = torch.optim.SGD(operation.parameters(), lr=1e-3)
-optimizer.step()
+op = Product2Module(
+    torch.tensor([0.5, 1.25], dtype=torch.float32),
+    torch.tensor([0, 1], dtype=torch.int64),
+    torch.tensor([1, 2], dtype=torch.int64),
+)
+x = torch.tensor([2., 3., 4.], dtype=torch.float32, requires_grad=True)
+y = op(x)
+y.sum().backward()
+print(y.tolist(), op.coefficients.grad.tolist(), x.grad.tolist())
 ```
 
-The example demonstrates normal Torch parameter and optimizer ownership around
-one specialized operation. Inputs and outputs are CPU FP32 vectors. The module
-does not imply a general biological layer catalogue, GPU execution, higher
-order derivatives, or a model-level scientific interpretation.
-
-## Explore typed relation examples
-
-The [host-only biological relations example](https://github.com/tumlinso/Cellerator/blob/main/examples/biology/README.md) constructs six biological scenarios using Cellerator's public relation and execution-lifetime contracts. It is a small source-level example, separate from the installed Python Product2 route above.
-
-For native single-cell preprocessing, RNA velocity, and AnnData++ file
-access, see the [single-cell build guide](development/single-cell-methods.md).
-
-## Build the host native extension directly
-
-```sh
-cmake -S . -B build/cpu -G Ninja \
-  -DCMAKE_CXX_COMPILER=clang++-18 \
-  -DCMAKE_CXX_COMPILER_CLANG_SCAN_DEPS=clang-scan-deps-18 \
-  -DCELLERATOR_ENABLE_CUDA=OFF \
-  -DCELLERATOR_BUILD_CCELL=OFF \
-  -DCELLERATOR_ENABLE_PYTHON=ON \
-  -DCELLERATOR_ENABLE_TORCH=OFF
-cmake --build build/cpu --target cellerator_python_extensions
-```
-
-The complete build and optional backend boundaries are in the
-[developer reference](developer_reference.qmd) and
-[Python binding guide](development/python-bindings.md). CUDA and compiled Torch
-adapters require a compatible CUDA/Torch toolchain and explicit configuration.
-
-## What to read next
-
-See [model building](model_building.qmd) for composition guidance,
-[operations](operations.qmd) for actual interfaces, and
-[current implementation](current_implementation.qmd) for evidence and gaps.
+Expect `[3.0, 15.0] [6.0, 12.0] [1.5, 6.0, 3.75]`. The middle input
+participates in both products and receives both contributions to its gradient.
+This route uses CPU FP32 values and coefficients, int64 indices, and first-order
+autograd. [More native and optional build choices](developer_reference.qmd)

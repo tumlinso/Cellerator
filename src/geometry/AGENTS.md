@@ -17,8 +17,8 @@ Read before changing CellPack:
 1. repository `AGENTS.md`;
 2. `scope.md`;
 3. `docs/architecture.qmd`;
-4. `docs/cellpack_cp_bp.qmd`;
-5. `docs/core_execution_cp_math.qmd`;
+4. [packed geometry images](../../docs/development/packed_geometry_images.md);
+5. [layout and execution](../../docs/layout_execution.qmd);
 6. this file;
 7. the relevant source, test, benchmark, and historical ledger.
 

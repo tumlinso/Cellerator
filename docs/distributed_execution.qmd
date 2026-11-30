@@ -2,192 +2,168 @@
 title: "Revisioned conditional execution"
 ---
 
-Cellerator keeps model selection, logical parameter versions, physical placement,
-and actual execution separate. The execution endpoint connects these layers
-without changing the selected experts to make placement easier. Native and
-Python reference paths are available; transport and numerical backends retain
-explicit responsibilities.
+A cell can use shared parameters while owning its own activation and history.
+Once the model selects a set of expert occurrences, the runtime can arrange
+those occurrences into device and revision groups. Each contribution returns
+to its original model row. The caller defines the selected work and numerical
+law. The placement planner decides where a feasible execution could occur.
+[Native placement and scheduling](native_scheduling.qmd)
 
 ## From selected work to an executed result
 
-The [runnable CPU example](../examples/framework/scheduled_experts.py) follows
-one complete path:
+Suppose the model selects the following occurrences.
 
-1. Caller-owned `Cell` state supplies inputs. The caller selects sparse
-   `SelectedWork` occurrences, each carrying an exact `ParameterKey`, origin,
-   original row identity, and weight.
-2. `ExpertWorklist` groups those occurrences without dropping duplicates,
-   signed weights, or overlapping selections. `PlacementPlanner` chooses a
-   physical execution strategy using explicit topology and cost metadata.
-3. `BoundExecution(plan, work, work_revision)` binds the resource proposal to
-   that immutable worklist. `ExecutionEngine.submit(..., work_revision=...)`
-   rejects a changed work revision, omitted or substituted rows, infeasible
-   candidates, and invalid dependency order before launching work.
-4. `ParameterStore` pins exact registered revisions. The engine materializes
-   the planned execution copy through `ResidencyManager`, using the selected
-   parameter source. The numerical callback receives an `ExecutionRequest`
-   with exact selections, original occurrence indices, resident parameters,
-   inputs, and the placement decision.
-5. A callback returns one unweighted output per selected occurrence, or a
-   `concurrent.futures.Future` that resolves after all dependent parameter reads
-   finish. The engine restores original selection order and releases pins
-   before reporting successful completion. Replica dependencies retain their
-   producer's pin through the run.
-6. The caller performs its explicit weighted reduction and commits each result
-   to its original state owner. The example uses `Cell.advance` for that commit.
+| Original index | Cell row | Expert | Revision | Weight |
+|---:|---|---:|---:|---:|
+| 0 | A | 7 | 3 | 0.75 |
+| 1 | B | 2 | 9 | 1 |
+| 2 | A | 7 | 3 | 0.25 |
+| 3 | B | 7 | 2 | 0.5 |
 
-```bash
-PYTHONPATH=python python examples/framework/scheduled_experts.py
-```
+`DispatchPlan` retains every occurrence. It groups 0 and 2 into one expert
+segment and keeps 3 separate because it uses another revision. An origin
+`{rank, instance, row}` identifies a model row, including when that row has
+several contributions or an ID that differs from its array offset. The plan
+owns forward and inverse permutations and gathers each distinct origin
+through a caller provider. The callback fills one output row per assigned
+occurrence. Regrouping preserves independent calls when the expert is
+row-separable and any stochastic choice stays keyed to the original
+occurrence. Batch-dependent normalization can change the law on new groups.
+[Native dispatch contract](../src/execution/program/conditional/README.md)
 
-The example prints `{'cell-a': 3.25, 'cell-b': 10.0}` and then publishes a new
-parameter revision. The old bound work still identifies its old revision;
-there is no implicit switch to the latest model while a run is in progress.
-
-A failed callback raises `PlanExecutionError` with completed decision indices
-and partial occurrence outputs. Arbitrary backend side effects cannot be
-rolled back. The engine never replays failed work automatically. A missing or
-evicted planned source fails explicitly rather than substituting an expert or
-silently claiming the original communication estimate.
+Weighted combination restores each origin's original summation order.
+A numerical backward path reverses that map and accumulates repeated uses
+at the original activation and parameter owners. The host
+`transpose_combine` supplies the linear transpose for output cotangents.
+Expert derivatives and route-weight gradients belong to the numerical path.
+The host reference and accelerator paths have different work and allocation
+contracts. [Dispatch implementation](../include/Cellerator/execution/program/conditional/dispatch.hh) ·
+[CUDA gather and combine](framework_cuda.qmd#immutable-dispatch-plans)
 
 ## One logical parameter lifecycle
 
-`ParameterRevision` separates execution parameters, master parameters,
-gradients, and optimizer state. Every role can hold arbitrary backend-owned
-objects. The Python `ParameterStore` owns canonical revision registration and
-current-version selection above its residency manager. Register and publish
-logical versions through the store; direct external removal of its residency
-registrations is unsupported.
+The native `ParameterStore` uses the same `ExpertKey` as dispatch.
+`execute_parameterized` snapshots every exact revision before the first
+input read. An unavailable revision fails before provider or callback work.
+Each numerical callback gets the corresponding immutable
+`ParameterRevision`. The helper runs synchronously on the host. CUDA
+launches and backward reads need leases with their actual completion
+lifetimes. [Parameterized dispatch
+contract](../include/Cellerator/execution/program/conditional/parameter_dispatch.hh)
 
-`publish(expected, next_revision)` checks the exact expected current version.
-`update(expected, backend)` runs a caller-supplied update and publishes with the
-same comparison, so a concurrent stale updater cannot overwrite a newer
-version. Published buffers are immutable by contract: an optimizer must
-allocate replacement storage when an older revision can still be read. The
-store does not infer aliasing or clone arbitrary buffers.
+The store records execution weights, master weights, gradients and optimizer
+state as separately described buffers. Publishing a revision compares
+against the expected current key. Retiring a noncurrent key removes lookup
+availability, while outstanding leases keep its storage alive. A waiting
+callback sees the selected version even after a newer one is published.
+Replace published buffers that still have readers and include all retained
+storage in the residency budget. A version pin supplies identity and lifetime.
+Device readiness depends on the physical runtime. [Native parameter
+store](../include/Cellerator/execution/preparation/conditional/parameter_store.hh) ·
+[Publication and lifetime tests](../tests/framework/native/parameter_store_test.cc)
 
-`prune(expert_id)` removes old versions only after residency confirms that no
-execution or transfer pins remain. Old snapshot objects retain their Python
-object references; retired revision identities cannot be reused. The store's
-`nbytes` counts execution parameter storage. Master, gradient, and optimizer
-allocations remain separately owned and must be included in the caller's
-complete resource budget.
+## Revision-pinned parameter transfer
 
-The native `cellerator::execution::conditional::ParameterStore` in
-[`parameter_store.hh`](../include/Cellerator/execution/conditional/parameter_store.hh)
-uses the same `ExpertKey` as native conditional dispatch. Opaque buffers carry
-shared ownership, byte size, explicit dtype, and device identity. Its
-`ParameterLease` pins an immutable `ParameterRevision`; `snapshot(keys)` takes
-all exact revisions under one lock. Updates run backend callbacks outside that
-lock and compare-and-publish monotonically increasing numeric revisions.
-Retiring a noncurrent version removes lookup availability while existing RAII
-leases retain its storage. Backend deleters for retired versions run outside
-the store lock.
+Link `Cellerator::framework_parameter_transfer` to copy the execution
+weights of an exact selected revision from host to CUDA device memory.
+`ParameterTransfer::upload` accepts a store and key or an existing lease.
+It takes a synchronous host copy into pinned staging, enqueues the H2D
+copy on the supplied stream, and records readiness. FP16, FP32 and packed
+bytes pass through unchanged. The bridge stages execution weights only.
+Master weights, gradients, optimizer state and peer/network movement have
+their own owners.
 
-[`execute_parameterized`](../include/Cellerator/execution/conditional/parameter_dispatch.hh)
-connects native `DispatchPlan` and `ParameterStore`: it snapshots every exact
-expert version before reading inputs and passes the corresponding revision to
-each numerical callback. This is synchronous host orchestration. A CUDA caller
-must retain leases independently through device completion and any backward
-reads. The Python store is an explicit reference counterpart, not a binding to
-the C++ store.
+```cpp
+auto transfer = ParameterTransfer::upload(store, key, upload_stream);
+auto use = transfer.acquire_on(compute_stream);
+auto weights = use.view();
+// Enqueue every consumer of weights on compute_stream.
+use.finish();
+```
 
-## Explicit collective phases
+The copyable ticket holds the exact revision, staging buffer, device buffer
+and readiness event. Its direct `view()` requires a completed upload.
+`acquire_on` inserts a stream wait and retains those resources for a
+separate execution lease. Each independent stream can acquire its own lease.
+Keep the consumer stream alive until `finish()` records its event, and acquire
+a later lease if backward will run after that event. Lease destruction drains
+its completion event or unfinished stream. Use `wait()` to surface errors
+explicitly where the caller can handle them. [Transfer contract and
+header](../include/Cellerator/execution/preparation/conditional/parameter_transfer_cuda.hh)
 
-`DistributedSparseExpertBank` uses a coordinated SPMD collective sequence.
-Every process-group rank must call forward and backward in compatible order,
-including ranks with empty local work. It cannot safely be called as an
-independent per-expert scheduler callback.
+`required_memory` validates the host source without CUDA calls and reports
+two new execution-weight-sized allocations, one pinned host buffer and one
+device buffer. It separately reports source bytes that remain retained,
+including the separately named parameter and optimizer roles. The reported
+source count is conservative when declared buffers alias. Budget staging
+through the last ticket or execution lease. Historical V100 tests checked
+byte identity, exact-revision retention through publication and retirement,
+early ticket drop and downstream stream completion. [Transfer
+fixture](../tests/framework/cuda/parameter_transfer_smoke.cu) · [V100
+qualification](../planning/v100-framework-2026-10-29/REPORT.md)
 
-`ExecutionEngine.submit_collective(keys, device, launch, inputs)` provides a
-separate phase for that contract. It pins the exact local parameter keys and
-passes their resident payload mapping to `launch`. The returned
-`CollectiveExecution` intentionally retains its pins beyond forward. Close it
-only after backward and all device reads finish; use its context manager when
-forward and backward are completed inside that scope.
+## Optional Torch collective
 
-`TorchCollectiveBinding(bank, key_to_expert, routing)` is a concrete optional
-bridge. Each revision payload is a complete module state mapping. The bridge
-uses `torch.func.functional_call` to bind these exact tensors to every local
-bank expert and preserve autograd to the supplied parameters. It does not
-mutate the logical revision or choose routing. Do not overlap functional calls
-using the same bank. The transport adapter owns all-to-all redistribution and
-reverse redistribution; the execution engine does not create process groups or
-turn placement estimates into an autonomous distributed runtime.
+`DistributedSparseExpertBank` is the optional first-order Torch transport.
+The caller supplies a process group, a mapping from logical expert IDs to
+group ranks and exactly the local experts at each rank. Local ragged rows can
+select zero, one or several experts, including repeats. The adapter groups
+assignments by owner, exchanges split counts, activations and expert IDs, runs
+the owner-local modules and returns their outputs with reversed splits.
+An inverse permutation restores logical assignment order and the origin
+combines weighted contributions. Sum accepts signed weights. Weighted mean
+uses nonnegative weights and returns zero when the sum of weights is zero.
+Inputs and expert outputs share dtype and device. The VJP reverses the
+splits. Expert owners accumulate parameter gradients from all originating
+losses, while origins receive activation and selected gate gradients.
+Replicated-model gradient synchronization is a caller concern. [Adapter
+contract](../python/cellerator/adapters/distributed.py)
 
-## Resource and evidence boundary
+### Explicit collective phases
 
-The engine runs placement decisions sequentially using one worker by default.
-A numerical callback owns activation movement, allocations, streams, numerical
-precision, and completion signaling. Returning a tensor after enqueueing a
-CUDA kernel does not establish completion: return a completion future or use an
-explicit retained collective scope. Planner `activation_reservations` and
-transfer costs remain estimates; they are not automatically allocated or
-charged by this endpoint. Residency accounts registered parameter copies and
-in-flight transfers against caller-supplied managed device budgets.
+Every rank enters forward and backward in compatible order. Ranks agree on
+ownership, trailing input/output shapes and input dtype. Empty ranks
+participate even when they own no experts or supply no work. If a rank has
+no loss using the local output, include `output.sum() * 0` in its objective
+so it enters both reverse collectives. Coordinate failures across the process
+group. This collective belongs in an explicit phase since independent
+per-expert callbacks may reach collectives in different sequences.
 
-Focused checks on 2026-10-29 cover native revision lifetime and a concurrent
-compare-and-publish race, native dispatch/store integration, eight Python engine
-cases, and the runnable CPU example. The Python checks cover exact work and
-parameter identities, asynchronous transfer and execution completion, failure
-cleanup, retained collective pins, and single-process Torch forward/backward
-with functional parameter binding. This page makes no multi-GPU correctness,
-performance, or biological-validity claim. The distributed adapter's separate
-transport tests and evidence have their own scope.
+The optional reference `ExecutionEngine.submit_collective` pins exact
+selected local parameter keys for a separate `CollectiveExecution` scope.
+Keep that scope through backward and device completion. Where an application
+uses `TorchCollectiveBinding`, its immutable revision payload is a complete
+state mapping passed to the local modules through `torch.func.functional_call`.
+Serialize calls that share a bank and retain the actual saved parameter
+contents through autograd. [Reference collective
+scenario](../tests/framework/scenarios/distributed_experts.py) ·
+[Reference execution owner](../python/cellerator/execution/engine.py)
+
+### Resource and evidence boundary
+
+The recorded two-rank CPU Gloo oracle checked five traffic cases in FP64,
+including uneven traffic, empty origins and owners, repeated assignments,
+and fully empty routing. It compared outputs and activation, gate and
+parameter gradients for sum and weighted mean. A separate bounded native
+two-device gated product checks a prepared operation with explicit device
+ownership. Both scopes leave multi-host transport, GPU/NCCL expert
+execution, network overlap and distributed optimizer coordination open.
+[Collective tests](../tests/framework/test_distributed_dispatch.py) ·
+[Framework expansion evidence](current_implementation.qmd) ·
+[Native two-device boundary](native_data.qmd#connected-execution)
 
 ## Python plans using the native dispatcher
 
-The [native CPU example](../examples/framework/scheduled_native_experts.py)
-connects the Python placement/residency engine to the existing C++ conditional
-module through `cellerator.adapters.conditional.NativeConditionalBackend`.
-It uses a caller-supplied `NativeIdentityMap`, rather than converting Python
-hashes into persistent native identities:
-
-- `ParameterKey(expert_id, revision)` maps explicitly to the existing native
-  `ExpertKey(uint64 expert_id, uint64 revision)`. All revisions of one logical
-  expert retain one native expert ID. Collisions are rejected.
-- `(SelectedWork.origin, SelectedWork.row_id)` maps explicitly to the existing
-  `Origin(uint32 rank, uint64 instance, uint64 row)`. That row is a logical
-  identity, not an array offset. Native origin order determines the temporary
-  input-array order, and the bridge retains the inverse identity mapping.
-- `execute_occurrences` uses native expert-major dispatch and returns unweighted
-  outputs in original selection order. The execution result is reduced exactly
-  once using the model's weights. This avoids applying a native weighted
-  combine and then applying the Python weights again.
-
-The numerical callback receives the exact logical key, the residency-pinned
-parameter payload, a native-gathered contiguous batch, and original whole-worklist
-occurrence indices. FP16 storage uses the existing CPU adapter's explicit FP32
-callback/output policy; FP32 and FP64 inputs retain their respective policies.
-This bridge uses the CPU module, not CUDA. The same native `ExpertKey` and
-`Origin` types remain the identity contract for native CUDA dispatch consumers;
-device allocation, transfer, streams and completion still require that backend's
-explicit runtime bindings. No CPU Python buffer is implicitly a device pointer.
-
-With the optional native extension installed:
-
-```bash
-PYTHONPATH=python python examples/framework/scheduled_native_experts.py
-```
-
-The example retains an older explicitly selected revision after a newer one is
-published and returns `{'cell-a': [4.0], 'cell-b': [15.0]}`. It includes a negative
-weight and duplicate selections for the same original owner.
-
-For an already admitted CUDA runtime, the identity bridge can also construct the
-host plan accepted by the existing CUDA projection:
-
-```python
-host_plan = identities.dispatch_plan(work.selections)
-# stream is a caller-owned, admitted CUDA stream; this line uploads metadata.
-from cellerator.adapters.cuda import CudaDispatchPlan
-device_plan = CudaDispatchPlan(host_plan, stream=stream)
-```
-
-This is a source-verified connection to `adapters/cuda.py` and native
-`execution/conditional/dispatch_cuda.hh`. `CudaDispatchPlan` retains
-`host_plan` with its logical expert revisions and origins while its device
-projection contains gather/combine indexes and FP32 route weights. Device
-expert callbacks must continue to bind the exact host keys to pinned parameter
-buffers. This conversion alone does not provide that numerical dispatch or
-its asynchronous completion scope.
+The reference engine can run selected occurrences through a Python callback
+or through the optional native CPU dispatcher. `NativeIdentityMap` maps
+logical expert revisions and origins into native IDs and retains the reverse
+mapping. `execute_occurrences` returns unweighted results in original
+occurrence order, so the caller combines model weights once. FP16 storage
+uses FP32 callback arithmetic and outputs on that CPU bridge. FP32 and FP64
+retain their declared policy. The runnable tests cover shared weights in
+private states, duplicate and signed occurrences, and explicit old-revision
+reads after a new publication. On callback failure the reference engine
+reports completed decisions and partial outputs for caller handling.
+[Reference scenario](../tests/framework/scenarios/scheduled_experts.py) ·
+[Native bridge scenario](../tests/framework/scenarios/scheduled_native_experts.py) ·
+[Identity bridge](../python/cellerator/adapters/conditional.py)

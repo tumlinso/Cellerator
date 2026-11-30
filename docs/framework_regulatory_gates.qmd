@@ -1,195 +1,106 @@
 ---
-title: "Worklist regulatory gates"
+title: "Regulatory eligibility"
 ---
 
-`PackedRegulatoryRules`, `PackedRegulatoryState`, and
-`cellerator::ops::condition::cuda::evaluate_regulatory_gates` implement
-caller-authored boolean eligibility programs. The rule bank is shared, and input
-and accessibility bits are private to each instance. The CUDA kernel evaluates only an explicit list of
-`(instance, rule)` occurrences. It does not construct a dense gene-by-module
-matrix or infer a biological ontology from bit positions. Native consumers include
-`Cellerator/ops/condition/regulatory_gates_cuda.hh` and link
-`Cellerator::regulatory_gates_cuda`.
-
-For an occurrence with instance state `x`, rule `r` is eligible exactly when:
+A rule can use the same biological feature IDs in every cell and still open
+different work in each cell. Consider a program `P` that can act when regulator
+`R` is active and inhibitor `I` is inactive. The model supplies those identities
+and chooses how to turn observations or latent values into input bits. The
+Boolean rule tests
 
 ```text
-accessible(instance, r)
-    AND every required input bit of r is active in x
-    AND no forbidden input bit of r is active in x
+eligible(cell, P) = open(cell, P) AND active(cell, R) AND NOT active(cell, I)
 ```
 
-Empty required/forbidden sets form a true conjunction; accessibility still
-applies. Repeated worklist occurrences remain distinct output occurrences.
-This is the same conjunction/open-flag semantics as the native
-`AccessibilityState` class. These programs are model gates, not a claim that
-the caller's biological rules are correct.
+An empty required or forbidden set imposes no additional condition. The
+open flag still applies. Treat an unmeasured input according to the model's
+observation law before setting a bit. Assigning it an inactive bit is a
+modeling choice.
 
 ## Shared structure and private state
 
-`PackedRegulatoryRules` takes explicit stable rule IDs and required/forbidden
-input **bit positions**. It sorts rules by stable ID, rejects duplicate IDs,
-out-of-domain bits, duplicate inputs and required/forbidden contradictions, and
-stores sparse `(word, required_mask, forbidden_mask)` records. CSR offsets give
-each rule's touched words. A rule that mentions two words occupies two mask
-records regardless of the full input domain size.
+A parent has `P` open and both inputs inactive. A daughter inherits that
+snapshot through `AccessibilityState::fork()`. Both instances use the same
+immutable rule definitions and initially share their input and open bits.
+Activating `R` in the daughter detaches those bits on write. The daughter now
+qualifies for `P`, while the parent can retain its previous result. A caller
+can use changed input identities to query an interaction's declared read index
+and can invalidate a rule separately when its open flag changes. Record old
+numerical results as dirty until the conditions for refreshing them are met.
+[Host accessibility state](../include/Cellerator/ops/condition/accessibility.hh) ·
+[Incremental computation](incremental_cellular.qmd)
 
-`rule_ordinal(id)` resolves a stable ID to its dense bank position. The
-`structure_epoch()` and caller's input-ID-to-bit map identify the projection.
-The borrowed device view does not check or preserve external metadata: retain
-the bank, its epoch, and the exact identity map for the lifetime of device
-execution. Changing the rule bank requires rebuilding its projection and
-updating dependent worklists. Never cast an entity ID or rule ID directly to a
-dense bit/ordinal.
-
-`PackedRegulatoryState` owns input words and accessibility words for one
-instance. A C++ copy explicitly inherits the current bits and subsequent
-mutations are independent. `set_input(bit, value)` changes an input;
-`set_accessible(rule_ordinal, value)` changes permission to evaluate a rule.
-The CUDA state view lays multiple instances out with explicit word strides,
-which may include padding. Tail input bits beyond the declared domain cannot
-be referenced by a rule.
-
-Accessibility is a modeled permission. It does not mean that a physical cache
-line, parameter block or numerical output is resident or valid. Physical
-placement and the [incremental cache](incremental_cellular.qmd) retain their
-separate ownership and invalidation contracts.
+The worklist [`(daughter,P)`, `(parent,P)`, `(daughter,P)`] yields bits 1, 0,
+1. A compact result contains occurrence positions 0 and 2, in unspecified
+order. Repeated occurrences may be meaningful to the model and survive the
+gate. The next stage can map eligible occurrences to candidate experts for
+learned scoring. That stage must declare its candidate IDs, normalization
+domain and exploration policy. The Boolean gate evaluates eligibility. The
+ordinary learned expert bank still scores the full bank before top-k, while
+it also accepts caller-supplied selections. [Learned gates and sparse
+support](sparse_support_foundation.qmd) · [Expert routing
+source](../python/cellerator/adapters/torch.py)
 
 ## Converting inherited native accessibility
 
-The caller retains its original `AccessibilityProgram<Id>` definitions and
-an ordered `input_ids` mapping. Translate `required_inputs` and
-`forbidden_inputs` through that mapping to populate `RegulatoryRule` bit
-positions. Native program IDs must have an explicit reversible encoding if
-they are not already `uint64_t`; this CUDA-facing bank does not invent one.
+Keep stable input and rule IDs in the model and record the explicit maps to
+packed ordinals. `PackedRegulatoryRules` sorts stable rule IDs and packs the
+required and forbidden bits into sparse 64-bit word masks. Translate input
+IDs through the caller's input-to-bit map. Use `rule_ordinal` to resolve an
+ID to the bank's rule order. Replace the projection and its dependent worklists
+if the rule bank or input order changes.
 
-The following conversion reads an inherited native state without changing it:
-
-```cpp
-// bank contains the translated programs; input_ids is the exact bit mapping.
-// inherited is an AccessibilityState<uint64_t>, possibly returned by fork().
-cellerator::ops::condition::cuda::PackedRegulatoryState packed(
-    input_ids.size(), bank.rule_ids().size(), false);
-for (std::size_t bit = 0; bit < input_ids.size(); ++bit)
-    packed.set_input(bit, inherited.input_active(input_ids[bit]));
-for (std::size_t rule = 0; rule < bank.rule_ids().size(); ++rule)
-    packed.set_accessible(rule, inherited.is_open(bank.rule_ids()[rule]));
-```
-
-Record the native structure revision, program revisions, state generation,
-bank structure epoch and input mapping alongside the uploaded projection.
-Provenance and copy-on-write ancestry remain with the native owner; uploading
-packed words does not transfer or automatically synchronize that history.
-An external threshold or hysteresis policy may update native accessibility,
-but no numeric threshold or approximation is built into this boolean kernel.
+Build `PackedRegulatoryState` for each instance by copying `input_active(id)`
+and `is_open(rule_id)` into that projection. The device layout supports
+explicit word strides between instances. Retain the rule revisions, structure
+epoch, ID maps and per-instance state generations alongside the borrowed
+device views. The uploaded words contain a state snapshot. Fork history and
+subsequent state publication still belong to the host owners. [Packed host and
+device contracts](../include/Cellerator/ops/condition/regulatory_gates_cuda.hh)
 
 ## Sparse execution and outputs
 
-Construct `RegulatoryOccurrence` entries from the caller's active worklist.
-The changed-source [frontier primitive](incremental_cellular.qmd#cuda-changed-source-frontier)
-provides invalidated interaction ordinals; map those through the retained
-interaction-to-rule mapping and the affected instance identity. These are
-different identity spaces and are not assumed to share dense ordinals.
+Pass the rule bank, state views, an explicit `RegulatoryOccurrence` array,
+output capacity and stream to `evaluate_regulatory_gates`. Map any invalidated
+interaction ordinal from the CUDA frontier through the declared
+interaction-to-rule map and instance order. The kernel checks only the
+supplied occurrences and reads only their touched mask words.
+Eligibility bits index positions in the supplied array. Tail output bits are
+cleared. Optional compaction returns positions in that same array. [CUDA
+changed-source frontier](incremental_cellular.qmd#cuda-changed-source-frontier)
 
-Upload the bank's offsets/masks and each instance's input/accessibility words,
-then call `evaluate_regulatory_gates` with the borrowed views, explicit stream,
-worklist and output storage. The function performs no allocation, implicit
-synchronization, device switch, dependency discovery, or host status copy.
-Callers retain all buffers through stream completion and prevent overlapping
-mutations of inputs or outputs. The function evaluates the supplied input
-snapshot; it does not update state or numerical interaction caches.
-
-Output eligibility is packed by **worklist occurrence position**, not by a
-dense instance-by-rule matrix. For occurrence `i`, inspect bit `i % 64` of
-output word `i / 64`. Unused bits of the final output word are zeroed. Optional
-compaction returns eligible occurrence indices; use each index to recover its
-original instance and rule. Compaction order is unspecified. It preserves
-duplicate occurrences and does not deduplicate their downstream contributions.
-
-The synchronous CUDA return reports argument/launch errors. After completion,
-`RegulatoryGateStatus` reports device-content errors and bounded compaction
-overflow. On any status flag, neither output is publishable; storage can have
-partial writes and `compact_written` is zero. Overflow alone retains the exact
-`eligible_count`, allowing a retry with sufficient capacity. Without compaction,
-`eligible_count` is still reported and `compact_written` remains zero.
-Caller-supplied pointer extents and non-aliasing remain caller obligations;
-the kernel checks selected instance/rule indices, CSR ranges, word indices,
-overlapping required/forbidden masks and referenced tail bits.
-
-The execution cost is output-bit initialization plus the sum of touched rule
-words over supplied occurrences. The representation uses shared sparse rule
-masks and private packed bitsets; it does not promise faster execution than
-another implementation. Preparation, upload, worklist construction, output
-consumption and synchronization belong in a complete-path measurement.
-
-## Validation boundary
-
-The [smoke fixture](../tests/framework/cuda/regulatory_gates_smoke.cu) compiled
-and linked with CUDA 12.9 for `sm_70`. Its `--host-only` path was executed and
-passed; that branch returns before device discovery, allocation or kernel
-launch. An independent scalar boolean oracle
-matched the packed representation over 70 occurrences, including required and
-forbidden bits crossing input word boundaries, accessibility beyond rule 63,
-empty conjunctions, duplicate occurrences and independently mutated inherited
-state. Host construction also checks malformed rules. The reported validation
-predates the current C++20 minimum; the command below uses the current compiler
-floor and does not revise that source-bound result.
-
-```sh
-nvcc -std=c++20 -arch=sm_70 -Iinclude \
-  tests/framework/cuda/regulatory_gates_smoke.cu \
-  src/ops/condition/regulatory_gates.cu \
-  -o /tmp/cellerator-regulatory-gates-smoke
-/tmp/cellerator-regulatory-gates-smoke --host-only
-```
-
-The fixture's device path additionally checks packed output against that
-oracle, compaction, capacity overflow, guard words, invalid occurrences and
-malformed sparse masks. These occurrence-based device cases passed on V100;
-the suite-wide sanitizer outcomes and test limits are in the
-[validation report](../planning/v100-framework-2026-10-29/REPORT.md). Performance
-and biological validity remain unestablished. GPU execution continues to
-require the repository's admitted execution route. The optional CMake smoke
-target is build-only and is not
-registered as an automatically executed CTest.
+All device pointers borrow disjoint caller-owned allocations on the selected
+device. Keep the memory and metadata stable through stream completion. Check
+the launch return and then the completed device status. A flagged result
+leaves both outputs unpublished and `compact_written` zero. On
+compaction overflow with valid inputs, `eligible_count` gives the exact
+capacity for a retry. With compaction disabled that count is still available.
+Include input packing, worklist construction, initialization, touched words,
+and output consumption in a comparison. The provider is
+`Cellerator::regulatory_gates_cuda`. [CUDA execution and
+providers](framework_cuda.qmd) · [Build
+owner](../cmake/CelleratorFrameworkCUDA.cmake)
 
 ## Experimental independent-cell bitplanes
 
-`evaluate_regulatory_bitplanes` is a separate experimental entrypoint. A
-`uint32_t` stores one bit for each of 32 independent cells; feature planes use
-`features[feature * instance_word_count + instance_word]`. Shared rules contain
-sparse required/forbidden **feature indices**, with separate CSR offsets.
-The caller supplies `(rule, instance_word)` work items and a validity mask for
-every instance word, including its tail. Optional accessibility planes use
-`accessibility[rule * instance_word_count + instance_word]`; a null pointer
-explicitly means all cells are accessible.
+`evaluate_regulatory_bitplanes` places up to 32 independent cells in one
+word per feature. One work item applies a shared rule to one such word.
+It intersects required feature planes, removes forbidden planes and applies
+accessibility and a mandatory validity mask. For a 35-cell batch, the second
+word's validity mask selects its first three bits. Missing accessibility
+planes mean every valid cell is accessible. A later Boolean stage can
+consume the words directly while using separate next-state storage. Compare
+cold conversion, padding, reuse and any extraction or compaction when choosing
+between bitplanes and explicit occurrences.
+[Bitplane contract](../include/Cellerator/ops/condition/regulatory_gates_cuda.hh)
 
-For each work item, the kernel starts with validity/accessibility and applies
-AND for each required feature plane and ANDNOT for each forbidden plane. It
-returns one packed eligibility word per item. Empty conjunctions return the
-valid accessible cells. The output can feed subsequent Boolean transitions
-without extracting cells; separate buffers are required for input and next
-state. Duplicate work items remain duplicate words. No compaction, conversion,
-representation selection or numerical approximation is implicit.
+## Validation boundary
 
-The design is an experimental **probe**, alongside the arbitrary-occurrence
-implementation. KernelBender's
-`references/bridges/bitplanes.md` (recognition, construction and first
-discriminator) motivates keeping independent Boolean states in word bits;
-`references/compositions/discrete-state.md` (construction and representation
-and lifetime) motivates retaining planes across transitions. These references
-were read from
-`/home/tumlinson/kda/skills/KernelBender/skills/kernelbender/`.
-They also warn that conversion, extraction, tails and changed routing can
-dominate. This entrypoint does not implement carry-save counts, thresholds or
-cross-word neighboring-cell transitions.
-
-The CPU fixture exhausts three-feature truth assignments distributed over
-32 cells, checks a second word with nine valid tail cells against scalar gates,
-and consumes the resulting plane in a second Boolean transition. Focused V100
-device checks for the bitplane kernel are summarized in the
-[validation report](../planning/v100-framework-2026-10-29/REPORT.md). No
-performance advantage or automatic dispatch preference is established. A
-future decision requires comparing both representations over identical work,
-including cold conversion, state updates, repeated transitions, extraction and
-compaction.
+The historical V100 fixture checked occurrence and bitplane results against
+scalar predicates, including cross-word features, partial cell words, duplicates,
+invalid inputs and capacity failures. It also has a host-only path for scalar
+and packed construction checks. These checks cover predicate and representation
+equivalence on their fixtures. Performance and the model's biological
+assumptions require separate evaluation. [Smoke
+fixture](../tests/framework/cuda/regulatory_gates_smoke.cu) · [V100
+qualification](../planning/v100-framework-2026-10-29/REPORT.md)

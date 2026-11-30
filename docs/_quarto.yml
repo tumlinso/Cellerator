@@ -1,57 +1,71 @@
 project:
   type: book
-  resources:
-    - development/source_map/**
 
 book:
   title: "Cellerator"
-  subtitle: "A computational framework for biological modeling and cellular dynamics"
+  subtitle: "Biological models, learning, and execution"
+  sidebar:
+    collapse-level: 1
   chapters:
     - index.qmd
-    - biological_framework.qmd
     - getting_started.qmd
-    - architecture.qmd
     - cellular_geometry.qmd
-    - nn_foundation.qmd
-    - native_nn.qmd
-    - factorized_interactions.qmd
-    - native_data.qmd
-    - scope.qmd
-    - model_building.qmd
-    - operations.qmd
+    - biological_framework.qmd
+    - learning/bio-design.md
     - layout_execution.qmd
-    - current_implementation.qmd
+    - architecture.qmd
+    - performance_validation.qmd
+    - operations.qmd
     - developer_reference.qmd
-    - coding_style.qmd
-    - development/python-bindings.md
-    - development/experimental-fields.md
-    - development/routing.md
-    - part: "Subsystem references and research history"
+    - current_implementation.qmd
+    - experiments_and_history.qmd
+    - part: "Models and numerical operations"
       chapters:
-        - distributed_dispatch.qmd
-        - distributed_execution.qmd
-        - framework_cuda.qmd
-        - response_precision.qmd
+        - scope.qmd
+        - native_nn.qmd
+        - nn_foundation.qmd
+        - factorized_interactions.qmd
+        - framework_regulatory_gates.qmd
         - incremental_cellular.qmd
+        - sparse_support_foundation.qmd
+        - sparse_support_foundation/evaluation.md
+        - tokenization.qmd
         - cellular_coupling.qmd
         - reaction_networks.qmd
+        - research/learning-modular-flow.md
+    - part: "Numerical data and execution"
+      chapters:
+        - native_data.qmd
         - native_scheduling.qmd
-        - framework_sparse_attention.qmd
-        - framework_grouped_linear.qmd
-        - framework_packed_embedding.qmd
-        - framework_parameter_transfer.qmd
-        - framework_regulatory_gates.qmd
-        - trajectory_training.qmd
-        - ggml.qmd
-        - experiments_and_history.qmd
-        - sparse_support_foundation.qmd
-        - tokenization.qmd
-        - tokenization_qualification.qmd
-        - performance_validation.qmd
-        - history/programs.qmd
-        - history/celleratorch.qmd
-        - text: "Language compiler (Texo)"
-          href: https://github.com/tumlinso/Texo
+        - distributed_execution.qmd
+        - framework_cuda.qmd
+        - development/packed_geometry_images.md
+        - development/fp64.md
+        - development/experimental-fields.md
+    - part: "Data and single-cell methods"
+      chapters:
+        - development/io.md
+        - development/anndata.md
+        - development/sequence.md
+        - development/single-cell-methods.md
+        - development/preprocess/operations.md
+        - development/velocity/api.md
+        - development/velocity/scvelo-foundation.md
+        - development/velocity/precision.md
+        - development/velocity/validation.md
+        - development/data-fixtures.md
+    - part: "Contributor guides"
+      chapters:
+        - development/routing.md
+        - development/component-ownership.md
+        - development/source-layout-cleanup.md
+        - coding_style.qmd
+        - development/implementation_style.md
+        - development/python-bindings.md
+        - development/cellshard-server-handoff.md
+
+filters:
+  - ../tools/docs/repository-links.lua
 
 format:
   html:

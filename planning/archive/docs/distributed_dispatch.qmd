@@ -111,7 +111,7 @@ compatibility, or weight/state checkpoint redistribution.
 
 See the [PyTorch collective reference](https://docs.pytorch.org/docs/2.7/distributed.html#torch.distributed.all_to_all_single)
 for split semantics, and the runnable
-[example](https://github.com/tumlinso/Cellerator/blob/main/examples/framework/distributed_experts.py).
+[example](https://github.com/tumlinso/Cellerator/blob/main/tests/framework/scenarios/distributed_experts.py).
 
 ## Focused validation
 
@@ -130,7 +130,7 @@ CELLERATOR_TEST_DISTRIBUTED=1 PYTHONPATH=python python -m unittest discover \
   -s tests/framework -p test_distributed_dispatch.py -v
 
 PYTHONPATH=python torchrun --standalone --nproc-per-node=2 \
-  examples/framework/distributed_experts.py
+  tests/framework/scenarios/distributed_experts.py
 ```
 
 On 2026-10-29 the six focused checks passed, including the actual two-process

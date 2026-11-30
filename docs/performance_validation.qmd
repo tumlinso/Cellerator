@@ -1,703 +1,135 @@
 ---
-title: "Performance and Validation"
+title: "Performance and validation"
 ---
-
-## Performance is a measured goal
-
-Cellerator aims to use biological organization to improve interpretability and
-performance. The ambition does not imply that every current operation is
-faster or biologically validated. Measure each implementation against the
-complete relevant workload and report the limits of the evidence.
-
-A representation is not successful because it is compact. A kernel is not successful because its isolated launch is fast. A planner is not successful because its decision is deterministic.
-
-The relevant quantity is complete biological work.
-
-## Evidence levels
-
-### Level 0: hypothesis
-
-A mechanism is plausible from access pattern, hardware behavior, or algorithmic analysis.
-
-No performance claim is allowed.
-
-### Level 1: microbenchmark
-
-One primitive or kernel is measured with resident inputs.
-
-The claim is limited to that primitive and shape.
-
-### Level 2: operation benchmark
-
-Projection construction, dynamic packing, kernel, epilogue, and output order are measured for one operation.
-
-The claim covers that operation and reuse regime.
-
-### Level 3: pipeline benchmark
-
-Several operations execute with realistic order propagation, preparation, and synchronization.
-
-The claim covers the complete pipeline.
-
-### Level 4: application benchmark
-
-A realistic biological or model workload is measured end to end, including data movement and repeated execution.
-
-Only this level supports broad architectural claims.
-
-Every result should state its evidence level.
-
-## Numerical policy and evidence
-
-FP16 is the general computation default when the operation supports it. FP32,
-FP64, and other supported types remain explicit alternatives. Select an
-implementation by its complete cost and the operation's numerical contract;
-FP16 SIMT and Tensor Core paths are both valid candidates. Declare storage,
-multiplication, accumulation, and output types, including conversions, and
-use FP32 accumulation where it is appropriate for the operation. Compare
-against the upstream/native computation or a suitable higher-precision
-reference, and report the tolerance and tested input domain.
-
-Biological-data tests reported so far support FP16 as a reasonable
-approximation, but this observation is provisional: it does not establish an
-exhaustive scientific validation, a universal tolerance, or a global error
-bound. Report measured error and workload coverage as evidence for that
-operation. A finite test set characterizes those cases only; do not generalize
-it beyond the tested data and computation.
-
-## Required benchmark context
-
-Record:
-
-- repository commit;
-- hardware model;
-- GPU count and topology;
-- compute capability;
-- driver;
-- CUDA runtime and toolkit;
-- relevant library versions;
-- compiler;
-- build configuration;
-- architecture flags;
-- dtype and accumulation;
-- input dimensions;
-- structural distribution;
-- output width `N`;
-- expected reuse;
-- warmup count;
-- repeat count;
-- synchronization method;
-- included and excluded work;
-- benchmark-mutex use;
-- correctness tolerance;
-- baseline versions.
 
 ## Complete cost accounting
 
-For candidate \(k\):
-
-\[
-\begin{aligned}
-T_k =&
-T_{\text{host preparation}}
-+
-T_{\text{H2D}}
-+
-T_{\text{semantic packing}}
-+
-T_{\text{projection}} \\
-&+
-T_{\text{input order}}
-+
-T_{\text{persistent preprocessing}}
-+
-T_{\text{kernel}} \\
-&+
-T_{\text{epilogue}}
-+
-T_{\text{output order}}
-+
-T_{\text{communication}}
-+
-T_{\text{synchronization}}
-+
-T_{\text{D2H}}
-\end{aligned}
-\]
-
-Not every term applies to every benchmark.
-
-For repeated execution, report:
-
-\[
-T_{\text{amortized}}
-=
-\frac{
-T_{\text{one-time construction}}
-}{
-R
-}
-+
-T_{\text{per-run}}
-\]
-
-where \(R\) is reuse count.
-
-Report the break-even reuse:
-
-\[
-R^*
-=
-\frac{
-T_{\text{one-time construction}}
-}{
-T_{\text{baseline per run}}
--
-T_{\text{optimized per run}}
-}
-\]
-
-## Biological performance units
-
-FLOPs are often not the useful denominator.
-
-Report applicable metrics such as:
-
-\[
-\text{ns per useful edge}
-=
-\frac{T}{\text{active biological interactions}}
-\]
-
-\[
-\text{bytes per useful edge}
-=
-\frac{\text{measured DRAM bytes}}
-{\text{active biological interactions}}
-\]
-
-\[
-\text{useful interactions per DRAM byte}
-=
-\frac{\text{active biological interactions}}
-{\text{measured DRAM bytes}}
-\]
-
-\[
-\text{descriptor efficiency}
-=
-\frac{\text{active interactions}}
-{\text{descriptor-lane visits}}
-\]
-
-Additional domain-specific metrics include:
-
-- ns per expressed gene;
-- ns per active regulatory interaction;
-- ns per motif hit consumed;
-- bases read per downstream interaction;
-- event bytes per effective regulatory interaction;
-- active modules per launch;
-- communication bytes per cross-partition edge;
-- packing cost per reuse;
-- useful cells processed per second.
-
-## Hardware metrics
-
-Collect the applicable subset:
-
-- achieved DRAM bandwidth;
-- L1 and L2 hit rate;
-- global load and store transactions;
-- sectors per useful interaction;
-- warp execution efficiency;
-- branch efficiency;
-- issue and stall reasons;
-- registers per thread;
-- local-memory spill;
-- shared-memory bytes;
-- occupancy;
-- eligible warps;
-- atomics;
-- launch count;
-- host enqueue time;
-- stream idle gaps;
-- overlap of transfer, communication, and compute.
-
-Use Nsight Systems for:
-
-- launch trains;
-- host gaps;
-- synchronization;
-- transfer;
-- stream overlap;
-- communication.
-
-Use Nsight Compute for:
-
-- hot-kernel memory traffic;
-- occupancy;
-- stalls;
-- cache behavior;
-- register pressure;
-- warp efficiency.
-
-## Baselines
-
-Use the strongest relevant baseline.
-
-Possible baselines include:
-
-- cuSPARSE CSR;
-- existing Cellerator CSR;
-- SELL-C-sigma;
-- BSR;
-- Blocked-ELL;
-- dense cuBLAS;
-- current CP-BP row-masked tiles;
-- alternate Cellerator projection;
-- canonical-order graph;
-- framework-native path;
-- materialized Baseplane path;
-- fused Baseplane path.
-
-Do not compare only with:
-
-- one launch per row;
-- thousands of tiny copies;
-- an intentionally unoptimized reference;
-- a format known to be mismatched to the shape.
-
-References may be slow. Performance baselines must be competitive.
-
-## Current CP-BP evidence
-
-The CP-BP v1 direct tile benchmark is valid evidence for one operation and a synthetic sharing spectrum.
-
-It showed:
-
-- high-sharing native tiles far ahead of CSR;
-- medium-sharing native tiles ahead of CSR;
-- low-sharing native tiles behind CSR;
-- one launch and zero scratch for both native execution and its comparison path;
-- no retained low-occupancy specialization.
-
-This evidence supports hybrid dispatch.
-
-It does not establish:
-
-- large-`N` behavior;
-- real-data generalization;
-- sparse-to-dense ML performance;
-- backward performance;
-- a universal tile shape.
-
-## Real-data structural corpus
-
-Create a versioned corpus of structural traces.
-
-Required sources should include examples from:
-
-- scRNA-seq;
-- scATAC-seq;
-- paired multiome;
-- enhancer-promoter relations;
-- GRNs;
-- pathway and module membership;
-- cell-neighborhood graphs;
-- developmental trajectories;
-- sequence motif-to-element relations;
-- sparse learned biological networks.
-
-A trace may omit sensitive values while retaining:
-
-- support;
-- row and feature identities or anonymous stable surrogates;
-- group structure;
-- value-distribution summaries;
-- operation profiles.
-
-## Structural distributions to retain
-
-For each trace, record:
-
-- row-nnz distribution;
-- feature-frequency distribution;
-- partial-block occupancy;
-- module overlap;
-- support entropy;
-- row similarity;
-- feature similarity;
-- hub frequency;
-- rare-feature tail;
-- rare-cell-state tail;
-- cross-module edges;
-- temporal stability;
-- value magnitude and dynamic range;
-- mutable versus static topology;
-- expected operation widths;
-- reuse horizon.
-
-Synthetic generators should be fitted to these distributions, not invented only around convenient full blocks.
-
-## Required `N` regimes
-
-Benchmark at least:
-
-```text
-1, 2, 4, 8, 16, 32, 64, 128, 256, 512
-```
-
-Also include non-power-of-two widths used by actual models.
-
-## Adversarial corpus
-
-Cellerator must test cases designed to defeat its preferred layouts.
-
-### Random support
-
-Uniform or near-uniform random sparsity with little reusable structure.
-
-Expected outcome: native geometry should fall back rather than lose badly.
-
-### Global hubs
-
-A few features occur in almost every row.
-
-Test whether:
-
-- hub separation helps;
-- cache reuse improves;
-- metadata or synchronization dominates.
-
-### Rare isolated features
-
-Many features occur in one or a few rows.
-
-Test residual representation and metadata overhead.
-
-### Overlapping modules
-
-Strong biological modules overlap so heavily that clean partitions create many cuts.
-
-Test hierarchy and partition priors.
-
-### Heavy-tailed rows
-
-A small number of rows contain much more work.
-
-Test dedicated heavy-row queues and load balance.
-
-### Partial blocks
-
-Feature blocks contain few active entries.
-
-Test mask metadata versus padding and conventional sparse formats.
-
-### Near-dense fragments
-
-Density is high but just below the measured MMA break-even.
-
-Test whether the planner avoids premature expansion.
-
-### Rapidly changing topology
-
-Structure changes too often to amortize packing.
-
-Test a conventional or minimally prepared fallback.
-
-### Forward-backward asymmetry
-
-A forward geometry is excellent and its transpose is poor.
-
-Test combined training cost.
-
-### One-shot execution
-
-Preparation and autotuning cannot amortize.
-
-Test cheap analytical planning.
-
-### Dense sequence hits
-
-A predicate emits nearly every coordinate.
-
-Test bit-plane and deterministic compaction paths.
-
-### Sparse sequence hits
-
-A predicate emits almost nothing.
-
-Test atomic emit and fusion.
-
-### Ambiguous sequence
-
-Test validity, tail masking, and chunk halos.
-
-### Distributed cut stress
-
-Biological modules have many cross-GPU relations.
-
-Test partition fallback and replication.
-
-## Correctness before performance
-
-Every optimized path must have:
-
-- an independent reference;
-- structural validation;
-- randomized differential tests;
-- adversarial dimensions;
-- stale identity tests;
-- capacity and offset tests;
-- order round trips;
-- projection equivalence;
-- deterministic checks where promised;
-- numerical tolerance defined by precision policy.
-
-For GPU memory formats, run:
-
-- Compute Sanitizer memcheck;
-- racecheck where relevant;
-- initcheck where useful;
-- guard regions around inputs and outputs.
-
-A sanitizer-clean aligned case does not prove an unaligned padded case.
-
-## Numerical validation
-
-Report:
-
-- maximum absolute error;
-- maximum relative error;
-- mean error;
-- distribution of error;
-- task-level biological error where relevant;
-- deterministic or nondeterministic behavior;
-- accumulation order.
-
-Quantization claims should include:
-
-- calibration set;
-- held-out set;
-- scale granularity;
-- outlier policy;
-- saturation;
-- impact on downstream biology or model metrics.
-
-## Planner validation
-
-A planner must be evaluated as a decision system.
-
-Report:
-
-- regret relative to the measured best candidate;
-- candidate enumeration cost;
-- analytical prediction error;
-- autotune overhead;
-- cache hit rate;
-- stale-plan rejection;
-- selection stability;
-- performance across held-out structures;
-- failure behavior in adversarial regimes.
-
-A planner with low prediction error on the same regular synthetic generator is not validated.
-
-## Conversion validation
-
-For every projection or order transform, measure:
-
-- construction time;
-- bytes read and written;
-- temporary memory;
-- synchronization;
-- device residency;
-- break-even reuse;
-- whether it can be persisted;
-- whether it can be fused with producer or consumer.
-
-The fastest kernel may lose after conversion.
-
-## Graph validation
-
-Compare:
-
-```text
-locally fastest kernels with canonicalization
-```
-
-against:
-
-```text
-graph-wide order-preserving plan
-```
-
-Record:
-
-- total launches;
-- total bytes;
-- transform count;
-- graph capture;
-- end-to-end time.
-
-## Baseplane validation
-
-Sequence benchmarks must record:
-
-- sequence length;
-- motif or predicate;
-- mismatch threshold;
-- hit density;
-- validity and ambiguity policy;
-- output mode;
-- output capacity;
-- event order;
-- H2D and D2H;
-- materialized versus fused route;
-- downstream interactions produced.
-
-A fast predicate that creates an expensive unused event stream is not an end-to-end win.
-
-## Multi-GPU validation
-
-Record:
-
-- partition axis;
-- per-GPU work;
-- boundary edges;
-- replicated bytes;
-- communication bytes;
-- topology;
-- collective or peer operations;
-- overlap;
-- imbalance;
-- strong and weak scaling;
-- local and global order transforms.
-
-Compare biological partitioning with simple row ranges.
-
-## Hardware generations
-
-### Volta
-
-Measure:
-
-- manual cooperative staging;
-- warp ballots and shuffles;
-- WMMA fragments;
-- register pressure;
-- launch and HBM behavior.
-
-### Ampere
-
-Evaluate:
-
-- asynchronous shared-memory copies;
-- bf16 and newer Tensor Core modes;
-- structured sparse hardware only where biology and measured cost support it.
-
-### Hopper
-
-Evaluate:
-
-- TMA;
-- warp-group matrix operations;
-- producer-consumer specialization;
-- thread-block clusters where cross-CTA reuse is real.
-
-### Blackwell and later
-
-Add architecture-specific implementations behind existing contracts. Do not change biological identity or semantic geometry merely to expose a new instruction.
-
-## Benchmark mutex
-
-All benchmark and profiler runs on shared hardware must serialize through:
-
-- the repository benchmark mutex;
-- active resource-reservation tooling;
-- any workstream-specific GPU lock.
-
-A result obtained while another worker uses the device is invalid unless contention is itself the experiment.
-
-## Acceptance template
-
-A performance change should answer:
-
-```text
-Workload:
-Biological interaction counted:
-Structure:
-Operation:
-N:
-Dtype and accumulation:
-Hardware:
-Baseline:
-Candidate:
-One-time cost:
-Per-run cost:
-Expected reuse:
-Break-even reuse:
-Bytes:
-Launches:
-Synchronization:
-Correctness:
-Profiler limiter:
-Planner selection:
-Adversarial result:
-```
-
-## Rejection criteria
-
-Reject a proposed optimization when:
-
-- it wins only after excluding a required conversion;
-- it loses at the expected reuse;
-- memory expansion is unacceptable;
-- a stronger existing baseline wins;
-- the planner cannot identify its regime;
-- correctness is weaker;
-- it prevents graph capture without compensating benefit;
-- it hard-codes one GPU generation into the semantic ABI;
-- it adds metadata that costs more than the traffic it removes;
-- it improves FLOPs while increasing time per useful biological interaction.
-
-The performance program should be designed to kill weak ideas early. That is a feature.
-
-## CE-PTR final acceptance profile
-
-CE-PTR final acceptance is a convergence audit, not a replacement for each
-lane's shape-specific benchmark. It requires a fresh Release `sm_70` build,
-semantic and persistence/rebind tests, strict source inventory, allocation and
-synchronization contract tests, Compute Sanitizer, and a profiler smoke gate
-under the repository benchmark mutex. Historical lane deltas remain evidence
-only for their recorded hardware, shapes, warmups, and repeats; they are not
-silently relabeled as final-tree reruns.
-
-The integrated acceptance used four Tesla V100-SXM2-16GB devices with driver
-580.173.02, CUDA/NVCC 12.9.86, GCC 13.3, Clang 18.1.3, and Release `sm_70`.
-All 82 discovered test/runtime executables passed. Compute Sanitizer 2025.2.1
-reported zero memcheck errors for session memory, CPE2 device rebind, and the
-resident candidate pipeline, and racecheck reported zero hazards for the
-candidate pipeline. Nsight Compute 2025.2.1 successfully collected launch,
-register, occupancy, cache, and throughput metrics for exact-search kernels.
-Exact commands and limitations are recorded in
-`bench/ce_ptr/final/acceptance.md`.
+Compare paths from the same available input to the same labeled output and
+requested derivatives. A prepared path can spend more time at setup and less
+on each repeated use. If one route takes 2 ms to prepare and 0.6 ms per use,
+its first result takes 2.6 ms. A route that prepares in 8 ms and runs in 0.4 ms
+per use takes 8.4 ms to return its first result. The two routes tie at 30 uses.
+The prepared route first saves time at use 31. These values are illustrative.
+
+For a route with a stable structure, one useful starting model is
+$T(R)=T_{\mathrm{setup}}+\sum_{i=1}^{R} T_{\mathrm{step},i}$. Include
+discovery, allocation, preparation and transfer at the point where the
+application pays for them. A step can include context inference, candidate
+retrieval and scoring, packing, numerical computation, readiness waits,
+backward, parameter publication and recovery of output or gradient order.
+When the model changes structure after ten uses, include the next preparation.
+When the baseline can stream a backed input to its first useful output, start
+its measurement there. Report both first-use and retained-resource costs, with
+the peak live memory and the conditions under which a prepared image remains
+valid. [Layout and execution](layout_execution.qmd) · [Native data](native_data.qmd)
+
+### Numerical policy and evidence
+
+Match storage, multiplication, accumulation, output, update and derivative
+precision, along with the logical operation. If a route changes precision,
+report which terms are rounded and how it compares both with the ordinary
+route and with an independent reference. Specify whether the requested output
+is one dot per edge, one product per edge-channel coordinate, or a reduction
+to a target row. Include tests for repetition, empty support, tails, overlap
+and structural changes where the operation supports them. For a relation,
+derive the reference from logical endpoints. Two providers that share an
+incorrect packed map can agree with each other while writing to the wrong
+logical destination. [Relation calculus](operations.qmd#relation-forward-transpose-and-edge-gradient) ·
+[Independent semantic oracle](../tests/semantic_spine/verification/oracle.hh) ·
+[Numerical policy](architecture.qmd#numerical-policy)
+
+Use a competitive baseline that performs the same requested work, such as a
+suitable library provider with its normal preparation, or a fitted sparse or
+dense provider at the declared precision. An independent reference establishes
+numerical agreement. A reference can use different algorithms and higher
+precision, and its running time need not be competitive. Distinguish kernel
+timings, resident steps, complete operations and application-level evidence
+by naming each timed boundary. Report workload and shape, hardware and
+versions, samples and sampling order, warmup, setup and packing inclusion,
+memory and movement, comparison metrics and error tolerance. A profile
+attributes cost within its own instrumented run. Base timing claims on
+unprofiled measurements. [Current implementation record](current_implementation.qmd) ·
+[Research and evidence](experiments_and_history.qmd)
 
 ## CE-GEO Volta evidence
 
-On Tesla V100-SXM2-16GB (`sm_70`), the exact N=64 hybrid path was accepted for
-one measured synthetic cover with 2,176 logical edges: 2,048 MMA-owned and 128
-residual-owned. Complete caller-visible cost was 163,427 ns versus 4,176,523 ns
-for cuSPARSE at reuse 1 (25.56x), and 47,221.062 ns versus 295,570.188 ns at
-reuse 16 (6.26x). Warmups were 3 and repeats were 11; maximum absolute error
-was zero. This is not evidence for other widths, structures, devices, or reuse
-regimes.
+On one historical synthetic width-64 forward fixture with 2,176 logical
+edges, a hybrid cover of 2,048 tiled and 128 residual edges used less
+amortized time than the measured cuSPARSE path on a Tesla V100-SXM2-16GB.
 
-The cover-native normalization prototype reduced the measured normalization
-stage from four launches to two and was correct, but whole-exchange fusion was
-not promoted because the benchmark did not cover the complete prepared
-exchange lifetime or held-out biological organizations. The final ablation
-bundle contains 20 measurements across 10 synthetic families, retains one
-expected dropped-residual correctness failure, and promotes none. Fresh final
-acceptance passed 22/22 commands; sanitizer evidence passed 22/22 invocations
-across memcheck, racecheck, initcheck, and synccheck.
+| Reuses | Hybrid (µs per use) | cuSPARSE (µs per use) |
+| --- | ---: | ---: |
+| 1 | 163.427 | 4,176.523 |
+| 16 | 47.221 | 295.570 |
+
+The recorded metric divided cold discovery and preparation by reuses and
+added median steady caller-visible time, including value upload and packing,
+execution, output copy and stream observation. Hybrid used FP16 weights and
+inputs with FP32 accumulation and output. cuSPARSE used FP32 operands. Both
+matched the FP32 reference exactly on this fixture. Each of the 11 measured
+iterations ran hybrid first and cuSPARSE second, following three warmups. The
+aggregate receipt lacks individual samples and toolchain versions. Treat the
+result as evidence for this shape, tested arithmetic and two reuse horizons.
+[Exact-cover record](results/ce-exact-cover.md)
+
+## Matched width-16 update {#matched-width-16-update}
+
+A different V100 study compared sparse and rectangular WMMA gradients using
+the same operands rounded to binary16 and accumulated in FP32. The update
+step included forward, transpose, edge gradient, in-place binary16 weight
+update and readiness publication. The quoted medians are from seven samples
+after two warmups. The accounted lifetime includes cold preparation, initial
+transfer, weight resets and the explicit final observation. Caller
+allocations, reference construction, validation downloads and teardown were
+outside that interval.
+
+| Support at 1,024 updates | Sparse resident (µs/update) | Hybrid resident (µs/update) | Sparse accounted (µs/update) | Hybrid accounted (µs/update) |
+| --- | ---: | ---: | ---: | ---: |
+| 65,536 tiled edges | 47.483 | 54.642 | 56.806 | 68.350 |
+| 65,536 tiled + 6 residual edges | 47.394 | 57.373 | 56.564 | 73.647 |
+
+The hybrid lost at every measured horizon (1, 16, 128 and 1,024) for both
+supports. Separate instrumented traces show cheaper rectangular score
+production alongside extra panel packing, supported-score extraction and,
+for mixed support, sparse residual work. Those extra stages consumed the
+score-kernel gain on these workloads. Check candidate legality first. The
+native forced hybrid requires an explicit half-rounded request and a legal,
+nonempty exact cover. The provider accounts for every logical edge exactly
+once through tiled extraction or the residual path. Full-FP32 operands
+retain the sparse route. Automatic selection currently stays sparse for both
+profiles. [V100 comparison and scope](../planning/archive/docs/relation_update_spine_v1/evidence/performance_analysis.md) ·
+[Route selection source](../src/ops/relation/cuda/sm70/edge_value_gradient/gradient_dispatch.cc)
+
+## Test when kinds of sparsity coincide
+
+Evaluate two questions separately. First compare exhaustive enumeration and
+indexed execution of the same declared model. Use the same input and event
+order, parameter revision, stochastic choices and requested derivatives.
+Check the selected occurrences, model outputs and VJPs in logical order.
+Count candidate scores, actual participant reads, forward and derivative-only
+work, selected rows per expert batch and bytes moved. Include index refresh,
+saved activations or recomputation, transport and return to the original
+order. Recomputing a large candidacy space to check a small mask can erase
+savings from its selected work. [Regulatory gates](framework_regulatory_gates.qmd) ·
+[Indexed training evidence](sparse_support_foundation.qmd)
+
+Then freeze the selected work and exact revisions and replay scheduling with
+and without temporal, lineage or location hints at the same memory budget.
+Preserve per-cell dependencies and stochastic order. An informative control
+can shuffle hints across causally independent ready cells while preserving
+marginal demand. Measure end-to-end time, expert loads and batch sizes,
+eviction and replica traffic, and peak residency. Repeated demand can improve
+reuse. Fragmented expert batches, a saturated hot expert, or a disagreement
+between spatial and expert locality can consume that gain. If a model changes
+the set that it may score, evaluate its prediction and training objectives on
+held-out units under that choice. A semantic restriction and a faster
+realization of the same computation pose different validation questions.
+[Native scheduling](native_scheduling.qmd) · [Shared-relation expressiveness](learning/bio-design.md)
+
+A reported result should make its counterexamples reproducible. Keep cases
+where a plausible choice loses, including poor cross-device placement, nearly
+dense or very short worksets, frequent structural updates and backward work
+that remains active when the forward path is sparse. Report scientific
+quality for the experiment and objective that were measured. The dates,
+commands and hardware from individual campaigns belong with their
+[source-bound records](experiments_and_history.qmd).

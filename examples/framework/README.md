@@ -56,7 +56,7 @@ original cell ownership. The response-precision example tests state overrides
 against supplied finite response probes. The distributed-expert example shows
 the optional Torch adapter in its single-process mode; a multi-process CPU
 Gloo test is described in the
-[distributed dispatch guide](../../docs/distributed_dispatch.qmd).
+[distributed dispatch guide](../../docs/distributed_execution.qmd#optional-torch-collective).
 
 These scripts illustrate a composition route from caller-defined state changes
 to active sparse relations and then to explicitly selected and physically
@@ -69,15 +69,15 @@ Additional subsystem references:
 - [Modeling trajectory and state vocabulary](../../docs/biological_framework.qmd)
 - [Revisioned conditional execution](../../docs/distributed_execution.qmd)
 - [Native conditional planning and scheduling](../../docs/native_scheduling.qmd)
-- [Revision-pinned CUDA parameter transfer](../../docs/framework_parameter_transfer.qmd)
+- [Revision-pinned CUDA parameter transfer](../../docs/distributed_execution.qmd#revision-pinned-parameter-transfer)
 - [Worklist regulatory gates](../../docs/framework_regulatory_gates.qmd)
 - [Native CUDA runtime](../../docs/framework_cuda.qmd), with focused V100
   numerical checks; see the linked validation report for scope and limits
 - [Incremental sparse invalidation](../../docs/incremental_cellular.qmd)
 - [Cell and environment coupling](../../docs/cellular_coupling.qmd)
 - [Sparse stochastic reaction networks](../../docs/reaction_networks.qmd)
-- [Native sparse relation attention](../../docs/framework_sparse_attention.qmd)
-- [Native grouped linear operations](../../docs/framework_grouped_linear.qmd)
-- [Packed-state embedding bags](../../docs/framework_packed_embedding.qmd)
-- [Training independent trajectories](../../docs/trajectory_training.qmd)
-- [Response-sensitive precision](../../docs/response_precision.qmd)
+- [Native sparse relation attention](../../docs/framework_cuda.qmd#sparse-relation-attention)
+- [Native grouped linear operations](../../docs/framework_cuda.qmd#grouped-linear)
+- [Packed-state embedding bags](../../docs/framework_cuda.qmd#packed-state-embedding-bags)
+- [Training independent trajectories](../../docs/nn_foundation.qmd#trajectory-training)
+- [Response-sensitive precision](../../docs/native_data.qmd#response-sensitive-state-precision)

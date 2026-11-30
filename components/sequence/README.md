@@ -20,7 +20,7 @@ The component provides the bounded exact-sequence foundation: source chunks,
 borrowed two-bit words and split bit planes, packing, motif scans and masks,
 exact-source queries, event records, and predicate preparation. The learned
 genome-wide representation remains a research objective. The
-[Baseplane source history](../../docs/history/baseplane.md) links the original
+[Baseplane source history](../../planning/archive/docs/history/baseplane.md) links the original
 source and experiments in hierarchy, edit repair, and learned routing.
 
 ## Use

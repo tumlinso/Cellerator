@@ -66,7 +66,7 @@ state reference and time. It leaves the original cell unchanged; the caller
 must choose one state owner and must not advance that original cell concurrently.
 The runner uses its own shared model for all supplied trajectories.
 
-The [runnable CPU example](https://github.com/tumlinso/Cellerator/blob/main/examples/framework/trajectory_training.py)
+The [runnable CPU example](https://github.com/tumlinso/Cellerator/blob/main/tests/framework/scenarios/trajectory_training.py)
 uses a small continuous production/decay surrogate, two unequal feature sets and
 unequal schedule lengths. It verifies the joint parameter gradient against the
 sum of separate cell contributions and continues one cell while the other is
@@ -196,5 +196,5 @@ accuracy or performance.
 
 ```sh
 PYTHONPATH=python python -m unittest discover -s tests/framework -p test_trajectory_training.py -v
-PYTHONPATH=python python examples/framework/trajectory_training.py
+PYTHONPATH=python python tests/framework/scenarios/trajectory_training.py
 ```

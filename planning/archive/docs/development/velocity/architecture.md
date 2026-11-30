@@ -137,7 +137,7 @@ private. Fast imports and incremental consumer compilation are important
 deliverables to measure, rather than assume from the use of modules.
 
 Enable Velocity through the Cellerator root build. For file-backed data, use
-`import cellerator.anndata;` for file access and backed reads into native
+`import cellerator.io.anndata;` for file access and backed reads into native
 buffers. The method receives native views over those buffers.
 
 ## Storage and arithmetic

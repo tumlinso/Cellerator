@@ -1,87 +1,73 @@
 # Precision and selected originals
 
-`import cellerator.velocity;` provides advisory sensitivity calculations and
-explicit selective use of original expression columns. Reference routines use
-caller-owned buffers and allocate nothing. The caller binds native views,
-provisions outputs and scratch, and retains all storage through execution.
-Compute precision is explicit through the selected FP32 or FP64 workspace and
-function overload. With binary16 input, use the FP32 workspace and overloads.
-Values are widened as they are read. Result storage is independent of input
-storage and remains FP32 or FP64 as specified by the output API.
-
-Reference deterministic and stochastic calculations do not screen or promote
-sources automatically. Sensitivity is an advisory result; the caller chooses
-whether to request original data and how to use the result.
+A small change near a trimming threshold can change the fitted gene set. Take
+`Ms = [1, 2, 3, 4, 10]` and `Mu = [1, 3, 4.5, 6, 10]`, and fit through
+the origin using the upper tail at the 50th percentile. The normalized cutoff
+score is 0.75. The observation at the cutoff participates in the baseline fit,
+giving a slope of 1.10. Raise the cutoff slightly so that observation drops out.
+The slope becomes `124 / 116 ≈ 1.069`. With a minimum slope of 1.08 and a
+permissive R² gate, the selection changes. This isolates a discrete fit decision
+that can be sensitive even when moment values are close.
+[Independent sensitivity cases](../../../components/velocity/tests/test_precision.cpp)
 
 ## Sensitivity to trimming thresholds
 
-`sensitivity_gene` takes an existing per-gene initialization fit, its spliced
-and unspliced moment columns, signed element stride, fit options, optional fit
-mask, and caller-owned score scratch. With trimming enabled, scratch has at
-least `rows` elements and is disjoint from the input columns. The fit mask
-controls trimming and regression; prediction and residual norms use all rows.
-A report recomputes two stress fits after sorting the scores.
+Use `validate_sensitivity` to check the options, signed element stride, and
+score scratch capacity. The `sensitivity_gene` overloads then take the existing
+per-gene initialization fit and both moment columns. With trimming enabled,
+supply one scratch element per row, disjoint from the input columns. The fit
+mask limits trimming and regression. Prediction and residual norms cover all
+rows. No scratch is required for empty inputs.
 
-The default cutoff band is
-`0.5 * 2^-11 * max(1, abs(active cutoffs))`. The report flags status or
-selection changes, absolute R² change over 0.05, or prediction change over 10%
-of the baseline residual L2 norm. The denominator floor is
-`32 * epsilon_compute * max(response L2, baseline prediction L2)`. The caller
-may change these values. When trimming is disabled, no stress fits run; a
-degenerate baseline is unscoreable. This report measures sensitivity to
-trimming bounds, not an error bound or an automatic promotion decision.
+The diagnostic computes fits with expanded and contracted trimming tails. The
+default cutoff perturbation is `0.5 * 2^-11 * max(1, abs(active cutoffs))`.
+The report flags changes in status or selection, absolute R² change greater
+than 0.05, or prediction change above 10% of the baseline residual L2 norm.
+It floors the prediction-change denominator at
+`32 * epsilon_compute * max(response L2, baseline prediction L2)`. These
+settings can be changed by the caller. A degenerate baseline is unscoreable.
+No stress fits run with trimming disabled. The report describes those stress
+fits and leaves the source choice to the caller.
+[Sensitivity calculation](../../../components/velocity/src/detail/sensitivity.hh)
 
-`validate_sensitivity` explicitly checks options, pointer/stride requirements,
-and scratch capacity. It returns `PrecisionCheck` with an error code, location,
-and required element count. The numerical `sensitivity_gene` overloads are
-trusted entry points: the caller supplies valid pointers and capacity and keeps
-all storage alive during the call. Empty inputs require no numerical storage.
+Storage and computation have separate types. Binary16 storage uses the FP32
+workspace and widens values on read. FP32 and FP64 inputs can use the
+applicable compute overload. Choose the output type through the output API.
+[Workspace types](api.md#workspace-and-results)
 
 ## Selecting original columns
 
-`Promotion` is caller-owned state containing the source-gene mask, optional
-prepared-to-source gene index array, caller-provided prepared-order status
-array, and typed source/replacement callbacks with caller-owned contexts. Keep
-the source mask and gene mapping immutable until both passes finish.
-`validate_promotion` checks capacities and gene indices. `initialize_promotion`
-resets statuses and promotion count. The caller then calls `promote_initial`
-for each processed block before fitting that block. Missing originals retain
-the baseline values and receive `PromotionStatus::unavailable`; unrequested
-positions remain `not_requested`. The count includes duplicate source genes
-when they appear at distinct prepared positions.
+Use a caller-defined source-gene mask to request original data. Supply a
+prepared-to-source gene map if needed, prepared-order status storage, and a
+source and replacement callback in `Promotion`. Keep the mask and map stable
+through both passes. Validate capacities, then call `initialize_promotion`
+to reset statuses and the count. Duplicate source genes in different prepared
+positions count as separate promotions.
 
-An `OriginalSource` callback supplies an already acquired pair of columns as
-`OriginalColumn`. The typed `original_column` helper accepts pointers and
-element strides. The two pointers address the first logical observation;
-strides are signed **bytes**, including zero for a repeated value. Their full
-`(rows - 1) * stride` extent must fit `ptrdiff_t`; invalid extents are rejected
-before the replacement writes. Spliced and unspliced columns can independently
-use FP32 or FP64. Values must use the same
-cell order, normalization, and units as the prepared reference input and remain
-valid until the replacement callback returns. Reacquiring a gene for the second
-pass must reproduce the same values. The provider handles any sparse
-materialization and duplicate summation before supplying a column. A consumer
-replacement may allocate explicitly; its memory use and lifetime are its own
-contract.
+1. Bind the active first-moment block in `ReferenceMoments<T>` and call
+   `promote_initial` before fitting it. `replace_reference32` and
+   `replace_reference64` recompute only requested moments with the prepared
+   weights. A missing original keeps the baseline values and records an
+   unavailable status. Unrequested positions keep their original moments.
+2. For stochastic refinement, bind the active second-moment block and call
+   `promote_second`. Each previously promoted gene must return the same
+   original values. If its source becomes unavailable, the call returns
+   `PrecisionCode::unavailable` at that prepared position. The fit must
+   use a consistent source choice for both passes.
 
-`ReferenceMoments<T>` binds an existing prepared input and the active first- or
-second-order moment blocks. Set the corresponding block pointer before each
-block and use `replace_reference32` or `replace_reference64` as the
-`MomentReplacement` callback. The replacement recomputes only requested
-columns using the prepared reference graph and writes directly to the existing
-caller-owned block buffers. Custom replacements may instead use entirely
-different representations and state.
+Each `OriginalColumn` borrows acquired spliced and unspliced column pointers
+at the first logical observation. The structures store signed **byte**
+strides, including zero for a repeated value. The typed `original_column`
+helper accepts element strides. The entire addressed stride extent must
+fit `ptrdiff_t`. Spliced and unspliced data can independently use FP32 or FP64.
+Match the prepared cell order, normalization, and units. The provider handles
+sparse materialization or duplicate reduction and keeps the columns valid
+through the replacement call. Custom replacements own their workspace.
+[Promotion interfaces](../../../components/velocity/src/cellerator.velocity.cppm)
 
-In stochastic calculations the caller invokes `promote_second` on each second
-moment block after the same source choices were made during initialization.
-Previously promoted columns are reacquired. If an original disappears between
-passes, the function reports `unavailable` at that prepared position rather
-than silently mixing sources. Graph weights are unchanged. Blocks cover each
-prepared position once per pass; callback/state changes require caller
-synchronization. A failure leaves earlier positions complete, while a failing
-callback may have partially written its current position; no rollback occurs.
-
-For sensitivity-guided source choice, screen the baseline initialization fit,
-choose the mask explicitly, recompute chosen moments, and then fit the promoted
-block. The caller can also run screening and source selection as separate
-passes with reusable scratch.
+On a callback failure, earlier positions remain written and the current
+position can be partially written. Treat the block status as part of its
+result. Replace and refit a block only after choosing the intended originals.
+The selective-precision example shows the callback sequence.
+[Selective-precision example](../../../components/velocity/examples/selective_precision.cpp) ·
+[Earlier precision evidence](validation.md#historical-source-bound-qualification)
