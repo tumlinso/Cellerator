@@ -3,6 +3,8 @@
 #include <Cellerator/tensor/base/compressed.hh>
 #include "../../../tests/execution/streaming/source_pack_fixture.hh"
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <cstdio>
 #include <filesystem>
@@ -144,6 +146,97 @@ bool fetch(const RdsFile& file) {
         stats.decoded_bytes != 0 && cellerator::test::check_source_packet(
             source, cells, expected_values, expected_indices, expected_offsets);
 }
+
+struct ScanPause {
+    LiveFile& file;
+    std::atomic<bool> paused{false}, resume{false};
+    static bool gate(void* raw) noexcept {
+        auto& p = *static_cast<ScanPause*>(raw);
+        constexpr ColumnRange range{0, 1};
+        Validation validation;
+        ReadRequirements req;
+        if (p.file.requirements(&range, 1, req, validation) != Status::ok) return true;
+        p.paused.store(true);
+        while (!p.resume.load()) std::this_thread::yield();
+        return true;
+    }
+};
+
+void live(const char* source, const fs::path& path, bool corrupted) {
+    LiveFile file;
+    LiveReadContext context;
+    IoStats scan_stats;
+    FileInfo info;
+    Validation validated;
+    check(file.open(source) == Status::ok &&
+          context.prepare_transfer(file) == Status::ok &&
+          file.info(info, validated) == Status::not_ready, "live file before its scan");
+
+    ScanPause pause{file};
+    std::atomic<bool> finished{false};
+    Status result = Status::not_ready;
+    std::thread scan([&] {
+        result = file.scan(path.c_str(), 32, scan_stats, ScanPause::gate, &pause);
+        finished.store(true);
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!pause.paused.load() && !finished.load() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    check(pause.paused.load() && !finished.load() && !fs::exists(path),
+          "slice became available before durable index");
+    const auto early_work = file.stats();
+    check(early_work.compressed_bytes && early_work.decoded_bytes,
+          "live sequential work accounted before EOF");
+
+    const ColumnRange ranges[]{{0, 1}, {0, 1}};
+    ReadRequirements required;
+    check(file.info(info, validated) == Status::ok && info.columns == 5 && info.rows == 4 &&
+          validated == Validation::slice_verified &&
+          file.requirements(ranges, 2, required, validated) == Status::ok &&
+          required.entries == 4 && required.offsets == 3,
+          "live shape and exact requirements");
+    double values[4]{};
+    int32_t indices[4]{}, offsets[3]{};
+    CscView view;
+    check(context.read_into(ranges, 2, {values, 4, host}, {indices, 4, host},
+                            {offsets, 3, host}, view, validated) == Status::ok &&
+          validated == Validation::slice_verified && values[0] == 1.25 && values[1] == 0 &&
+          values[2] == 1.25 && values[3] == 0 && indices[0] == 0 && indices[1] == 3 &&
+          indices[2] == 0 && indices[3] == 3 && offsets[0] == 0 && offsets[1] == 2 &&
+          offsets[2] == 4 && context.stats().decoded_bytes, "exact live numeric slice and repeats");
+    const uint64_t live_decoded = context.stats().decoded_bytes;
+    AxisName names[2]{};
+    char bytes[16]{};
+    size_t needed = 0;
+    check(context.read_names_into(Axis::features, {0, 2}, {names, 2, host},
+                                  {bytes, sizeof(bytes), host}, needed) == Status::ok &&
+          needed == 14 && std::string_view(names[0].text, names[0].size) == "gene-a" &&
+          std::string_view(names[1].text, names[1].size) == "gene-b", "live feature identities");
+    pause.resume.store(true);
+    scan.join();
+    check(file.stats().compressed_bytes == scan_stats.compressed_bytes &&
+          file.stats().decoded_bytes == scan_stats.decoded_bytes &&
+          scan_stats.decoded_bytes >= early_work.decoded_bytes,
+          "live sequential work reconciles with final scan totals");
+    if (!corrupted) {
+        RdsFile durable;
+        ReadContext indexed;
+        PreparedRead prepared;
+        check(result == Status::ok && file.info(info, validated) == Status::ok &&
+              validated == Validation::source_verified && scan_stats.decoded_bytes &&
+              durable.open(source, path.c_str()) == Status::ok && read(durable),
+              "live scan publishes an ordinary durable index");
+        check(durable.prepare_read(ranges, 2, prepared) == Status::ok &&
+              indexed.prepare_transfer(durable) == Status::ok &&
+              indexed.read_into(prepared, {values, 4, host}, {indices, 4, host},
+                                {offsets, 3, host}, view) == Status::ok &&
+              live_decoded < indexed.stats().decoded_bytes,
+              "upcoming live value span captured without a checkpoint replay");
+    } else {
+        check(result != Status::ok && file.info(info, validated) == result && !fs::exists(path),
+              "corrupt suffix invalidates source and prevents publication");
+    }
+}
 }
 
 int main(int argc, char** argv) {
@@ -171,6 +264,31 @@ int main(int argc, char** argv) {
     check(local_result && other_result, "independent worker reads");
     check(read(file), "repeat read");
     check(fetch(file), "source adapter lengths, typed payload and read statistics");
+
+    live(argv[1], dir / "live.index", false);
+    const auto broken_source = dir / "broken.rds";
+    fs::copy_file(argv[1], broken_source);
+    {
+        constexpr auto mode = std::ios::binary | std::ios::in | std::ios::out;
+        std::fstream bytes(broken_source, mode);
+        bytes.seekg(-8, std::ios::end);
+        char crc;
+        check(bool(bytes.get(crc)), "read gzip trailer CRC byte");
+        bytes.seekp(-8, std::ios::end);
+        check(bool(bytes.put(static_cast<char>(crc ^ 1))), "corrupt gzip trailer CRC");
+    }
+    live(broken_source.c_str(), dir / "broken.index", true);
+    {
+        LiveFile cancelled;
+        Validation validation;
+        FileInfo info;
+        const auto skipped = dir / "cancelled.index";
+        check(cancelled.open(argv[1]) == Status::ok &&
+              cancelled.scan(skipped.c_str(), 32, stats, [](void*) noexcept { return false; }) ==
+                  Status::cancelled &&
+              cancelled.info(info, validation) == Status::cancelled && !fs::exists(skipped),
+              "cancelled live scan leaves no published index");
+    }
 
     RdsFile rejected;
     fs::copy_file(argv[1], copy);

@@ -24,6 +24,12 @@ struct DgcMatrixLayout {
     uint64_t row_index_offset, value_offset;
     uint32_t rows, columns, entries;
     bool has_names[2];
+    uint32_t indices_count, offsets_count, values_count, names_count[2];
+    unsigned fields;
+};
+
+enum DgcFields : unsigned {
+    dgc_indices = 1u, dgc_offsets = 2u, dgc_dimensions = 4u, dgc_names = 8u, dgc_values = 16u
 };
 
 inline constexpr unsigned name_checkpoint_stride = 256;
@@ -33,6 +39,7 @@ struct DgcMatrixSink {
     bool (*column_offsets)(void *, const int32_t *, size_t count) noexcept;
     // Positions name the start of the serialized CHARSXP, in source order.
     bool (*name_checkpoint)(void *, unsigned axis, uint64_t position) noexcept;
+    bool (*layout_changed)(void *, const DgcMatrixLayout &) noexcept = nullptr;
 };
 
 XdrStatus read_xdr_bytes(XdrInput &, void *destination, size_t count) noexcept;

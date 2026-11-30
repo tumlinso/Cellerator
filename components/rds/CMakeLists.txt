@@ -1,4 +1,5 @@
 find_package(ZLIB REQUIRED)
+find_package(Threads REQUIRED)
 include("${PROJECT_SOURCE_DIR}/cmake/CelleratorModuleInterfaces.cmake")
 cellerator_require_module_scanner()
 
@@ -10,8 +11,25 @@ add_library(cellerator_rds STATIC
 add_library(Cellerator::rds ALIAS cellerator_rds)
 set_target_properties(cellerator_rds PROPERTIES EXPORT_NAME rds_binary CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES ON)
 target_compile_features(cellerator_rds PUBLIC cxx_std_20)
-target_link_libraries(cellerator_rds PUBLIC Cellerator::headers PRIVATE ZLIB::ZLIB)
+target_link_libraries(cellerator_rds PUBLIC Cellerator::headers PRIVATE ZLIB::ZLIB Threads::Threads)
 target_sources(cellerator_rds PUBLIC FILE_SET CXX_MODULES FILES cellerator.rds.ccm)
+
+# A standalone host consumer can use the same archive and interface as the
+# producer build without scheduling a second compilation of the reader.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_GENERATOR STREQUAL "Ninja"
+        AND NOT CELLERATOR_HAS_CUDA)
+    string(TOUPPER "${CMAKE_BUILD_TYPE}" _rds_host_config)
+    file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/CelleratorRdsHost.cmake" CONTENT
+"set(Cellerator_RDS_HOST_SOURCE_DIR [==[${PROJECT_SOURCE_DIR}]==])
+set(Cellerator_RDS_HOST_COMPILER [==[${CMAKE_CXX_COMPILER}]==])
+set(Cellerator_RDS_HOST_VERSION [==[${CMAKE_CXX_COMPILER_VERSION}]==])
+set(Cellerator_RDS_HOST_CONFIG [==[$<CONFIG>]==])
+set(Cellerator_RDS_HOST_FLAGS [==[${CMAKE_CXX_FLAGS}]==])
+set(Cellerator_RDS_HOST_CONFIG_FLAGS [==[${CMAKE_CXX_FLAGS_${_rds_host_config}}]==])
+set(Cellerator_RDS_HOST_BMI [==[${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/cellerator_rds.dir/cellerator.rds.pcm]==])
+set(Cellerator_RDS_HOST_LIBRARY [==[$<TARGET_FILE:cellerator_rds>]==])
+")
+endif()
 
 install(TARGETS cellerator_rds EXPORT CelleratorRDSTargets
     ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
@@ -21,7 +39,6 @@ install(EXPORT CelleratorRDSTargets NAMESPACE Cellerator::
 install(FILES RDSComponent.cmake "${PROJECT_SOURCE_DIR}/cmake/CelleratorModuleInterfaces.cmake"
     DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/Cellerator")
 
-find_package(Threads REQUIRED)
 add_executable(cellerator_rds_access_bench EXCLUDE_FROM_ALL bench/access_bench.cc)
 target_link_libraries(cellerator_rds_access_bench PRIVATE Cellerator::rds Threads::Threads)
 set_target_properties(cellerator_rds_access_bench PROPERTIES CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES ON)

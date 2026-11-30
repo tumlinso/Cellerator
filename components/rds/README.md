@@ -40,6 +40,22 @@ indices and offsets. Keep the reader and context live until its reads finish.
 
 ## Stream into supplied storage
 
+`LiveFile` supports early reads while a worker runs `scan`. Poll `info` and
+`requirements` for `Status::not_ready`, then use a provisioned
+`LiveReadContext` for numeric data or named axes. Reads use the offsets and
+gzip checkpoints already recorded by the scanner. The scanner can retain
+one upcoming requested numeric span of up to 2 MiB to avoid replaying it.
+Use `LiveFile::stats()` for the sequential work through the most recent scan
+boundary and `LiveReadContext::stats()` for checkpoint-based reads.
+
+`Validation::slice_verified` means the requested slice passed shape,
+range, and sparse-index checks. `Validation::source_verified` also means the
+reader validated the full serialized structure and gzip trailer and published
+its durable index. A later scan error invalidates the live source and prevents
+index publication. Join the scan worker and drain readers before reopening
+or closing the file. Callers coordinate a single publisher for a sidecar
+shared across processes.
+
 1. Pass a list of `ColumnRange` values to `RdsFile::prepare_read`. A
    `PreparedRead` borrows the file and range list. Keep the list alive and
    unchanged across reads. Output columns retain the requested order and repeats.

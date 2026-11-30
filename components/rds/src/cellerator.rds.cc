@@ -24,6 +24,17 @@ struct Transfer {
     ~Transfer() noexcept { delete names; }
 };
 
+struct LiveTransfer {
+    const LiveFile* owner = nullptr;
+    uint64_t generation = 0;
+    GzipCursor indices, values;
+    GzipCursor* names = nullptr;
+    bool names_enabled = false;
+    unsigned char discard[gzip_io_bytes];
+
+    ~LiveTransfer() noexcept { delete names; }
+};
+
 } // namespace cellerator::rds::detail
 
 namespace cellerator::rds {
@@ -32,6 +43,8 @@ namespace {
 using detail::GzipCursor;
 using detail::IndexedFile;
 using detail::IndexStatus;
+using detail::LiveSnapshot;
+using detail::LiveTransfer;
 using detail::Transfer;
 
 static_assert(sizeof(double) == 8 && __DBL_MANT_DIG__ == 53 && __DBL_MAX_EXP__ == 1024);
@@ -45,6 +58,8 @@ Status public_status(IndexStatus status) noexcept {
     case IndexStatus::invalid_format: return Status::invalid_format;
     case IndexStatus::invalid_index: return Status::invalid_index;
     case IndexStatus::stale_index: return Status::stale_index;
+    case IndexStatus::not_ready: return Status::not_ready;
+    case IndexStatus::cancelled: return Status::cancelled;
     }
     return Status::io_error;
 }
@@ -131,6 +146,21 @@ void write_offsets(const int32_t *source, uint32_t count, size_t output_first, i
         offsets[col + 1] = int32_t(output_first + size_t(source[col + 1]) - first);
 }
 
+bool valid_indices(const int32_t* indices, const int32_t* offsets, uint32_t columns,
+                   size_t first, uint64_t rows) noexcept {
+    size_t at = 0;
+    for (uint32_t col = 0; col < columns; ++col) {
+        const size_t end = size_t(offsets[col+1]) - first;
+        int32_t previous = -1;
+        for (; at < end; ++at) {
+            const int32_t row = indices[at];
+            if (row <= previous || uint64_t(row) >= rows) return false;
+            previous = row;
+        }
+    }
+    return true;
+}
+
 Status read_columns(Transfer& io, ColumnRange range, size_t output_first, double *values,
                     int32_t *indices, int32_t *offsets) noexcept {
     const auto& file = *io.file;
@@ -146,16 +176,7 @@ Status read_columns(Transfer& io, ColumnRange range, size_t output_first, double
     if (!load_range(io.indices, file, h.row_indices + first*sizeof(int32_t),
                     indices, entries*sizeof(int32_t))) return Status::io_error;
     native_endian<int32_t, uint32_t>(indices, entries);
-    size_t at = 0;
-    for (uint32_t col = 0; col < range.count; ++col) {
-        size_t end = size_t(source[col+1]) - first;
-        int32_t previous = -1;
-        for (; at < end; ++at) {
-            int32_t row = indices[at];
-            if (row <= previous || uint64_t(row) >= h.rows) return Status::invalid_format;
-            previous = row;
-        }
-    }
+    if (!valid_indices(indices, source, range.count, first, h.rows)) return Status::invalid_format;
     if (!load_range(io.values, file, h.values + first*sizeof(double),
                     values, entries*sizeof(double))) return Status::io_error;
     native_endian<double, uint64_t>(values, entries);
@@ -211,12 +232,11 @@ struct NameInput {
     }
 };
 
-Status copy_names(Transfer& io, unsigned axis, ColumnRange range, bool sizing,
+Status copy_names(GzipCursor& cursor, const detail::GzipCheckpoint& point,
+                  uint64_t start, uint64_t limit, ColumnRange range, bool sizing,
                   AxisName *names, char *bytes, size_t capacity, size_t& needed) noexcept {
-    const auto& file = *io.file;
     constexpr uint32_t stride = detail::name_checkpoint_stride;
-    uint64_t start = file.names[axis][range.start/stride];
-    NameInput reader{*io.names, detail::checkpoint_at(file, start), start, file.header->decoded};
+    NameInput reader{cursor, point, start, limit};
     detail::XdrInput xdr{&reader, NameInput::take, start};
     uint32_t skip = range.start%stride;
     uint32_t count = skip + range.count;
@@ -251,7 +271,277 @@ Status copy_names(Transfer& io, unsigned axis, ColumnRange range, bool sizing,
     return !sizing && used > capacity ? Status::insufficient_capacity : Status::ok;
 }
 
+Status live_shape(const LiveSnapshot& s) noexcept {
+    using namespace detail;
+    const auto& h = s.layout;
+    if (!(h.fields & dgc_dimensions)) return Status::not_ready;
+    if ((h.fields & dgc_offsets) && h.offsets_count != uint64_t(h.columns) + 1)
+        return Status::invalid_format;
+    if ((h.fields & (dgc_indices | dgc_values)) == (dgc_indices | dgc_values) &&
+        h.indices_count != h.values_count) return Status::invalid_format;
+    if (h.fields & dgc_names)
+        if ((h.has_names[0] && h.names_count[0] != h.rows) ||
+            (h.has_names[1] && h.names_count[1] != h.columns)) return Status::invalid_format;
+    return Status::ok;
+}
+
+Status live_requirements(detail::LiveIndex& source, const LiveSnapshot& s,
+                         const ColumnRange* ranges, size_t count,
+                         ReadRequirements& out) noexcept {
+    using namespace detail;
+    Span range_span;
+    constexpr memory::placement local{memory::domain::host};
+    if (!output_span(memory::array_view<const ColumnRange>{ranges, count, local}, count, range_span))
+        return Status::invalid_argument;
+    const auto status = live_shape(s);
+    if (status != Status::ok) return status;
+    const auto& h = s.layout;
+    constexpr unsigned numeric = dgc_indices | dgc_offsets | dgc_values;
+    ReadRequirements req{h.rows, 0, 0, 1};
+    for (size_t i = 0; i < count; ++i) {
+        const auto range = ranges[i];
+        if (!range_fits(range, h.columns)) return Status::invalid_argument;
+        if (!range.count) continue;
+        const uint32_t end = range.start + range.count;
+        if ((h.fields & numeric) != numeric || end >= s.offsets) return Status::not_ready;
+        int32_t first, last;
+        if (!read_live_offsets(s, range.start, &first, 1) ||
+            !read_live_offsets(s, end, &last, 1)) return Status::io_error;
+        if (first < 0 || last < first || uint32_t(last) > h.indices_count)
+            return Status::invalid_format;
+        const size_t entries = size_t(last - first);
+        if (h.row_index_offset + uint64_t(last)*sizeof(int32_t) > s.decoded) {
+            request_live_capture(source, h.row_index_offset + uint64_t(first)*sizeof(int32_t),
+                                 entries*sizeof(int32_t));
+            return Status::not_ready;
+        }
+        if (h.value_offset + uint64_t(last)*sizeof(double) > s.decoded) {
+            request_live_capture(source, h.value_offset + uint64_t(first)*sizeof(double),
+                                 entries*sizeof(double));
+            return Status::not_ready;
+        }
+        if (!s.checkpoints) return Status::not_ready;
+        if (range.count > SIZE_MAX - req.offsets || entries > INT32_MAX - req.entries)
+            return Status::invalid_argument;
+        req.offsets += range.count;
+        req.columns += range.count;
+        req.entries += entries;
+    }
+    out = req;
+    return Status::ok;
+}
+
+bool live_load(GzipCursor& cursor, const detail::LiveIndex& source, const LiveSnapshot& s, uint64_t at,
+               void* output, size_t bytes) noexcept {
+    if (detail::read_live_capture(source, at, output, bytes)) return true;
+    detail::GzipCheckpoint point;
+    return detail::read_live_checkpoint(s, at, point) && cursor.read_at(point, at, output, bytes);
+}
+
 } // namespace
+
+LiveFile::~LiveFile() noexcept { close(); }
+
+Status LiveFile::open(const char* source) noexcept {
+    detail::LiveIndex* next = nullptr;
+    const auto status = detail::open_live_index(source, next);
+    if (status == IndexStatus::ok) {
+        close();
+        index_ = next;
+        ++generation_;
+    }
+    return public_status(status);
+}
+
+void LiveFile::close() noexcept {
+    detail::close_live_index(index_);
+    index_ = nullptr;
+}
+
+Status LiveFile::scan(const char* path, uint64_t spacing, IoStats& stats,
+                      bool (*gate)(void*) noexcept, void* context) noexcept {
+    stats = {};
+    if (!index_) return Status::invalid_argument;
+    detail::GzipStats gzip;
+    const auto status = detail::scan_live_index(*index_, path, spacing, gzip, gate, context);
+    stats = {gzip.compressed_bytes, gzip.decoded_bytes};
+    return public_status(status);
+}
+
+Status LiveFile::info(FileInfo& out, Validation& validation) const noexcept {
+    if (!index_) return Status::invalid_argument;
+    LiveSnapshot s;
+    auto status = public_status(detail::live_snapshot(*index_, s));
+    if (status != Status::ok) return status;
+    status = live_shape(s);
+    if (status != Status::ok) return status;
+    const auto& h = s.layout;
+    out = {h.rows, h.columns, h.indices_count, {h.has_names[0], h.has_names[1]},
+           s.source_bytes, s.index_bytes, s.decoded};
+    validation = s.complete ? Validation::source_verified : Validation::slice_verified;
+    return Status::ok;
+}
+
+Status LiveFile::requirements(const ColumnRange* ranges, size_t count, ReadRequirements& out,
+                              Validation& validation) const noexcept {
+    if (!index_) return Status::invalid_argument;
+    LiveSnapshot s;
+    const auto status = public_status(detail::live_snapshot(*index_, s));
+    if (status != Status::ok) return status;
+    const auto prepared = live_requirements(*index_, s, ranges, count, out);
+    if (prepared == Status::ok)
+        validation = s.complete ? Validation::source_verified : Validation::slice_verified;
+    return prepared;
+}
+
+IoStats LiveFile::stats() const noexcept {
+    if (!index_) return {};
+    const auto gzip = detail::live_scan_stats(*index_);
+    return {gzip.compressed_bytes, gzip.decoded_bytes};
+}
+
+LiveReadContext::~LiveReadContext() noexcept { delete transfer_; }
+
+Status LiveReadContext::prepare_transfer(const LiveFile& file, TransferMode mode) noexcept {
+    if (!file.index_ || (mode != TransferMode::numeric && mode != TransferMode::numeric_and_names))
+        return Status::invalid_argument;
+    auto* next = transfer_;
+    const bool same = next && next->owner == &file && next->generation == file.generation_;
+    const bool names = mode == TransferMode::numeric_and_names;
+    if (same && next->names_enabled == names) return Status::ok;
+    LiveSnapshot s;
+    const auto status = public_status(detail::live_snapshot(*file.index_, s));
+    if (status != Status::ok) return status;
+    try {
+        if (!next) {
+            next = new LiveTransfer;
+            if (!next->indices.initialize(s.source_fd, next->discard) ||
+                !next->values.initialize(s.source_fd, next->discard)) {
+                delete next;
+                return Status::io_error;
+            }
+        }
+        if (names && !next->names) {
+            auto* cursor = new GzipCursor;
+            if (!cursor->initialize(s.source_fd, next->discard)) {
+                delete cursor;
+                if (next != transfer_) delete next;
+                return Status::io_error;
+            }
+            next->names = cursor;
+        }
+    } catch (...) {
+        if (next != transfer_) delete next;
+        return Status::io_error;
+    }
+    if (!same) {
+        next->indices.rebind(s.source_fd);
+        next->values.rebind(s.source_fd);
+        if (next->names) next->names->rebind(s.source_fd);
+        next->owner = &file;
+        next->generation = file.generation_;
+    }
+    next->names_enabled = names;
+    transfer_ = next;
+    return Status::ok;
+}
+
+Status LiveReadContext::read_into(const ColumnRange* ranges, size_t count,
+                        memory::array_view<double> values, memory::array_view<int32_t> indices,
+                        memory::array_view<int32_t> offsets, CscView& out, Validation& validation) noexcept {
+    if (!transfer_ || !transfer_->owner->index_ || transfer_->owner->generation_ != transfer_->generation)
+        return Status::invalid_argument;
+    auto& io = *transfer_;
+    auto& file = *io.owner->index_;
+    LiveSnapshot s;
+    auto status = public_status(detail::live_snapshot(file, s));
+    if (status != Status::ok) return status;
+    ReadRequirements req;
+    status = live_requirements(file, s, ranges, count, req);
+    if (status != Status::ok) return status;
+    if (values.count < req.entries || indices.count < req.entries || offsets.count < req.offsets)
+        return Status::insufficient_capacity;
+    constexpr memory::placement local{memory::domain::host};
+    Span v, i, o, p;
+    if (!output_span(values, req.entries, v) || !output_span(indices, req.entries, i) ||
+        !output_span(offsets, req.offsets, o) ||
+        !output_span(memory::array_view<const ColumnRange>{ranges, count, local}, count, p) ||
+        overlaps(v, i) || overlaps(v, o) || overlaps(i, o) ||
+        overlaps(p, v) || overlaps(p, i) || overlaps(p, o)) return Status::invalid_argument;
+
+    size_t column = 0, entry = 0;
+    offsets.data[0] = 0;
+    for (size_t n = 0; n < count;) {
+        auto range = ranges[n++];
+        if (!range.count) continue;
+        while (n < count && ranges[n].start == range.start + range.count)
+            range.count += ranges[n++].count;
+        auto* p = offsets.data + column;
+        if (!detail::read_live_offsets(s, range.start, p, size_t(range.count) + 1))
+            return Status::io_error;
+        const size_t first = size_t(p[0]), entries = size_t(p[range.count]) - first;
+        if (entries) {
+            auto* i = indices.data + entry;
+            auto* x = values.data + entry;
+            if (!live_load(io.indices, file, s, s.layout.row_index_offset + first*sizeof(*i),
+                           i, entries*sizeof(*i))) return Status::io_error;
+            native_endian<int32_t, uint32_t>(i, entries);
+            if (!valid_indices(i, p, range.count, first, s.layout.rows)) return Status::invalid_format;
+            if (!live_load(io.values, file, s, s.layout.value_offset + first*sizeof(*x),
+                           x, entries*sizeof(*x))) return Status::io_error;
+            native_endian<double, uint64_t>(x, entries);
+        }
+        write_offsets(p, range.count, entry, p);
+        p[0] = int32_t(entry);
+        column += range.count;
+        entry += entries;
+    }
+    status = public_status(detail::live_snapshot(file, s));
+    if (status != Status::ok) return status;
+    out = {{req.rows, req.columns, req.entries, tensor::base::CompressedAxis::column,
+            offsets.data, indices.data}, values.data};
+    validation = s.complete ? Validation::source_verified : Validation::slice_verified;
+    return Status::ok;
+}
+
+Status LiveReadContext::read_names_into(Axis axis, ColumnRange range, memory::array_view<AxisName> names,
+                                  memory::array_view<char> bytes, size_t& needed) noexcept {
+    needed = 0;
+    if (!transfer_ || !transfer_->owner->index_ || transfer_->owner->generation_ != transfer_->generation ||
+        (axis != Axis::features && axis != Axis::cells)) return Status::invalid_argument;
+    const auto& file = *transfer_->owner->index_;
+    LiveSnapshot s;
+    auto status = public_status(detail::live_snapshot(file, s));
+    if (status != Status::ok) return status;
+    status = live_shape(s);
+    if (status != Status::ok) return status;
+    const unsigned selected = axis == Axis::features ? 0 : 1;
+    if (!range_fits(range, selected ? s.layout.columns : s.layout.rows)) return Status::invalid_argument;
+    if (!range.count) return Status::ok;
+    if (!transfer_->names_enabled) return Status::unsupported;
+    if (!(s.layout.fields & detail::dgc_names)) return Status::not_ready;
+    if (!s.layout.has_names[selected]) return Status::unsupported;
+    const bool sizing = !names.data && !names.count && !bytes.data && !bytes.count;
+    if (!sizing && names.count < range.count) return Status::insufficient_capacity;
+    Span n, b;
+    if (!sizing && (!output_span(names, range.count, n) || !output_span(bytes, bytes.count, b) ||
+                    overlaps(n, b))) return Status::invalid_argument;
+    uint64_t start;
+    detail::GzipCheckpoint point;
+    if (!detail::read_live_name_start(s, selected, range.start, start) ||
+        !detail::read_live_checkpoint(s, start, point)) return Status::io_error;
+    status = copy_names(*transfer_->names, point, start, s.decoded, range, sizing, names.data,
+                        bytes.data, bytes.count, needed);
+    return status == Status::ok ? public_status(detail::live_snapshot(file, s)) : status;
+}
+
+IoStats LiveReadContext::stats() const noexcept {
+    if (!transfer_) return {};
+    auto i = transfer_->indices.stats(), x = transfer_->values.stats();
+    auto n = transfer_->names ? transfer_->names->stats() : detail::GzipStats{};
+    return {i.compressed_bytes + x.compressed_bytes + n.compressed_bytes,
+            i.decoded_bytes + x.decoded_bytes + n.decoded_bytes};
+}
 
 Status build_index(const char *source, const char *index_path, IoStats& stats) noexcept {
     return build_index(source, index_path, 8*1024*1024, stats);
@@ -470,7 +760,10 @@ Status ReadContext::read_names_into(Axis axis, ColumnRange range, memory::array_
     Span n, b;
     if (!sizing && (!output_span(names, range.count, n) || !output_span(bytes, bytes.count, b) ||
                     overlaps(n, b))) return Status::invalid_argument;
-    return copy_names(*transfer_, selected, range, sizing, names.data, bytes.data, bytes.count, needed);
+    const auto& file = *transfer_->file;
+    const uint64_t start = file.names[selected][range.start/detail::name_checkpoint_stride];
+    return copy_names(*transfer_->names, detail::checkpoint_at(file, start), start, h.decoded,
+                      range, sizing, names.data, bytes.data, bytes.count, needed);
 }
 
 IoStats ReadContext::stats() const noexcept {
@@ -491,8 +784,11 @@ memory::status fetch_status(Status status) noexcept {
     case Status::invalid_argument: return memory::status::invalid_argument;
     case Status::insufficient_capacity: return memory::status::capacity_exceeded;
     case Status::unsupported: return memory::status::unsupported_domain;
-    default: return memory::status::invalid_state;
+    case Status::io_error: case Status::invalid_format: case Status::invalid_index:
+    case Status::stale_index: case Status::not_ready: case Status::cancelled:
+        return memory::status::invalid_state;
     }
+    return memory::status::invalid_state;
 }
 
 bool column_range(CellRange cells, ColumnRange& range) noexcept {

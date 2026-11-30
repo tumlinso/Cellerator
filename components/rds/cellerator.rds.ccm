@@ -11,13 +11,15 @@ export module cellerator.rds;
 namespace cellerator::rds::detail {
 struct IndexedFile;
 struct Transfer;
+struct LiveIndex;
+struct LiveTransfer;
 }
 
 export namespace cellerator::rds {
 
 enum class Status {
     ok, invalid_argument, io_error, unsupported, invalid_format,
-    invalid_index, stale_index, insufficient_capacity
+    invalid_index, stale_index, insufficient_capacity, not_ready, cancelled
 };
 
 struct IoStats {
@@ -55,6 +57,56 @@ struct AxisName {
 };
 
 using CscView = tensor::base::CompressedView<int32_t, const double, int32_t>;
+
+enum class Validation { slice_verified, source_verified };
+
+// One scan worker per open generation. Keep the file at a stable address and
+// join the scanner and all readers before close. The caller coordinates any
+// process-wide publication lock. The source stays read-only.
+class LiveFile {
+public:
+    LiveFile() noexcept = default;
+    ~LiveFile() noexcept;
+    LiveFile(const LiveFile&) = delete;
+    LiveFile& operator=(const LiveFile&) = delete;
+    [[nodiscard]] Status open(const char* source) noexcept;
+    void close() noexcept;
+
+    // The callback runs at scan boundaries with no state lock held. Returning
+    // false cancels the scan and removes its incomplete index.
+    [[nodiscard]] Status scan(const char* index_path, uint64_t checkpoint_spacing_bytes,
+                              IoStats&, bool (*continue_scan)(void*) noexcept = nullptr,
+                              void* context = nullptr) noexcept;
+    [[nodiscard]] Status info(FileInfo&, Validation&) const noexcept;
+    [[nodiscard]] Status requirements(const ColumnRange*, size_t, ReadRequirements&,
+                                      Validation&) const noexcept;
+    // Sequential scan work through the last published boundary, including read-ahead.
+    IoStats stats() const noexcept;
+
+private:
+    friend class LiveReadContext;
+    detail::LiveIndex* index_ = nullptr;
+    uint64_t generation_ = 0;
+};
+
+class LiveReadContext {
+public:
+    LiveReadContext() noexcept = default;
+    ~LiveReadContext() noexcept;
+    LiveReadContext(const LiveReadContext&) = delete;
+    LiveReadContext& operator=(const LiveReadContext&) = delete;
+    [[nodiscard]] Status prepare_transfer(const LiveFile&,
+                       TransferMode mode = TransferMode::numeric_and_names) noexcept;
+    [[nodiscard]] Status read_into(const ColumnRange*, size_t, memory::array_view<double>,
+                                   memory::array_view<int32_t>, memory::array_view<int32_t>,
+                                   CscView&, Validation&) noexcept;
+    [[nodiscard]] Status read_names_into(Axis, ColumnRange, memory::array_view<AxisName>,
+                                        memory::array_view<char>, size_t& bytes_needed) noexcept;
+    IoStats stats() const noexcept;
+
+private:
+    detail::LiveTransfer* transfer_ = nullptr;
+};
 
 // Creates a new index atomically at index_path. The source remains read-only.
 // The default minimum checkpoint spacing is 8 MiB of decoded bytes.

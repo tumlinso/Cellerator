@@ -195,6 +195,7 @@ S read_dimnames(XdrInput &in, const DgcMatrixSink &sink, DgcMatrixLayout &layout
         status = read_length(in, encoded_length, counts[axis]);
         if (status != S::ok) return status;
         if (counts[axis] > INT32_MAX) return S::invalid;
+        layout.names_count[axis] = counts[axis];
         layout.has_names[axis] = true;
         for (uint32_t i = 0; i < counts[axis]; ++i) {
             uint64_t position = in.position;
@@ -249,6 +250,10 @@ XdrStatus scan_dgcmatrix(XdrInput &in, const DgcMatrixSink &sink, DgcMatrixLayou
     DgcMatrixLayout layout{};
     Symbols refs{};
     uint32_t seen = 0, ni = 0, np = 0, nx = 0, terminal = 0, name_counts[2]{};
+    auto publish = [&](unsigned field) noexcept {
+        layout.fields |= field;
+        return !sink.layout_changed || sink.layout_changed(sink.state, layout);
+    };
     for (;;) {
         Slot slot;
         status = read_tagged_slot(in, refs, slot);
@@ -265,11 +270,18 @@ XdrStatus scan_dgcmatrix(XdrInput &in, const DgcMatrixSink &sink, DgcMatrixLayou
             if (status != S::ok) return status;
             if (ni > INT32_MAX) return S::invalid;
             layout.row_index_offset = in.position;
+            layout.indices_count = ni;
+            if (!publish(dgc_indices)) return S::io_error;
             status = skip(in, uint64_t(ni)*4);
             break;
         case Slot::p:
             status = read_vector(in, integer, np);
-            if (status == S::ok) status = read_offsets(in, sink, np, terminal);
+            if (status == S::ok) {
+                if (!np || np > uint32_t(INT32_MAX) + 1u) return S::invalid;
+                layout.offsets_count = np;
+                if (!publish(dgc_offsets)) return S::io_error;
+                status = read_offsets(in, sink, np, terminal);
+            }
             break;
         case Slot::dim: {
             uint32_t n, dims[2];
@@ -281,16 +293,20 @@ XdrStatus scan_dgcmatrix(XdrInput &in, const DgcMatrixSink &sink, DgcMatrixLayou
             if (dims[0] > INT32_MAX || dims[1] > INT32_MAX) return S::invalid;
             layout.rows = dims[0];
             layout.columns = dims[1];
+            if (!publish(dgc_dimensions)) return S::io_error;
             break;
         }
         case Slot::dimnames:
             status = read_dimnames(in, sink, layout, name_counts);
+            if (status == S::ok && !publish(dgc_names)) return S::io_error;
             break;
         case Slot::x:
             status = read_vector(in, real, nx);
             if (status != S::ok) return status;
             if (nx > INT32_MAX) return S::invalid;
             layout.value_offset = in.position;
+            layout.values_count = nx;
+            if (!publish(dgc_values)) return S::io_error;
             status = skip(in, uint64_t(nx)*8);
             break;
         case Slot::factors: {
@@ -306,6 +322,7 @@ XdrStatus scan_dgcmatrix(XdrInput &in, const DgcMatrixSink &sink, DgcMatrixLayou
             return S::unsupported;
         }
         if (status != S::ok) return status;
+        if (sink.layout_changed && !sink.layout_changed(sink.state, layout)) return S::io_error;
     }
 
     constexpr uint32_t required = (1u << unsigned(Slot::package)) - 1u;
