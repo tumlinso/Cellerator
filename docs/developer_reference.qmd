@@ -1,274 +1,78 @@
 ---
-title: "Developer reference"
+title: "Build and authoring guides"
 ---
 
-## Read first
+## Configure and build {#mandatory-native-toolchain}
 
-Read `AGENTS.md`, [scope](scope.qmd), [architecture](architecture.qmd), and
-the relevant operation or subsystem record. Use the active Project Control
-task for live status and ownership. Closed Todo files and archived plans record
-earlier intent; they do not define current package capability.
-
-## Architectural orientation for contributors
-
-Biological machine learning is the organizing principle: make representations,
-relationships, architectures, and objectives for cellular systems natural to
-construct, train, and execute. Read the [learning-problem architecture](architecture.qmd#organizing-the-learning-problem)
-before extending model-facing APIs. Evaluate the representation and objective
-alongside numerical execution, rather than treating learning as an adapter to
-a universal cell-transition runtime.
-
-`Cell`, persistent state, trajectories, and population mechanics are optional
-capabilities. Dense attention, static representation learners, transformers,
-recurrent models, conditional computation, and hybrids remain equally valid.
-An operation can exploit biological structure without requiring every model to
-use it. Keep the framework's general neural-network expressiveness intact.
-
-For interpretation claims, use the [question-relative identifiability boundary](architecture.qmd#scientific-questions-and-identifiability).
-Explicit structure can clarify a learning problem; inference depends on its
-model family, assumptions, and observations or interventions. Neither biological
-naming nor latent-state ambiguity settles identifiability on its own. GlassHelix
-investigates the formal inferability question; Cellerator supplies reusable
-architectures and learning mechanisms.
-
-This is architectural guidance, not a request to rewrite current APIs or proof
-that every intended capability is implemented. The
-[modeling and neural-network backbone](architecture.qmd#modeling-and-neural-network-backbone)
-records the six conceptual concerns and distinguishes existing foundations from
-remaining capabilities. Use the source routing and implementation evidence
-below for the bounded change actually authorized.
-
-## Implementation references
-
-The [implementation style guide](development/implementation_style.md) describes maintained contributor conventions. The [operation registry](development/operation_registry.md) is a historical inventory; confirm any entry against current source and the routing map.
-
-The language compiler and its build/API documentation are maintained in
-[Texo](https://github.com/tumlinso/Texo). The [source routing guide](development/routing.md)
-and its generated map are the path-level inventory: they list current role,
-owner, target, disposition, maturity, consumers, and evidence. This page
-summarizes build routes and points to that map; it is not a duplicate source
-catalog.
-
-## Mandatory native toolchain
-
-Every root CMake build requires CMake 3.28 or newer, Ninja 1.11 or newer,
-and Clang 18 or newer. Native C++ and CUDA targets require C++20 or newer.
-Set `CELLERATOR_ENABLE_MODULES=ON` to build the host tensor and sequence modules. When
-NN is enabled, this option also builds its module. The option defaults to off. Module builds
-require a matching `clang-scan-deps` executable. Set
-`CMAKE_CXX_COMPILER_CLANG_SCAN_DEPS` if autodetection is unsuitable.
-Module consumers use strict C++20 or C++23. CUDA translation units use the
-public headers.
-
-Preprocessing and RNA velocity are optional native components, disabled by
-default. Initialize
-the `packages/anndatapp` submodule for the optional Cellerator AnnData component
-and its H5AD and Zarr support. Enable it with `CELLERATOR_ENABLE_ANNDATA=ON`. See the
-[AnnData buffer guide](development/anndata.md) for its build and imports and the
-[component ownership record](development/component-ownership.md) for source
-routing. The generic `CelleratorBinary16` component remains separately buildable.
-
-Enable RNA velocity and preprocessing independently with
-`CELLERATOR_ENABLE_VELOCITY` and `CELLERATOR_ENABLE_PREPROCESS` in the standard
-build. The [single-cell methods guide](development/single-cell-methods.md)
-covers their imports and server qualification.
-
-For CUDA builds, use `CELLERATOR_ENABLE_CUDA` to choose whether to build CUDA
-support and `CMAKE_CUDA_ARCHITECTURES` to select the GPU targets. For example,
-use `-DCMAKE_CUDA_ARCHITECTURES=80` for SM80 or
-`'-DCMAKE_CUDA_ARCHITECTURES=70;80'` with a toolkit that supports both targets.
-When upgrading from a build that used the retired CUDA optimization modes,
-configure in a fresh build directory and install to a fresh prefix to clear
-cached architecture values and previously installed headers.
-
-Header consumers in the normal package can link `Cellerator::headers` for its
-include path and C++20 requirement. An importing model selects the
-primary module and any components it uses:
-
-```cmake
-set(CMAKE_CXX_EXTENSIONS OFF)
-find_package(Cellerator CONFIG REQUIRED COMPONENTS module nn)
-add_executable(my_model model.cc)
-target_link_libraries(my_model PRIVATE Cellerator::cellerator Cellerator::nn)
-set_property(TARGET my_model PROPERTY CXX_SCAN_FOR_MODULES ON)
-```
-
-The consumer builds the installed module interfaces with its own toolchain.
-With modules enabled, header-only targets can skip scanning their own sources
-by setting `CXX_SCAN_FOR_MODULES OFF`. Their linked module providers still
-build when needed.
-
-See the [native C++ module hierarchy](development/component-ownership.md#native-module-hierarchy)
-for the primary import, lower-level headers, and optional components.
-
-## Current high-level routes
-
-```text
-include/Cellerator/   public native contracts, including event and expression views
-src/                  native implementation (several owners and generations)
-components/           optional feature libraries and CCell methods
-packages/anndatapp/    pinned upstream AnnData++ source
-python/bindings/      optional compiled Python extensions
-src/interop/torch/    native LibTorch and ATen adapters
-python/cellerator/    installed Python package and Torch modules
-tests/                native, Python, and subsystem checks
-examples/biology/      host-only typed biological relation examples
-examples/native_cell/  host-only event and expression view examples
-bench/, experiments/  measured candidates and source-bound experiments
-docs/                 architecture, capability boundaries, and evidence links
-```
-
-The [biological relation example](https://github.com/tumlinso/Cellerator/blob/main/examples/biology/README.md) exercises public typed-relation and execution-lifetime contracts on the host; it does not execute a numerical kernel or load a dataset.
-
-## Native data and transition examples
-
-The [native data guide](native_data.qmd) covers canonical dependency patterns,
-specialist tensor owners/views, layout maps and prepared multi-device bindings
-below cells and models. Host consumers link `Cellerator::native_data`; the
-smaller `Cellerator::tensor` surface and optional `Cellerator::native_data_cuda`
-keep numerical format and CUDA dependencies explicit. The focused
-`CELLERATOR_BUILD_NATIVE_DATA_TESTS=ON` route builds focused native-data tests
-without enabling the full root test suite (`CELLERATOR_BUILD_TESTS=OFF`).
-
-The event and multimodal examples pass concrete data views directly.
-The native relation example evaluates a step over prepared topology using
-caller-provisioned state and result storage. Build these examples in a host tree:
+The root build requires CMake 3.28+, Ninja 1.11+ and Clang 18+. The native
+interfaces use C++20. Build the host libraries from the repository root in a
+fresh directory. `CELLERATOR_BUILD_TESTS=OFF` keeps checks out of the
+default build. Individual targets such as the [event example](getting_started.qmd)
+can still be selected explicitly.
 
 ```sh
-cmake -S . -B build/cell-host -G Ninja \
+cmake -S . -B build/host -G Ninja \
   -DCMAKE_CXX_COMPILER=clang++-18 \
   -DCELLERATOR_ENABLE_CUDA=OFF \
-  -DCELLERATOR_BUILD_CCELL=OFF \
-  -DCELLERATOR_ENABLE_PYTHON=OFF \
-  -DCELLERATOR_ENABLE_TORCH=OFF \
-  -DCELLERATOR_ENABLE_NN=OFF \
-  -DCELLERATOR_ENABLE_NN_CUDA=OFF \
-  -DCELLERATOR_ENABLE_TOKENIZATION=OFF \
-  -DCELLERATOR_ENABLE_SPARSE_SUPPORT=ON \
-  -DCELLERATOR_ENABLE_CONDITIONAL=OFF \
   -DCELLERATOR_ENABLE_HARDWARE_PROBE=OFF \
-  -DCELLERATOR_BUILD_TORCH_EXAMPLES=OFF \
-  -DCELLERATOR_BUILD_TESTS=ON
-cmake --build build/cell-host \
-  --target cellerator_cell_event_forward_example \
-    cellerator_cell_multimodal_example cellerator_cell_relation_example
-ctest --test-dir build/cell-host -R 'cellerator_cell_(event_forward|multimodal|relation)' --output-on-failure
+  -DCELLERATOR_BUILD_TESTS=OFF
+cmake --build build/host
+cmake --install build/host --prefix "$PWD/build/host-install"
 ```
 
-The event example deterministically appends into fixed-capacity storage and
-extends the current prefix. A copied prefix retains its earlier boundary.
-Foreign and stale prefixes and requests against a full buffer are rejected
-before evaluation. The multimodal example checks that edits through a strided
-row selection reach the backing matrix and leave the adjacent row and padding
-untouched.
-The relation example checks clock and generation publication, explicit
-snapshot retention, and reuse of provisioned storage.
+### Use the installed package
 
-The native source tree follows responsibility. Identity and lookup indices live
-in `structure`, declared dependencies and grouping in `geometry`, and physical
-projections and recovery maps in `layout`. Core model state lives in `state`.
-Numerical implementations live in `ops/<family>`, while execution owns
-planning, preparation, submission, streaming, tuning, and profiling. Runtime
-supplies device sessions and vendor handles. Public headers mirror their native
-owners. See the [source layout guide](development/source-layout-cleanup.md).
-Cellerator's language compiler is maintained in Texo.
-
-`components/reference` installs the independent SpMM numerical reference as
-`Cellerator::spmm_reference`, with headers under `Cellerator/reference`.
-`Cellerator::physical_projection` owns borrowed CSR and native-tile adapters
-and BELL lowering. `Cellerator::packed_dense_operand` provides optional CUDA
-operand packing. Both targets use headers under `Cellerator/layout/projection`.
-Include these headers directly. The historical execution-plan
-header and old `compute/math` forwarding paths have been retired. See the [compatibility archive](history/compat/README.md)
-for exact original sources and provenance.
-
-After installing the host package, verify these headers and libraries with:
+The borrowed-view consumer imports the installed CMake package, links
+`Cellerator::headers` and builds the event-prefix and strided-matrix examples.
+The latter checks that writes through a view reach the intended row and
+leave adjacent values and padding intact.
 
 ```sh
-cmake -S tests/package/reference_consumer -B /tmp/cellerator-reference-consumer \
-  -G Ninja -DCMAKE_CXX_COMPILER=clang++-18 \
-  -DCMAKE_PREFIX_PATH=/path/to/cellerator-install
-cmake --build /tmp/cellerator-reference-consumer
-ctest --test-dir /tmp/cellerator-reference-consumer --output-on-failure
-```
-
-For a focused staging install, `CELLERATOR_REFERENCE_EXPORTS` may point directly
-to the installed directory containing `CelleratorReferenceTargets.cmake` and
-`CelleratorProjectionTargets.cmake`. This validates the two installed owners
-without requiring unrelated SDK libraries to be built.
-
-## Configure and build
-
-Use the mandatory Clang/Ninja baseline from the section above. For a Python
-host-only extension with Product2:
-
-```sh
-cmake -S . -B build/cpu -G Ninja \
+cmake -S tests/cell/install_consumer -B build/host-consumer -G Ninja \
   -DCMAKE_CXX_COMPILER=clang++-18 \
-  -DCMAKE_CXX_COMPILER_CLANG_SCAN_DEPS=clang-scan-deps-18 \
-  -DCELLERATOR_ENABLE_CUDA=OFF \
-  -DCELLERATOR_BUILD_CCELL=OFF \
-  -DCELLERATOR_ENABLE_PYTHON=ON \
-  -DCELLERATOR_ENABLE_TORCH=OFF
-cmake --build build/cpu --target cellerator_python_extensions
+  -DCMAKE_PREFIX_PATH="$PWD/build/host-install"
+cmake --build build/host-consumer
+ctest --test-dir build/host-consumer --output-on-failure
 ```
 
-The Python distribution's default build is host-oriented: Python is enabled,
-CUDA and compiled Torch adapters are disabled, and Product2 follows the Python
-option. `CELLERATOR_ENABLE_CUDA` accepts `AUTO`, `ON`, or `OFF`;
-`CELLERATOR_ENABLE_TORCH` requires the CUDA indexed-mechanism owner and a
-compatible Torch/CUDA build. `CELLERATOR_ENABLE_TOKENIZATION` is a separate
-optional ATen facility. Native C++ consumers keep Python/Torch options off by
-default. See [Python bindings](development/python-bindings.md) for install and
-import behavior.
+Expect `cell_consumer_event_forward` and `cell_consumer_multimodal` to pass.
+For independent reference arithmetic and physical projection, the
+[installed reference consumer](../tests/package/reference_consumer/CMakeLists.txt)
+requests `spmm_reference` and `physical_projection` by component name.
 
-Inspect the configured build rather than relying on old target lists:
+## Choose a component
 
-```sh
-cmake --build build/cpu --target help
-ctest --test-dir build/cpu --output-on-failure
-```
+| Work | Build choice and guide |
+|---|---|
+| Author a native model | Ordinary typed C++ models can share parameters and borrow views. Enable `CELLERATOR_ENABLE_NN=ON` for the optional LibTorch-backed neural component. [Native model authoring](native_nn.qmd) |
+| Import C++ modules | Enable `CELLERATOR_ENABLE_MODULES=ON` for the primary native interfaces and the NN interface when selected. Supply a matching `clang-scan-deps` and use strict C++20 or C++23 in importing targets. CUDA translation units use headers. [Native authoring](native_nn.qmd) |
+| Use Python or Torch | The Python distribution builds the host Product2 extension. Compiled Torch adapters, tokenization and CUDA-backed operations have separate options and dependencies. [Package and build choices](development/python-bindings.md) · [Model authoring and training](nn_foundation.qmd) |
+| Select CUDA operations | Configure `CELLERATOR_ENABLE_CUDA=ON` and set `CMAKE_CUDA_ARCHITECTURES` for the target GPU and installed toolkit. Consult the operation for required component switches, precision, derivatives and implementation scope. [CUDA operations](framework_cuda.qmd) · [Numerical policy](architecture.qmd#numerical-policy) |
+| Read matrices or biological sequences | Use the optional [native matrix I/O](development/io.md), [AnnData buffer](development/anndata.md) or [sequence](development/sequence.md) component. These guides name the installed targets and caller-owned buffers. |
+| Use preprocessing or RNA velocity | Select `CELLERATOR_ENABLE_PREPROCESS` or `CELLERATOR_ENABLE_VELOCITY` separately. The [single-cell methods guide](development/single-cell-methods.md) links data preparation, installed imports and method-specific qualification. |
 
-Tests may also be focused executables and not all are registered with CTest.
-Use the target and command associated with the changed contract. For CUDA
-memory or synchronization changes, run the appropriate Compute Sanitizer tool
-on a focused binary. Report checks that were unavailable or not run.
+## Find the owner and check the result
 
-## Numerical and performance evidence
-
-Follow the [numerical policy](architecture.qmd#numerical-policy) and the
-[performance and validation guide](performance_validation.qmd). Source-level
-defaults and an architectural default are not interchangeable. For a
-configured build, inspect storage, arithmetic, accumulation, and output types
-along with each operation's supported combinations.
-
-Benchmark complete relevant costs, including preparation, transfer,
-conversion, allocation, routing, synchronization, execution, and output mapping
-when they apply. Use the repository benchmark mutex and avoid overlapping
-measurements. A kernel result is not a complete-operation claim; a synthetic
-fixture is not biological validation. Preserve source-bound reports and
-negative results unchanged.
+- The [operations reference](operations.qmd) starts from the calculation.
+  The [source routing guide](development/routing.md) identifies the code, build
+  and test owner. The [source layout guide](development/source-layout-cleanup.md)
+  covers moving or adding native sources.
+- Scientific workloads and their reference projects live under
+  [examples](../examples/README.md). Typed biological relation checks and CUDA
+  relation tests live under [tests/relation_algebra](../tests/relation_algebra/README.md).
+- The [C++ coding style](coding_style.qmd) and
+  [implementation guide](development/implementation_style.md) govern native
+  changes. Use the [data fixture guide](development/data-fixtures.md) for
+  dataset-backed checks. The [implementation record](current_implementation.qmd)
+  gives the tested configuration and evidence for each capability.
+- For a performance claim, compare the same computation, including the
+  gradients requested, on identically labeled inputs and outputs. Include
+  the preparation, movement, and reuse interval the application actually sees.
+  [Measurement guide](performance_validation.qmd)
 
 ## Documentation and review
 
-Render the book after prose changes:
-
-```sh
-quarto render docs --to html
-```
-
-For a code change, validate the relevant build, source tests, package import,
-and consumer paths. Check links and current-versus-proposed status. Do not run a
-GPU benchmark as part of documentation generation.
-
-Before changing a contract, answer: which identities and orders enter and
-leave; what is immutable; how do values and structure invalidate preparation;
-what is the physical mapping; who owns memory, streams and parameters; which
-callers and tests exercise it; what is the complete supported backend; and
-what evidence supports correctness, scientific validity, and performance
-separately?
-
-Public native callers should include `<Cellerator/...>` headers. Do not add
-public headers that reach into `src/`. Preserve real sibling and native
-consumers when moving implementations, and retain unique entry points until
-they have a reviewed replacement.
+Run `quarto render docs --to html` from the repository root. Open
+`docs/_book/index.html` and follow the changed chapter’s cross-references.
+Keep dated reports, their input manifests and their original measurements
+with the [research and evidence index](experiments_and_history.qmd).

@@ -2,187 +2,170 @@
 title: "Factorized joint interactions"
 ---
 
-The experimental native factorized-interaction component executes an explicit
-conditional joint law over ordered participant occurrences. It provides a
-shared-input packet route and an independently implemented direct CUDA route.
-It is independent of Torch, Python, a model superclass, and a Cell lifecycle.
-The [qualification record](../planning/interaction-layout-proposal-2026-11-02/VALIDATION.md)
-separates host checks, actual device checks and measured performance.
+A joint interaction reads its participants together. For example, one
+mechanism may use two features in a cell, while a third feature determines
+its activity. Additional mechanisms can reuse the same learned parameter
+row with different participants or regulators. The native factorized
+component evaluates one such law and its first-order gradients on
+caller-prepared ordered occurrences.
 
-## Operation and numerical types
+## Operation and numerical types {#operation-and-numerical-types}
 
-For mechanism `m`, cell `c` and channel `d`, the operation is:
+For mechanism `m`, cell `c` and channel `d`, the law is
 
 ```text
-gate[m,c] = sigmoid(bias[bias_id[m]]
-                  + sum_k gamma[gamma_id[m,k]] * z[context[m,k],c])
-y[target[m],d,c] += gate[m,c] * alpha[alpha_id[m],d]
-                   * product_r x[participant[m,r],d,c]
+a[m,c] = bias[bias_id[m]] + sum_k gamma[gamma_id[m,k]] * z[context[m,k],c]
+g[m,c] = sigmoid(a[m,c])
+P[m,d,c] = product_r x[participant[m,r],d,c]
+y[target[m],d,c] += g[m,c] * alpha[alpha_id[m],d] * P[m,d,c]
 ```
 
-Every forward overwrites the output, starting from zero. A mechanism has two,
-three or four ordered input slots. Repeated slots and context terms preserve
-multiplicity. Parameter-bank indices are independent of mechanism IDs, so
-different mechanisms can share alpha rows, bias scalars or gamma scalars.
-An empty context list produces `sigmoid(bias)`.
+The operation starts output at zero and adds over mechanisms. A mechanism
+has two, three or four ordered participant slots. Repeated slots and
+conditioning terms each contribute with their declared multiplicity.
+With no conditioning terms the gate is `sigmoid(bias)`. A parameter ID is
+independent of a mechanism ID. For example, two mechanisms can share one
+`alpha` row while each uses a different bias. Their contributions to that
+row's gradient sum. The sigmoid route evaluates the supplied mechanisms
+without threshold pruning. For an operation with an exact inactive branch,
+see the squared-positive-part gated product in the native data guide.
+[Native factorized API](../include/Cellerator/ops/mechanism/factorized_interaction_cuda.hh) ·
+[Native data](native_data.qmd).
 
-The layout distinguishes operation-local numerical occurrence ordinals from
-canonical biological identity. It does not discover regulatory structure or
-assign biological meaning. The [checked pattern adapter](../include/Cellerator/layout/factorized_interaction_pattern.hh)
-binds an existing `ExplicitPattern` through an explicit ordered incidence map;
-raw preparation instead accepts the caller's identity/epoch assertions.
-This is one numerical law, distinct from the existing positive-part-squared
-gated-product family.
+### Repeated slots and zero inputs {#repeated-slots-and-zero-inputs}
 
-| Numerical value | Axes |
+Take one channel, one cell, and the ordered participants
+`[A,B,A]`. Let `q = g*alpha` be the scale for this occurrence and
+`u` the output cotangent. Each participant slot receives `u*q`
+times the product of the **other slots**. Both slots for `A` then
+accumulate into the same input gradient.
+
+```text
+y     += q * x_A * x_B * x_A
+bar_A += u * q * (x_B * x_A + x_A * x_B)
+bar_B += u * q * x_A * x_A
+```
+
+At `x_A=1`, `x_B=0`, `q=0.5` and `u=1`, this occurrence contributes
+zero to the forward output and `0.5` to `bar_B`. Computing a slot
+derivative from division by its input would fail at this point. The
+coefficient VJP uses `u*g*P`. The gate-logit cotangent is the sum of
+`u*alpha*P` over channels, multiplied by the saved sigmoid slope. It
+adds directly to `dbias`, multiplies each term's `gamma` to update
+`dz`, and multiplies each term's `z` to update `dgamma`. The five VJP
+destinations are `dx`, `dz`, `dalpha`, `dbias` and `dgamma`.
+
+| Values | Logical axes |
 | --- | --- |
-| Participant values | `x[occurrence, channel, cell]` |
-| Conditioning values | `z[context, cell]` |
-| Per-channel coefficients | `alpha[parameter_row, channel]` |
-| Gate scalars | `bias[bias_id]`, `gamma[gamma_id]` |
-| Output | `y[target, channel, cell]` |
+| `x`, `z` | `[input occurrence, channel, cell]`, `[context occurrence, cell]` |
+| `alpha`, `bias`, `gamma` | `[parameter row, channel]`, `[bias ID]`, `[gamma ID]` |
+| `y` | `[target, channel, cell]` |
 
-Activation storage, parameter storage and output storage explicitly select
-FP16 or FP32; defaults are FP16. Products, gates and reductions use FP32.
-Output cotangents and all five native VJP buffers are FP32. FP32 atomic
-reductions may change summation order; the operation does not promise bitwise
-reproducibility. There is no threshold pruning of sigmoid values, and product
-derivatives remain valid when participant values are zero.
+Activation, parameter and output storage choose FP16 or FP32 independently.
+Each defaults to FP16. Products, gate arithmetic, reduction, output
+cotangents and all five native VJP destinations use FP32. The implementation
+stores stable sigmoid slopes and uses compensated arithmetic in long
+conditioning reductions. This preserves small derivatives when the rounded
+gate equals one. Atomic FP32 sums can vary with reduction order. The main
+qualification domain is finite `x`, `z`, `alpha` and `gamma` in
+`[-1,1]` and bias in `[-4,4]`, with separately declared cancellation
+and saturation cases. The API leaves inputs outside that domain as supplied.
+[Frozen numerical bounds and cases](../planning/interaction-layout-proposal-2026-11-02/VALIDATION.md).
 
-Long conditioning sums use compensated FP32 arithmetic, including multiplication
-residuals. The per-invocation tape saves gates and stable sigmoid slopes, so a
-gate rounded to one does not silently erase a small derivative. High-fan-in
-problems use a shared compensated-reduction backend. The backend query reports
-`packet`, `direct`, or `stable`; two requests using `stable` do not constitute a
-comparison of the packet layout against direct execution.
+## Prepare topology and execute {#prepare-topology-and-execute}
 
-The main numerical qualification domain uses finite `x`, `z`, `alpha` and
-`gamma` in `[-1, 1]` and bias in `[-4, 4]`. The fixed corpus also declares
-literal cancellation and sigmoid-saturation adversaries, including FP32 values
-slightly above unit magnitude. Values outside the main domain are not clamped or scanned by
-the low-level API; their accuracy requires separate qualification.
+Prepare ordered participants, outputs, conditioning terms and parameter-bank
+indices once for a structure epoch. The layout keeps mechanism IDs and
+forward/reverse postings, and groups compatible work into bounded packets
+with shared input and context dictionaries. The checked pattern adapter binds
+an `ExplicitPattern` with an ordered incidence map. Raw preparation relies
+on the caller's identity and epoch assertions. Value changes can reuse the
+same structure. Changed topology or occurrence binding requires rebuilding
+the affected layout.
+[Host layout API](../include/Cellerator/layout/factorized_interaction.hh) ·
+[Checked pattern adapter](../include/Cellerator/layout/factorized_interaction_pattern.hh).
 
-## Prepare topology and execute
+Upload structure with `FactorizedInteractionDeviceLayout`. Order another
+stream after the upload with `wait_on`. Query tape and scratch sizes and
+supply disjoint device buffers. Retain the uploaded descriptors, numerical
+primals and one tape per invocation through the last backward consumer.
+The caller must order reuse and retain these objects even if the API has
+returned from enqueueing. A second stream needs an explicit dependency.
+Repeated VJPs can reuse immutable saved values and tape with private
+scratch and gradient destinations. The borrowed API depends on the
+caller to prevent concurrent mutation and aliasing, including of
+structural descriptors and postings.
+[Native CUDA contract](../include/Cellerator/ops/mechanism/factorized_interaction_cuda.hh).
 
-[`factorized_interaction.hh`](../include/Cellerator/layout/factorized_interaction.hh)
-defines the host records. Preparation groups compatible mechanisms into bounded
-packets with distinct input/context dictionaries, local role references and
-forward/reverse postings. It retains stable mechanism IDs and structure epochs.
-Changing topology or the numerical binding of occurrences requires preparation
-of a new compatible layout; changing values or parameters does not.
+The packet and direct requests may both choose the same stable backend
+for high-fan-in reductions. Query the actual backend before interpreting
+a comparison. A like-for-like packet comparison uses shapes where each
+request reaches its distinct backend.
 
-```cpp
-#include <Cellerator/layout/factorized_interaction.hh>
+## A separate indexed training path {#indexed-mechanism-training}
 
-namespace layout = cellerator::layout;
-layout::FactorizedInteractionMechanism mechanism;
-mechanism.logical_id = 1;
-mechanism.arity = 3;
-mechanism.inputs = {0, 1, 0, 0}; // Input 0 participates twice.
-mechanism.target = 0;
-mechanism.alpha = 0;
-mechanism.bias = 0;
-mechanism.terms = {{0, 0}, {1, 1}};
+The indexed product mechanism uses
+`k[coefficient] * product(participant slots)` with declared additive
+output assembly. It shares the zero-safe repeated-slot derivative above,
+and it owns a separate update contract. Prepared forward and reverse
+incidence bind the biological input, output and coefficient identities.
+Independent forwards can use one canonical FP32 coefficient owner.
 
-auto prepared = layout::prepare_factorized_interactions(
-    {mechanism}, layout::FactorizedInteractionExtents{2, 2, 1, 1, 1, 2});
-```
+In mixed precision, forward consumes stored half operands and computes in
+FP32. The indexed VJP uses these represented values and treats rounding as
+the identity for gradients. A differentiable reference can express this as
+`v + (v.half().float() - v).detach()`. The resulting master gradient stays
+FP32. This is a straight-through estimator for the rounding operation.
 
-[`ops/mechanism/factorized_interaction_cuda.hh`](../include/Cellerator/ops/mechanism/factorized_interaction_cuda.hh)
-supplies the device owner, workspace query and asynchronous forward/VJP calls.
-`FactorizedInteractionDeviceLayout` owns uploaded structural buffers; its
-readiness and numerical-use lifetimes follow the declared stream contract.
-It owns no numerical inputs, parameters or tapes.
+An indexed tape pins the forward coefficient generation and is consumed by
+one backward or explicitly discarded. Live tapes prevent mutation. The
+optional Torch `guarded_step` runs one supported Adam step, then refreshes
+the half plane and publishes one new generation per changed owner. Events
+order readers and writes across streams. A scaler skip publishes nothing.
+If an update partially fails, recover the affected model and optimizer
+together from a complete checkpoint. These rules apply to the indexed
+owner. The factorized CUDA API above instead borrows its five value
+arrays and permits repeated VJPs under its own tape contract.
+[Indexed native lifecycle](../include/Cellerator/ops/mechanism/indexed/training.hh) ·
+[Optional guarded Torch update](../python/cellerator/torch/mechanism.py).
 
-Low-level calls allocate no memory and perform no synchronization. Callers
-provide disjoint output, scratch and gradient buffers, and a per-invocation tape
-for saved gates and slopes. They retain structure, immutable primals, parameters and tape
-through backward and queued stream completion. Repeated VJPs need private
-scratch/gradient destinations; a different stream requires an event dependency.
-Opaque borrowed buffers do not acquire automatic mutation tracking or snapshots.
-Structural descriptors and posting arrays must also remain disjoint from all
-writable numerical buffers. Argument checks do not prove the provenance or
-non-aliasing of every borrowed device allocation.
+## Optional Torch adaptation {#optional-torch-adaptation}
 
-The [C++ training example](../examples/native_cuda/factorized_interaction_training.cu)
-shows preparation, allocation, forward, all five VJPs and explicit parameter
-updates. Allocation owners remain separate from model computation. The example
-is buildable without a Torch dependency; running it requires admitted CUDA
-execution.
+`PreparedFactorizedInteraction` adapts the sigmoid law to Torch tensors
+through first-order autograd. It caches immutable device structure per
+device. Each invocation retains its own tape and scratch, and autograd
+checks versions of the original saved tensors. The adapter casts the FP32
+native gradients back to the original tensor dtypes. Use the prepared
+adapter or the C++ overload `factorized_interaction_cuda_prepared` for
+repeated use. The C++ host-layout overload prepares and uploads on each
+call. A direct request can still reach the same high-fan-in stable backend
+as a packet request.
+[Native ATen adapter](../components/nn/include/Cellerator/nn/ops.hh) ·
+[Native model guide](native_nn.qmd).
 
-## Optional Torch adaptation
-
-The optional adapter exposes the same native law through ordinary Torch tensors
-and first-order autograd. A prepared plan caches immutable structural uploads
-per device; each invocation owns its tape and scratch. Numerical values and
-parameters remain caller-owned tensors.
-
-```python
-import torch
-from cellerator.torch import PreparedFactorizedInteraction
-
-interaction = PreparedFactorizedInteraction(
-    [{"logical_id": 1, "inputs": [0, 1, 0], "target": 0,
-      "alpha": 0, "bias": 0, "terms": [(0, 0), (1, 1)]}],
-    inputs=2, contexts=2, outputs=1, alpha_rows=1, biases=1, gammas=2,
-)
-x = torch.rand(2, 8, 32, device="cuda", dtype=torch.float16,
-               requires_grad=True)
-z = torch.rand(2, 32, device="cuda", dtype=torch.float16,
-               requires_grad=True)
-alpha = torch.nn.Parameter(torch.ones(1, 8, device="cuda"))
-bias = torch.nn.Parameter(torch.zeros(1, device="cuda"))
-gamma = torch.nn.Parameter(torch.ones(2, device="cuda"))
-optimizer = torch.optim.SGD([alpha, bias, gamma], lr=1e-3)
-
-optimizer.zero_grad()
-y = interaction(x, z, alpha, bias, gamma, output_dtype=torch.float32)
-y.square().mean().backward()
-optimizer.step()
-```
-
-All tensors must satisfy the declared contiguous shapes and CUDA device/dtype
-contract. Autograd returns each gradient in its input tensor's dtype; the native
-VJP computes in FP32. Saved tensors use Torch's version checks. Higher-order
-derivatives are rejected explicitly. The `route="direct"` option selects the
-direct control request; high-fan-in workloads may select the shared stable
-backend for either request. The host-layout C++ adapter is a convenience path
-that prepares and uploads on each call; use a persistent prepared owner for
-repeated execution.
-
-## Build and evidence boundary
-
-An installed native CUDA-enabled package exposes:
+## Build and evidence boundary {#build-and-evidence-boundary}
 
 ```cmake
 find_package(Cellerator REQUIRED COMPONENTS factorized_interaction_cuda)
 target_link_libraries(my_model PRIVATE Cellerator::factorized_interaction_cuda)
 ```
 
-For a source build, follow the CUDA configuration in the
-[developer reference](developer_reference.qmd) and enable
-`CELLERATOR_BUILD_FACTORIZED_INTERACTION_EXAMPLE=ON`. The example target and
-focused install component are:
+With CUDA enabled, configure
+`CELLERATOR_BUILD_FACTORIZED_INTERACTION_EXAMPLE=ON` and build
+`cellerator_factorized_interaction_training` for a native training example
+independent of Torch. With `CELLERATOR_BUILD_TESTS=ON`, the CTest
+`factorized_interaction_cuda_training` checks that the learned output
+moves toward its synthetic target. The install component is
+`FactorizedInteractionCUDA`.
+[Training fixture](../tests/factorized_interactions/factorized_interaction_training.cu) ·
+[Build definitions](../cmake/CelleratorNativeDataCUDA.cmake).
 
-```sh
-cmake --build build --target cellerator_factorized_interaction_training
-cmake --install build --prefix /path/to/prefix --component FactorizedInteractionCUDA
-```
-
-Packet preparation and host validation can be checked without executing CUDA.
-CUDA compilation does not establish device correctness. The independent scalar
-oracle and frozen workloads live in `tests/factorized_interactions` and
-`bench/factorized_interactions`. Device validation, sanitizers and timing run
-through the canonical Autobench/Scheduler route.
-
-The packet representation is an experimental candidate. Reduced operand counts
-are not measured memory traffic or a speedup. Preparation, upload, boundary
-conversion, forward, backward, reductions and parameter refresh contribute to
-the caller's complete cost. Use the qualification record for the exact cases
-and supported performance conclusions; no biological validation follows.
-
-The native delivery milestone is complete and independently reviewed.
-Performance work is [paused](../planning/interaction-layout-proposal-2026-11-02/PAUSED.md)
-with no accepted timing results. The current API defaults to the experimental
-packet request; direct execution is explicit. No measured winner or production
-route-selection policy has been integrated.
+The recorded V100 milestone checked packet and direct execution against
+an independent scalar oracle, including all five native gradients,
+mixed-storage variants, repeated VJPs and sanitizer cases. Its prepared
+Torch run covered FP32 tensors, first-order gradients and cross-stream
+reuse. Performance work is paused, with zero accepted timing observations
+for packet route selection. The default packet request remains experimental.
+Compare setup, upload, forward, backward, reductions and parameter refresh
+when evaluating a choice. [Qualification](../planning/interaction-layout-proposal-2026-11-02/VALIDATION.md) ·
+[Performance checkpoint](../planning/interaction-layout-proposal-2026-11-02/PAUSED.md).

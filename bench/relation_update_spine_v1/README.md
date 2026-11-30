@@ -1,9 +1,8 @@
 # Relation update lifetime measurements
 
 This harness measures the existing prepared relation and its actual providers.
-Architecture and arithmetic authority remain in
-[the execution model](../../docs/biological_execution_model.qmd) and
-[the core execution documentation](../../docs/core_execution_cp_math.qmd).
+See the prepared relation's layout, lifetime, and numerical contract.
+[Layout and execution](../../docs/layout_execution.qmd#prepared-relation-lifetime) · [Relation arithmetic](../../docs/operations.qmd#relation-forward-transpose-and-edge-gradient)
 It produces JSONL samples for the I06 performance review; correctness smoke
 results do not promote a route or establish an end-to-end training benefit.
 

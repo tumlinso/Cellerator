@@ -15,7 +15,7 @@ The [portable source segmentation](portable-segmentation.json) records an
 earlier move of CUDA/AVX2 code and accelerator support outside that source
 snapshot's active build. Its later relocation and FP16 ownership notes describe
 the previous component layout; they are not the current standalone boundary.
-See [the current source boundary](../../../docs/development/velocity/segmentation.md). These relocations
+See [the source-bound segmentation record](../../../planning/archive/docs/development/velocity/segmentation.md). These relocations
 made no data-package changes and ran no build or test workflow.
 
 That historical setup established project intent, scientific source evidence,
@@ -69,7 +69,7 @@ sanitized historical evidence, not workflow authority. Its native authority
 files remain in the original checkout and do not establish current Project
 Control state.
 
-Use the [architecture](../../../docs/development/velocity/architecture.md),
+Use the [native velocity API guide](../../../docs/development/velocity/api.md),
 [scVelo foundation audit](../../../docs/development/velocity/scvelo-foundation.md), and
 [validation](../../../docs/development/velocity/validation.md) for scope and evidence. Future scientific
 families require their own user-directed milestones.

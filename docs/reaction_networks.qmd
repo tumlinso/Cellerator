@@ -2,215 +2,133 @@
 title: "Sparse stochastic reaction networks"
 ---
 
-Cellerator has a host reference reaction-network implementation in
-`cellerator.dynamics.reactions` and a header-only C++ counterpart in
-`Cellerator/ops/reaction/network.hh`, provided by `Cellerator::reaction`. They
-express discrete species counts, identity-preserving storage, sparse
-stoichiometric changes, and explicit propensity dependencies. They compose with
-the [biological modeling framework](biological_framework.qmd), without requiring
-Torch or converting a cell into a dense feature tensor.
-
-## A model with separate observation
-
-```python
-import random
-from cellerator.dynamics.reactions import Reaction, ReactionNetwork
-from cellerator.modeling import DynamicalCell, DynamicalModel
-
-network = ReactionNetwork(["inactive", "active"], [
-    Reaction.mass_action("activate", {"inactive": 1}, {"active": 1}, 0.6),
-    Reaction.mass_action("deactivate", {"active": 1}, {"inactive": 1}, 0.3),
-])
-model = DynamicalModel(network, observation=lambda counts, ctx: counts["active"])
-cell = DynamicalCell(model, network.state({"inactive": 20}))
-result = cell.advance(0.5, rng=random.Random(13))
-assert sum(cell.state.values()) == 20
-print(cell.observe(), result.events)
-```
-
-The runnable `examples/framework/reaction_network.py` adds a caller-defined
-noisy fluorescence observation, uses separate process and measurement RNGs,
-and reports hazard evaluations. Measurement assumptions are independent of the
-reaction dynamics. The example is illustrative, not a validated biological model.
-
-`SpeciesLayout` maps stable hashable identities to physical slots.
-`ReactionState` holds immutable nonnegative integer counts and exposes mapping
-access by identity. Omitted counts start at zero; unknown identities are rejected.
-States from another network must be explicitly reconstructed by identity.
-Python counts use arbitrary-precision integers; native counts use checked
-signed 64-bit integers. Counts are never cast to FP16. Hazards and physical time
-use binary64; native conservation diagnostics use `long double`.
+A host C++ `ReactionNetwork` binds stable species identities, sparse
+net stoichiometry and a propensity callback for each reaction. A private
+workspace stores one trajectory's counts and cached hazards, while multiple
+trajectories can reuse the network. Native consumers use
+`<Cellerator/ops/reaction/network.hh>` and link `Cellerator::reaction`.
+Counts are checked signed 64-bit integers. Hazards and time use binary64.
+[Native header](../include/Cellerator/ops/reaction/network.hh)
 
 ## Sparse structure and hazard work
 
-A `Reaction` declares a name, sparse **net** count changes, a propensity
-callable `(state, context) -> nonnegative finite rate`, and its dependency IDs.
-Mechanistic and learned hazards use the same interface. Simulation converts
-hazards to scalar rates and does not propagate gradients through sampled events.
-Callback reads must
-match declared dependencies. `dependencies=None` safely treats all species as
-read; an empty tuple declares state independence. Every consumed species is
-also indexed because feasibility depends on its count.
+Suppose $A$ becomes $B$ at per-molecule rate 2 and $B$ becomes $A$ at rate 1.
+A third channel creates $C$ at fixed rate 0.25. From $(5,0,0)$, the initial
+hazards are $(10,0,0.25)$. Applying the first event gives $(4,1,0)$. A
+reverse dependency index refreshes only the first two hazards, to 8 and 1,
+and reuses the third.
 
-```python
-from cellerator.modeling import StepContext
-context = StepContext(time=cell.time)
-work = network.workspace(cell.state)
-work.refresh(context)
-rates = work.rates
-changed_species = work.fire("activate")
-print(work.pending)               # only dependent reaction indices
-work.refresh(context)
-state_after_event = work.snapshot()
+```cpp
+using cellerator::ops::reaction::ReactionNetwork;
+using cellerator::ops::reaction::mass_action_reaction;
+
+const ReactionNetwork<> network({"A", "B", "C"}, {
+    mass_action_reaction<>("forward", {{"A", 1}}, {{"B", 1}}, 2.0),
+    mass_action_reaction<>("reverse", {{"B", 1}}, {{"A", 1}}, 1.0),
+    mass_action_reaction<>("other", {}, {{"C", 1}}, 0.25)
+});
+auto workspace = network.workspace(network.state({{"A", 5}}));
+workspace.refresh();
+workspace.fire(0);
+workspace.refresh();
 ```
 
-The workspace owns a private count copy. Applying one event checks its complete
-sparse change before changing any count. Negative counts are rejected;
-native overflow is rejected. The propensity cache becomes dirty for affected
-channels. Failed refreshes leave the cache inaccessible until a successful
-refresh. `network.affected(species_ids)` exposes the deduplicated worklist.
-Manual `apply`/`fire` validates net count changes; it does not assert that the
-selected event has positive propensity. SSA selects only positive-hazard events.
+The sparse delta describes what an event **changes**. The dependency list
+declares which state values the propensity **reads**. For $A+X\to B+X$, the
+rate still depends on catalyst $X$, whose net change is zero. Without a
+supplied dependency list, every species is considered a possible input.
+An explicit empty list declares a state-independent rate, with consumed
+species still indexed for count feasibility. Validate declarations against
+the callback's actual reads.
 
-Workspace objects belong to individual trajectories. Python callbacks receive
-a borrowed mapping view and must not retain or mutate it. Native workspaces
-borrow their network, which must outlive them. Do not change external model
-parameters during a simulation interval. Between intervals, create a fresh
-workspace or explicitly invalidate all hazards after parameter changes.
-
-The implementation avoids reevaluating unrelated hazards after an event.
-Direct-method hazard summation and event selection still scan the reaction
-array; state snapshots copy the count array. This is a concrete sparse execution
-mechanism, not a benchmark or a general speedup claim. There is no GPU backend
-or native Python binding for this new reaction primitive yet; the Python and
-C++ implementations are independently usable host implementations.
+The initial workspace refreshes all channels. Later refreshes visit the
+deduplicated union of postings for changed species. A workspace borrows its
+network and owns its mutable counts. Invalidate all cached hazards after a
+parameter change between intervals. Applying a supplied event validates its
+complete count delta before writing. A caller that selects supplied events
+also owns their hazard eligibility. Direct-method normalization and channel
+selection still scan the full hazard array, and a state snapshot copies counts.
+[Host reference fixture](../tests/framework/native/reactions_test.cc)
 
 ## Exactness and numerical limits
 
-`network.simulate(state, context)` implements the direct stochastic simulation
-algorithm (SSA). `ReactionNetwork` itself is callable with the framework
-`(state, context)` contract. It emits the existing `JumpOccurrence` records.
-`network.channels()` adapts the same network to existing generic `JumpChannel`
-and `gillespie` machinery for full hazard refresh and reference comparisons.
+`mass_action_reaction` uses the discrete count hazard
+$a_r(x)=k_r\prod_s \binom{x_s}{\nu_{rs}}$, with $\nu_{rs}$ the reactant
+multiplicity. Two copies of a reactant contribute $n(n-1)/2$. Match the rate
+constant to the per-combination convention. Volume and concentration
+conversions are part of the model's units.
 
-Exact SSA semantics require hazards to be constant between events. Callbacks
-must be pure functions of the declared discrete state and parameters held fixed
-for the interval. They must not depend on continuously evolving time, `dt`,
-external mutable state, or callback evaluation count. Reactions declared
-`time_dependent=True` are rejected by both SSA entry routes; arbitrary callback
-time dependence cannot be detected automatically. Time-varying rates need an
-integrated-hazard or thinning algorithm and are not silently approximated here.
+The direct stochastic simulation algorithm, available as `network.simulate`,
+draws an exponential wait with rate equal to the sum of hazards. It selects
+a channel in proportion to its hazard. Exactness for this model assumes
+hazards are constant between events and parameters are fixed over the
+interval. A callback must be a pure function of the declared discrete state
+and any fixed parameters. Declared time-dependent hazards are rejected.
+Continuous forcing or time-dependent rates require a model and sampler with
+integrated hazards or thinning.
 
-The event horizon is half-open: a proposed event at or beyond `time + dt` does
-not change state. Absorbing states advance to the requested end time without
-an event. Each accepted event must advance representable time. Zero waiting
-uniforms or intervals too small to advance binary64 time raise an explicit
-precision error rather than silently looping. The finite event budget raises
-only if another event actually falls inside the interval. Returned event times
-and counts follow these semantics; floating-point hazards/time still impose
-ordinary finite-precision limitations.
-
-`Reaction.mass_action` uses the discrete-count convention
-`rate * product(comb(count, reactant_order))`. For example, a two-molecule
-reactant uses `n*(n-1)/2`, not `n*n`. Catalysts can appear on both sides and remain
-hazard dependencies even when their net change is zero. The supplied rate is a
-stochastic per-combination rate; volume, concentration conversions, factorial
-conventions in published constants, and physical units belong to the caller.
-No concentration interpretation is inferred from counts.
+The horizon excludes its upper endpoint. Absorbing states advance to the
+requested end time without firing. The simulator reports a precision error
+when time cannot advance at binary64 precision. Its finite event budget
+errors if an additional event falls inside the horizon after the limit.
+[Native simulator](../include/Cellerator/ops/reaction/network.hh) ·
+[Python reference](../python/cellerator/dynamics/reactions.py)
 
 ## Conservation and complete-history density
 
-`network.conservation_residuals(weights)` returns the weighted net change for
-each reaction. All-zero residuals establish a structural conserved linear
-quantity for the supplied weights. Python diagnostics use exact integer
-arithmetic. Native `long double` diagnostics may round very large integer
-weights/products; these are diagnostics, not an arbitrary-precision proof.
+A linear quantity with species weights $u$ is structurally conserved when
+$u^\top\Delta_r=0$ for every declared reaction delta $\Delta_r$. The native
+`conservation_residuals` check accumulates in long double, whose exact integer
+range is finite. The Python counterpart uses exact integer arithmetic.
 
-`network.score_history(initial_state, events, context)` replays a fully observed
-history of channel/time events and returns a `ReactionHistoryScore` with
-terminal state, log hazard terms, integrated total hazard, and log density:
+The Python reference also scores a **supplied, fully observed** channel/time
+history. The path log density is
 
-```text
-log density = sum(log(hazard of each fired channel)) - integral(total hazard)
-```
+$$
+\log p(\text{path}) =
+\sum_i \log a_{r_i}(x_{t_i^-})
+-\int_{\mathrm{start}}^{\mathrm{end}} \sum_r a_r(x_t)\,dt.
+$$
 
-The survival term includes the event-free tail to the horizon. An event with
-zero hazard has negative-infinite density. Impossible count updates and
-malformed event order are rejected. This method does not marginalize hidden
-events, perform inference, or provide an observation likelihood. It evaluates
-supplied hypotheses under supplied hazards.
-
-## Focused checks
-
-The native fixture `tests/framework/native/reactions_test.cc` exercises species
-ordering, sparse hazard invalidation, conservation, nonnegative transactional
-updates, overflow rollback, and horizon-safe simulation. Python
-`tests/framework/test_reactions.py` additionally compares the sparse simulator
-against the existing generic Gillespie implementation with the same random
-stream, checks combinatorial catalyst hazards, and verifies complete-history
-survival scoring. These are host semantic checks; no performance or scientific
-validation is claimed.
+The survival integral includes the final interval without events.
+`score_history` gives a zero-hazard event negative-infinite log density and
+rejects malformed times or infeasible count deltas. For a fluorescence
+measurement at selected times, the observation model must separately specify
+how the latent counts produce the measured signal. If event histories are
+unobserved, the observation likelihood needs to account for those hidden
+paths. The Python scenario illustrates separate process and instrument RNGs.
+[Python scenario](../tests/framework/scenarios/reaction_network.py) ·
+[History-scoring implementation](../python/cellerator/dynamics/reactions.py) ·
+[Python semantic checks](../tests/framework/test_reactions.py)
 
 ## Native CUDA application of supplied events
 
-`Cellerator/ops/reaction/apply_cuda.hh`, provided by `Cellerator::reaction_cuda`,
-declares `apply_reaction_events` for private cell count states that share one
-sparse `ReactionBank`. This device
-operation applies caller-supplied events. It does **not** evaluate propensities,
-sample events, integrate physical time, or implement GPU SSA.
+`Cellerator::reaction_cuda` exposes `apply_reaction_events`. It applies an
+already selected and ordered sequence of events to each private count row.
+Propensity evaluation, time integration and event sampling belong to the
+caller. A shared CSR `ReactionBank` stores sorted unique species slots and
+nonzero signed-64-bit deltas. Group ragged event positions by cell, using
+optional indirection for an existing event-major list of reaction IDs.
 
-The bank is CSR: reaction offsets, strictly increasing unique species slots per
-reaction, and nonzero signed-64-bit deltas. Convert identity-keyed host changes
-to these slots explicitly and retain the layout identity. Rows of nonnegative
-int64 counts are cell-private, with an explicit stride at least the species
-count. One CUDA thread owns a cell and runs its events serially; cells run
-independently and reuse the bank. No atomics or dense reaction evaluation is
-needed. Wide reaction rows or strongly imbalanced event counts may favor another
-ownership choice; no measured crossover is claimed.
+The kernel checks each event's sparse writes before committing them. A
+failing event leaves its cell at the last accepted prefix, with the failing
+position in `ReactionCellStatus`. Retry the unapplied suffix after correcting
+the failure. Supply nonnegative initial counts. The kernel checks only slots
+an event touches.
 
-`ReactionEventWorklist` uses ragged cell offsets and reaction IDs. An optional
-index array refers into event-major reaction-ID storage, so the caller can
-preserve that storage while supplying ordered per-cell references. The caller
-owns grouping and event order. Physical time is absent from this operation.
+An optional per-cell log emits changed sources, with repetition preserved.
+To consume it in a prepared dependency frontier, supply the cell/species
+mapping to source ordinals for that frontier, or translate the returned local
+slots explicitly. Capacity failure reports a complete log for the committed
+prefix and the needed capacity through the rejected event. A host-count
+frontier launch needs that status or a separate device-count consumer.
 
-Each event validates its entire sparse delta before changing any counts.
-Negative results, signed overflow, invalid channels, malformed sparse rows,
-and duplicate or unsorted slots produce a per-cell `ReactionCellStatus` with
-the failing worklist position. The cell stops on its first failure. Earlier
-events remain committed, the failing event has no count writes, and later
-events are skipped. `events_applied` identifies the accepted prefix; retry only
-the unapplied suffix after resolving the cause. Initial logical counts must be
-nonnegative: the sparse kernel checks touched slots, not a dense scan of all
-species. Unrelated padding is untouched.
-
-Optional `ReactionChangeOutput` emits compact per-cell changed-source logs.
-Repeated species across events remain repeated, suitable as input to the
-existing `build_changed_frontier` deduplication operation. Supply an explicit
-`source_ordinals[cell,species_slot]` map for that frontier's retained relation;
-without this map, output values are local species slots and require caller
-translation. Capacities are fixed per cell, which avoids cross-cell contention.
-The kernel checks capacity before committing an event. On insufficient capacity,
-`changed_written` is still a complete log for the committed prefix and
-`changed_required` reports the prefix plus the rejected event's requirement
-(saturating only if that sum cannot fit uint64). It does not silently drop an
-invalidation. `changed_written` resides in the device status; a caller scheduling
-the existing host-count frontier launch must retrieve that count or provide a
-separate device-count consumer. This API does not hide that synchronization.
-
-All arrays use the existing borrowed `DeviceView`/`ConstDeviceView` runtime
-contracts. The launch validates host shapes, extents, alignment, and device
-metadata; the kernel checks selected device content. The caller keeps arrays
-live and nonaliasing until the supplied `Stream` completes, and prevents
-concurrent writes to the same cell rows, statuses, or output logs. The wrapper
-allocates no memory and performs no implicit synchronization. Device content
-statuses must be inspected after completion. Immutable banks and worklists can
-be shared across independent calls.
-
-`tests/framework/cuda/reactions_smoke.cu` contains runtime assertions for ordered
-updates, event-major index indirection, failure rollback, int64 overflow,
-frontier-capacity rejection, duplicate stoichiometry, and invalid host shapes.
-The implementation and fixture were compiled and linked for SM70. The device
-fixture passed focused V100 numerical checks; the sanitizer record and the
-tested event, overflow, and rollback cases are in the
-[validation report](../planning/v100-framework-2026-10-29/REPORT.md). These
-checks do not establish performance or biological validity.
+The launch borrows count rows, read-only worklists, output buffers and the
+supplied stream. Keep views valid through completion. Inspect per-cell
+status afterward. The CUDA fixture recorded a V100 correctness and sanitizer
+check over ordered updates, indirection, count overflow and frontier-capacity
+failure. Performance and biological inference require separate evidence.
+[CUDA interface](../include/Cellerator/ops/reaction/apply_cuda.hh) ·
+[Changed-source frontier](incremental_cellular.qmd#cuda-changed-source-frontier) ·
+[CUDA fixture](../tests/framework/cuda/reactions_smoke.cu) ·
+[Recorded V100 checks](../planning/v100-framework-2026-10-29/REPORT.md)

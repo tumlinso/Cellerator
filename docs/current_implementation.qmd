@@ -2,425 +2,123 @@
 title: "Current implementation"
 ---
 
-## Cellerator AnnData buffer reads, 2026-11-24
-
-The optional [Cellerator AnnData component](development/anndata.md) exposes
-the standalone AnnData++ API through `import cellerator.anndata;`. Backed
-H5AD and Zarr selections can fill supplied Cellerator host buffers or return
-an explicitly allocated owner. Dense, CSR, and CSC reads preserve the stored
-types and logical ordering. CCell uses its native view interfaces for these
-buffers as for any other data source.
-
-## Native method component split, 2026-11-25
-
-Native Velocity, Preprocess, and CUDA Neighbors replace the CCell umbrella.
-Velocity and Preprocess accept Cellerator views and caller-owned workspaces.
-AnnData++ is independently selectable for backed reads. Host builds and the
-installed module consumer compiled and linked. The
-[server checks](development/single-cell-methods.md) cover pending runtime
-parity and CUDA qualification.
-
-## CCell native methods and AnnData++ distribution, 2026-11-22
-
-The native build at that revision included [CCell](https://github.com/tumlinso/CCell/tree/codex/cellerator-native) and
-the independently maintained AnnData++ v1.1.1 source pinned under
-`packages/anndatapp`. CCell's preprocessing and Velocity methods accept borrowed
-Cellerator dense and compressed views and use caller-provisioned buffers.
-Signed dense strides support reversed axes. Compressed views support separate
-index and offset types. AnnData++ owns acquisition through `import anndata;`,
-and `ccell.interop.anndata` binds acquired storage to Cellerator views.
-
-CCell methods also build without AnnData++. Core-only and selectable substrate
-SDK builds omit CCell and AnnData++. The host checks cover both build modes,
-installed consumers, numerical and allocation regressions, and the same model
-example with caller buffers and with H5AD and Zarr input.
-
-## Support boundary, 2026-11-14
-
-The supported Cellerator package no longer depends on Python AnnData,
-AnnData++, or Velocity++, and no longer exposes the Python AnnData adapter or a
-native H5AD API. CCell owns AnnData integration and scientific data workflows.
-See the [component ownership record](development/component-ownership.md)
-for the archived Python adapter sources.
-
-The Velocity++ build/export path is retired. `src/ops/velocity` and
-`tests/velocity` remain inactive source for later work; generic
-`CelleratorBinary16` remains separately buildable. CellShard builds as a
-[standalone package](development/cellshard-server-handoff.md) from
-`packages/CellShard`. Existing ignored velocity/preprocess source,
-datasets, fixtures, and recovery material remain in place.
-
-The dated sections below record the states and qualifications observed at
-their stated dates. This boundary does not revise their historical receipts or
-extend their evidence to the current package.
-
-## Compatibility retirement, 2026-11-10
-
-Public consumers now include canonical owner headers directly. The common
-numeric and CUDA-compatibility definitions live in `include/Cellerator/common`,
-which is used by both source and installed builds. Old forwarding paths,
-runtime target/namespace aliases, sampling and provider-manifest spellings,
-and math-effects provider aliases have been removed. Python and C++ modeling
-use explicit `DynamicalModel` names; Python `Cell(data)` no longer redirects
-legacy dynamic construction. The uncalled program-v1 source adapter is retired;
-prepared program-v2 execution and persisted-format bridges retain their
-existing contracts. Historical qualification below remains source-bound.
-
-The [cleanup validation receipt](../planning/compatibility-retirement-2026-11-10/validation.json)
-records focused native/modeling and fresh installed-consumer passes. It also
-records existing full-build, CUDA, Python-suite, documentation-configuration,
-and repository-routing limitations; these passes do not extend accelerator or
-scientific qualification.
-
-## Installed velocity dependency, 2026-11-07
-
-Normal builds enable installed Velocity++ 0.1.1 by default; explicit
-`CELLERATOR_ENABLE_VELOCITY=OFF` skips it. `Cellerator::velocity` provides
-`import cellerator.velocity;`, re-exporting upstream algorithms with a
-[caller-storage FP16 adapter](../src/ops/velocity/README.md). Velocity++ owns
-fitting and selection; Cellerator owns binary16 views, moment traversal and
-half output. The old dirty `src/velocity` checkout remains local and ignored,
-outside the active build.
-
-Qualification is intentionally limited during reconstruction: the focused
-upstream fitting-stage equivalence test, the Cellerator deterministic/
-stochastic FP16 smoke test, and an installed consumer using the production
-host/core/velocity exporters pass. Full Cellerator suites, sanitizers, GPU and
-performance campaigns were not run. These checks do not refresh historical
-scientific or accelerator qualification.
-
-## Language compiler ownership, 2026-11-05
-
-The language compiler's source, build/install integration, public API, tools,
-resources, tests, examples, and documentation are maintained in
-[Texo](https://github.com/tumlinso/Texo). Cellerator retains biological
-modeling and neural-network APIs, numerical operations and derivatives,
-cellular geometry planning, layout, and execution preparation/runtime. This
-ownership boundary does not claim a complete compiler implementation. The
-dated build and qualification records below retain their original evidence
-scope.
-
-## Consolidation checkpoint, 2026-11-03
-
-This checkpoint brings the native-data branch and the pending implementation,
-tests, documentation and study records together on `main`. Consolidation
-preserves partial work; it does not establish completion of the architecture
-or extend the qualification recorded below.
-
-- Native cellular-geometry data and execution foundations are described in the
-  [native data guide](native_data.qmd) and their
-  [implementation record](../planning/native-data-geometry-2026-11-01/IMPLEMENTATION.md).
-- The experimental factorized joint operation has a bounded correctness and
-  usability milestone. Its [qualification record](../planning/interaction-layout-proposal-2026-11-02/VALIDATION.md)
-  and [pause checkpoint](../planning/interaction-layout-proposal-2026-11-02/PAUSED.md)
-  distinguish delivered behavior from unfinished performance work.
-- The chromatin execution study remains partial. Its
-  [study guide](../bench/chromatin_geometry/README.md) and
-  [latest pause record](../planning/chromatin-geometry-study-2026-11-02/PAUSED.md)
-  retain the failed qualification packet and the limits on accepted results.
-
-Private Todo recovery databases and ignored build, dataset and measurement
-payloads remain local. Their preservation does not make them package source
-or authorize restarting a paused study.
-
-## Native build and H5AD cutover, 2026-11-03
-
-At the 2026-11-03 package checkpoint, the native package had a mandatory
-module-capable build baseline: CMake 3.28 or newer, Ninja 1.11 or newer,
-Clang 18 or newer with a matching `clang-scan-deps`, and C++ and CUDA C++20 or
-newer. At that checkpoint, the compiler implementation retained its C++23
-target. C++20 named modules were part of the normal build and installed package:
-`Cellerator::core_module` is always exported and provides the
-`import cellerator.core;` interface; when NN is enabled,
-`Cellerator::nn_modules` is exported through the `nn_modules` package component
-and provides
-`import cellerator.nn;`.
-
-The current native H5AD dependency is installed
-[AnnData++](https://github.com/tumlinso/anndatapp), built with HDF5 enabled and
-Zarr disabled. Cellerator requires its `anndatapp::anndatapp` CMake target;
-this is its sole native H5AD path. The old reader is retired, with no fallback
-parser. The measurements below used the pre-rename
-[`anndata.cppm` baseline](https://github.com/tumlinso/anndatapp/tree/2ddf57559412c90297e5b525bd6a5b6d9a0c36d1),
-whose supported modern encoding subset included sparse CSR and CSC. Legacy
-unversioned formats and compound/record arrays were unsupported at that
-baseline. These historical results do not independently qualify the renamed
-package.
-CellShard owns ingest and durable storage; the CellShard cutover is scoped to
-modern sparse CSR/CSC ingest through this boundary.
-
-The pinned dependency was configured, built, and installed from a clean source
-archive. The root default host build passed all 24 CTest tests with assertions
-enabled. Installed-consumer checks pass for relocated normal and substrate
-package installs; each has two separately linked executables importing
-`cellerator.core` and `anndata.h5ad`, and a C++23 consumer also executes. The
-fixtures are at
-`tests/modules/installed_consumer`
-and `module_contract.cc`.
-
-Separate CellShard native-source host fixtures read synthetic H5AD files
-written by Python AnnData. They pass all 11 numeric dtype cases and the
-selected-partition native CSR/CSC case; see
-[`anndata_ingest_test.cc`](../packages/CellShard/tests/anndata_ingest_test.cc)
-and [`create_anndata_fixtures.py`](../packages/CellShard/tests/create_anndata_fixtures.py).
-The relocated CellShard package also passes a fresh quantized-on build, its
-native API consumer fixture suite, and two independent `anndata` importers
-under Clang 18/C++23 at CellShard source revision
-`52355f9bd51ca737118929dbd6ae271143b9d52e`.
-
-The NN CPU suite passes 15/15, and the installed NN module CPU consumer passes
-1/1 with strict C++ mode. The unchanged
-[`components/nn/tests/modules/run_qualification.sh`](../components/nn/tests/modules/run_qualification.sh)
-qualification passes with Clang 18 and its matching scanner. Its installed
-C++20 module and CUDA-header bridge compile and link with NVCC 12.9/GCC 12
-(`-std=c++20`, SM70), including taking the `grouped_linear_cuda` symbol address
-without calling it; CTest passes 1/1. This records installed compile/link
-integration only; no GPU execution is claimed. The CPython 3.13 Linux wheel
-was rebuilt as SHA-256
-`e1d92abcb8d7b9cefeeb562d1b7b37a75cb47b5d85123c5bc4982c732e3a06a3`, installed
-in an isolated virtual environment, and passed the native modeling script,
-six AnnData adapter checks, and one Product2/Torch training test. These are
-bounded host and synthetic-fixture results; they do not qualify performance or
-biological validity. The earlier C++17 and optional-module
-checks below remain historical evidence for their dated source state, not the
-current build baseline.
-
-## Package boundary
-
-Cellerator is an early biological machine-learning framework. Models can use
-measurements, identity-addressed sparse fields, molecular events, regulatory
-relations, latent representations, spatial environments, or combinations of
-these. Native C++ calls ordinary models and transitions with caller-supplied data.
-PyTorch supplies the current ordinary training integration while native
-operations and arbitrary representations remain first-class.
-
-Implemented facilities have different backend and maturity boundaries. The 2026-10-29 framework expansion adds executable CPU reference mechanisms, C++ classes, optional bindings, and CUDA sources. A source file or namespace does not by itself establish numerical qualification, biological validity, or a performance advantage. In particular, topology planning and callback-based execution do not establish an autonomous distributed GPU service.
+Source checked on 30 November 2026. The table links current entry points and
+the closest evidence. Each reported result applies to the source, backend,
+inputs and checks in its record. For build and component selection, see the
+[developer reference](developer_reference.qmd).
 
 ## Available package surfaces
 
-- The existing Python `modeling` package provides its general `Cell` information/program handle and explicit `DynamicalCell`/`DynamicalModel` transitions, step contexts/results, observations, and experiments. Generic handles use `Cell(data)`; explicit state and time use `DynamicalCell`. The package imports without Torch or a native extension.
-- Native C++ models use borrowed array and matrix views for token ranges and expression values. The [event example](../examples/native_cell/event_forward.cc) checks continuation against caller-owned storage. The [multimodal example](../examples/native_cell/multimodal.cc) edits a selected backing row through a direct view. Native generic `Cell`, `DynamicalCell`, `DynamicalModel`, and the Cell-only core module have been retired. The [native relation example](../tests/framework/native/cell_relation_example.cc) calls transition and observation operations directly and demonstrates clock publication and snapshot retention with caller-owned storage.
-- `nn` and `torch.nn` expose bound `FeatureEncoder`, dense/packed/CSR `RelationAttention`, reusable `PreparedRelation`, shared `InteractionPrograms`, `FeatureReadout`, labelled `ModelWithViews` queries, supervision helpers, biological manifests, and functional/module grouped linear composition. The Torch-free root provides model-local `FeatureBinding` and borrowed-value prediction/query records. Ordinary Torch parameters and optimizers remain ordinary; existing canonical native owners retain their guarded update contracts. The source examples cover masked expression, causal event history, and paired auxiliary readouts.
-- `state`, `events`, and `dynamics` provide sparse/ragged/layout-aware state, generation-safe store references, event histories and trajectories, lineage, discrete/continuous/stochastic reference dynamics, and explicit composition. Quantization profiles can be shared across cells and feature orderings; exact-value overrides remain per-payload and caller-controlled.
-- `interactions` provides directed, bipartite, and joint hyperedge computations with explicit activity gates, aggregation, and native sparse worklist adapters. Native model, relation, layout, and field classes preserve semantic identities independently of storage slots. Incremental native execution invalidates declared dependencies and caches unaffected results.
-- `execution` provides populations, routed context, suspension/resumption, lifecycle effects, expert-major worklists, topology cost estimates, revisioned parameter residency, and asynchronous callback execution. Native conditional dispatch preserves exact expert revisions and origin identities. Logical routing, biological accessibility, and physical placement remain separate.
-- Optional Torch adapters provide learned dynamics, overlapping interactor modules, sparse expert execution, and differentiable distributed dispatch. CPU Gloo execution has focused two-process evidence; GPU/NCCL and multi-host execution remain unqualified. The collective adapter requires coordinated rank participation and is distinct from independently scheduled expert callbacks.
-- `spatial` provides an incremental neighborhood index and conservative pairwise scalar diffusion. `inference` provides observation-conditioned particles and bounded event-history search with explicit uncertainty and search limits.
-- Experimental accessibility, inheritance, and response-sensitive precision policies compose with these mechanisms. They encode caller-supplied assumptions; no universal gene ON/OFF biology or inherited regulatory program is imposed.
-- Optional native CUDA resources and numerical operations use explicit streams, device views, compact worklists, FP16/FP32 contracts, and caller-visible storage. Sparse attention and segmented expert linear execution expose backward operations; packed embeddings consume selected state codes without dense decoding; supplied molecular events update sparse stoichiometry; word-mask and experimental bitplane gates evaluate explicit regulatory rules. An exact-revision host-to-device transfer bridge retains parameter leases. These new SM70 paths now have bounded V100 numerical evidence; see the validation record below. The optional ggml bridge supplies numeric block quantization independently of biological quantization profiles.
-- The optional trajectory training adapter shares one trainable model across independently timed ragged states, with explicit truncation, loss reduction, gradient accumulation, and optimizer boundaries. It does not invent gradients through discrete molecular events.
-- The host Python package provides native CPU Product2 and a `torch.nn.Module` adapter for CPU FP32 vectors with first-order input and coefficient gradients.
-- Optional CUDA indexed-mechanism and sparse-support components have their own builds, contracts, and evidence.
-- Prepared entity-to-mechanism routing is opt-in. The established Python route remains the default.
-- ATen tokenization is optional and caller-directed. Gene-aware C++ tokenizer classes share an annotation-built vocabulary and retain typed ranked/event inputs; a common virtual execution signature remains deferred. Tokenization does not assign biological interpretation to tokens or events.
-- `ExecutionField` is an experimental CPU composition of prepared Product2 operations. It has explicit structure rebinding, but no JIT or live recompilation; Cellerator's language compiler is maintained in Texo.
-- Python AnnData remains a required Python dependency. Its adapter maps explicit `X`, layer, or raw inputs to identity-aligned state and writes aligned observations while preserving sparse inputs. Native H5AD I/O is supplied by the HDF5-only AnnData++ package described above. Classical single-cell analysis remains upstream in Scanpy and RAPIDS-singlecell.
+| Capability | Source owner and current scope | Evidence |
+|---|---|---|
+| Native data and execution | C++20 array, matrix and sparse views, stable domain and occurrence identities, prepared condition indexes, physical maps, and revisioned value and readiness bindings. CellPack payloads have explicit bridges to native views. [Native data](native_data.qmd) | [Native-data implementation and qualification](../planning/native-data-geometry-2026-11-01/IMPLEMENTATION.md) covers host and installed consumers and a specific two-device operation. |
+| Native virtual-cell modeling | Typed models and transitions use caller-owned representations and explicit lifetimes. Event prefixes, dense expression rows and prepared relations are usable directly. Native generic `Cell`, `DynamicalCell`, `DynamicalModel` and the Cell-only core module have been retired. [Native authoring](native_nn.qmd) | Source fixtures cover [event continuation](../tests/cell/event_forward.cc), [borrowed-row mutation](../tests/cell/multimodal.cc), and [transition and observation calls](../tests/framework/native/cell_relation_example.cc). |
+| Native neural composition | Optional `Cellerator::nn` supplies typed authoring, numeric parameter groups, feature encoding, prepared attention and relations, shared programs, labeled readouts and supervision. ATen supplies ordinary tensor operations and autograd for this trainable component. [Native NN guide](native_nn.qmd) | [Native NN qualification](../planning/native-nn-foundation-2026-10-31/VALIDATION.md) records CPU, install, module and bounded V100 checks with separate source identities. |
+| Python modeling and training | The optional package provides the Torch-free `Cell(data)` information/program handle and explicit `DynamicalCell` and `DynamicalModel` transitions. The optional Torch path adds feature/attention modules, conditional experts, labeled auxiliary views, ragged trajectory windows and supervised optimization. The wheel's base dependencies are declared in [pyproject.toml](../pyproject.toml). [NN guide](nn_foundation.qmd) | [NN CPU and wheel checks](../planning/nn-foundation-2026-10-31/VALIDATION.md) and [biological-meaning integration](../planning/nn-biological-meaning-2026-10-31/VALIDATION.md) used synthetic tasks. The [V100 composition checks](../planning/nn-biological-meaning-2026-10-31/gpu/REPORT.md) matched attention and grouped-linear derivatives on the stated fixtures. |
+| Biological identity and prepared support | Explicit feature IDs, model indices and ordered occurrences support feature bindings, selected histories, reusable relations, optional ATen tokenization and caller-defined biological manifests. Time and source updates can invalidate prepared conditions. [Tokenization](tokenization.qmd) · [Sparse support](sparse_support_foundation.qmd) | [Support evaluation](sparse_support_foundation/evaluation.md) separates fixture learning, reference correctness and cost. [Prepared-routing evidence](#prepared-routing-evidence-boundary) covers the opt-in route. |
+| Eligibility, state and incremental execution | Shared caller-defined accessibility rules, per-instance state, copy-on-write accessibility forks, reverse dependency postings, and dirty work replay. The CUDA rule path evaluates and optionally compacts supplied occurrences. Traces provide lazy exponential decay and reaction operators apply supplied or selected events under their defined laws. [Regulatory gates](framework_regulatory_gates.qmd) · [Incremental execution](incremental_cellular.qmd) · [Reaction networks](reaction_networks.qmd) | [Accessibility fixture](../tests/framework/native/accessibility_test.cc) · [Incremental fixture](../tests/framework/native/incremental_test.cc) · [V100 framework qualification](../planning/v100-framework-2026-10-29/REPORT.md) |
+| Joint interactions | The experimental factorized CUDA law evaluates two to four ordered or repeated participants with separate sigmoid gate inputs and independent parameter ties. FP16 or FP32 storage feeds FP32 arithmetic and five first-order VJPs. The distinct squared-positive-part gate can omit reads and transfer in a bounded prepared operation. [Factorized interactions](factorized_interactions.qmd) · [Native data](native_data.qmd) | [Factorized correctness and sanitizers](../planning/interaction-layout-proposal-2026-11-02/VALIDATION.md) · [Two-device qualification](../planning/native-data-geometry-2026-11-01/IMPLEMENTATION.md) |
+| Expert dispatch and placement | `Cellerator::conditional` groups supplied selections by exact expert revision and retains occurrence and origin order for combine. Placement chooses among estimated costs and the bounded queue runs caller callbacks. The optional Torch collective sends activations to fixed owners and reverses the exchange for first-order gradients. [Native scheduling](native_scheduling.qmd) · [Distributed execution](distributed_execution.qmd) | [Native scheduler fixture](../tests/framework/native/scheduler_test.cc) · [Distributed execution evidence](distributed_execution.qmd) covers two CPU Gloo ranks and coordinated participation. |
+| CUDA numerical operators | Optional CUDA targets include sparse attention, segmented expert linear, packed embeddings, gate worksets and revision-pinned execution-weight transfer. Each operator specifies precision, buffer ownership and completion. Feature tile mixing adds a bounded SM70 forward and backward path. [CUDA reference](framework_cuda.qmd) | [V100 framework qualification](../planning/v100-framework-2026-10-29/REPORT.md) · [Grouped-linear qualification](../planning/nn-foundation-2026-10-31/grouped_linear/REPORT.md) · [Feature tile mixing](#volta-feature-tile-mixing-2026-11-30) |
+| Native I/O and single-cell methods | Optional `Cellerator::io` presents backed AnnData, indexed RDS, or ordered Matrix Market/MEX through a shared selection and buffer interface. The separate Velocity, Preprocess and CUDA Neighbors components consume native views and provisioned storage. [Native I/O](development/io.md) · [Single-cell methods](development/single-cell-methods.md) | Current I/O source fixtures cover [general reads](../components/io/tests/read.cc), [AnnData](../components/io/tests/anndata.cc), [RDS](../components/rds/tests/indexed_read.cc) and [Matrix Market/MEX](../components/io/matrix_market/tests/read.cc). See the [method validation guide](development/velocity/validation.md) for parity and hardware status. |
+| Experimental execution fields | `ExecutionField` composes prepared Product2 stages on the CPU and supports explicit structure rebinding. Language compilation and JIT integration are maintained in Texo. [Experimental fields](development/experimental-fields.md) · [Texo](https://github.com/tumlinso/Texo) | [Host framework delivery](../planning/framework-push-2026-10-29/DELIVERY.md) gives the dated scope of the experiment. |
 
-Start with the [NN foundation guide](nn_foundation.qmd), [biological framework guide](biological_framework.qmd), [distributed execution contract](distributed_execution.qmd), and [native CUDA guide](framework_cuda.qmd). The [Python binding guide](development/python-bindings.md), [sparse-support reference](sparse_support_foundation.qmd), [tokenization reference](tokenization.qmd), and [experimental fields note](development/experimental-fields.md) retain their narrower contracts. The [source routing guide](development/routing.md) identifies owners; the [developer reference](developer_reference.qmd) describes established build and validation routes.
+## Native readers and component ownership
 
-## Native C++ NN foundation, 2026-10-31
+Use `import cellerator.io;` for the common matrix interface. Use
+`import cellerator.io.anndata;` or `import cellerator.io.rds;` for the
+format-specific operations. Standalone acquisition through AnnData++ uses
+`import anndatapp;`. The Cellerator AnnData component requires AnnData++ 1.2.1
+for its fixed-rank prepared transfers. The native adapter preserves stored
+types and ordered selections for dense, CSR and CSC host reads when built
+with the appropriate H5AD or Zarr backend. The optional RDS provider covers
+indexed gzip R XDR v3 `Matrix::dgCMatrix` and whole-cell ranges. Ordered
+Matrix Market can stream a provisional first pass until it verifies the record
+count at EOF and, for gzip input, the trailer. A verified sidecar also supports
+seekable reads.
+[AnnData buffer contract](development/anndata.md) ·
+[RDS contract](../components/rds/README.md) ·
+[Matrix Market provider](../components/io/matrix_market/README.md)
 
-The optional `Cellerator::nn` component provides native model authoring with
-ordinary typed structs, explicit parameter ownership/numeric groups, concrete
-feature encoding and attention, typed readout/query composition, biological
-bindings, prepared relations/targets, explicit conditioning, supervision,
-overlapping programs, and manifest/checkpoint IO. The generic native `Cell` is
-separate from the optional `DynamicalModel`/`DynamicalCell` transition utility.
-There is no required module registry, member visitor, model superclass, or
-universal tensor wrapper. ATen/autograd and ordinary optimizers supply the
-first trainable backend; generic biological bindings and cell handles have
-Torch-free header routes.
+CellShard is a separate package under `packages/CellShard`. The early
+November CCell umbrella and the earlier installed Velocity++ adapter belong
+to the historical build records. Current native method and I/O components have
+independent build selection. The base Python wheel declares NumPy and its
+Torch integrations are optional. [Component ownership](development/component-ownership.md) ·
+[Current native build options](../CMakeLists.txt) · [CellShard handoff](development/cellshard-server-handoff.md)
 
-The shared optional `_nn_native` functions borrow existing Python parameters.
-Reference implementations remain available. Default native selection preserves
-customized child-module behavior and hooks through compatible frontend paths.
-Native CPU Product2, CUDA grouped linear, and explicit staged CSR attention have
-focused first-order adapters; their kernels remain unchanged.
+## Volta feature tile mixing, 2026-11-30
 
-Read the [native guide](native_nn.qmd) and
-[qualification record](../planning/native-nn-foundation-2026-10-31/VALIDATION.md)
-for actual CPU, installed consumer, module, and V100 checks and their limits.
-The GPU records pin captured executables and source identities; later host-only
-group-checkpoint, query lifetime, and install/config changes do not become GPU-qualified merely
-by appearing in the same checkout. No speedup or biological validity follows.
+`Cellerator::tiled_matmul_cuda` exposes two-sided mixing for packed 16×16 FP16
+tiles. Right multiplication mixes embedding channels within a feature, an
+optional pointwise activation follows, and left multiplication mixes features
+at each channel. A grouped sum of `KᵀQ` across selected tile pairs can supply
+the right operand. The mixer and the grouped sum accept fixed or GPU-produced
+worklists. The backward path can save or recompute the rounded FP16
+preactivation and accumulate gradients for repeated slots in FP32. Feature
+membership and selection belong to the caller.
+[Forward API](../include/Cellerator/ops/matrix/tile_mix_cuda.cuh) ·
+[Backward API](../include/Cellerator/ops/matrix/tile_mix_backward.cuh)
 
-## Factorized joint CUDA component, 2026-11-02
+The V100-SXM2 receipt covers synthetic tile values, fixed and live lists, and
+FP16 rounding at each public handoff. For 8,192 resident jobs, the recorded
+forward medians were 15.184 μs fused and 25.128 μs with a materialized
+intermediate. The live-list median was 15.544 μs with metadata already published
+and 29.352 μs with resident-list validation and publication included. Candidate
+generation, packing, upload and result verification were outside these timings.
+The receipt also records focused tests and sanitizer checks.
+[Source hashes, measurements and qualification](../bench/tensor_core/sm70/tile_mix_v100_2026-11-30.json)
 
-The experimental [factorized-interaction component](factorized_interactions.qmd)
-provides a Torch-independent C++/CUDA sigmoid-gated joint-product law with two,
-three or four ordered participant slots, repeated roles, explicit numerical
-conditioning, independently shared parameter banks and overlapping outputs.
-Deterministic host preparation emits reusable packet dictionaries and
-forward/reverse mappings. Activation, parameter and output storage independently
-choose FP16 or FP32; native arithmetic and all five VJPs use FP32. Large
-reductions select a shared compensated backend, reported separately from the
-requested packet or direct route. A checked `ExplicitPattern` bridge preserves
-logical identity separately from numerical occurrence positions.
+## Connected gated-product evidence {#native-cellular-geometry-data-2026-11-02}
 
-The native install component and external C++ consumer compile and link without
-Torch. The C++ example performs explicit parameter updates; the optional prepared
-Torch adapter reuses structural uploads and provides first-order autograd with
-saved-tensor version checks and stream-lifetime handling.
+The prepared two-device operation reads conditions before requesting
+participant values. A wholly inactive remote projection skips its participant
+transfer. A mixed projection transfers the entire prepared footprint, including
+inactive slots. The historical V100 qualification covers staged and direct
+peer paths, repeated participants, first-order VJPs, parameter updates and
+replica refresh. It also records independent comparisons for two scale cases
+and sanitizer scope. Timing attempts were refused by the recorded idle-device
+admission gate. [Two-device qualification and timing boundary](../planning/native-data-geometry-2026-11-01/IMPLEMENTATION.md)
 
-An admitted V100-SXM2 run passed 29 forward/VJP comparisons, including repeated
-and zero participants, tied fields, context gradients, output contention,
-cancellation, saturation, empty cases, repeated VJPs and 100k/1M fan-in. A
-subsequent native-only run passed all 32 combinations of eight storage-type
-triples and four execution/control modes, including repeated VJPs. The initial
-run also passed 200 native C++ updates and prepared Torch gradient, update,
-mutation and cross-stream checks. The
-[qualification record](../planning/interaction-layout-proposal-2026-11-02/VALIDATION.md)
-binds the exact source, binaries, UUID and receipt. Sanitizer and performance
-qualification remain separate: the four strict device tools subsequently pass
-56 cases with retained logs and finished receipts, and both twelve-case
-adversarial partitions pass on the native-only binaries. Performance selection
-is paused with no accepted timing results. The bounded native delivery milestone
-has an independent review; the current API still defaults to experimental packet
-execution with an explicit direct option. No measured winner has been selected.
-The [pause checkpoint](../planning/interaction-layout-proposal-2026-11-02/PAUSED.md)
-records remaining performance work. No packet speedup or biological validity
-follows from correctness checks alone.
-
-## Native cellular-geometry data, 2026-11-02
-
-The [native data surface](native_data.qmd) separates logical identities and
-occurrences, dependency knowledge, concrete encodings, physical maps and live
-execution. Prepared condition indexes support selective source/time
-invalidation and checked cached outcomes. Specialist block-masked, low-bit and
-state-code representations have typed views and bulk owners. Ordinary
-dense/CSR/COO and autograd remain established-library concerns. Existing
-CellPack payloads have explicit native-view bridges; persisted formats retain
-their declared meanings.
-
-A connected two-device gated joint-product operation now uses real atom-plane
-bindings and prepared-program callbacks on both devices. An admitted V100 run
-passed staged and direct peer paths, repeated/overlapping participants, a
-32-argument case, first-order VJPs, canonical updates, replica refresh,
-saved-backward read boundaries, invalid admission and overflow-publication
-checks. Expression storage is FP16; regulators, parameters, multiplication,
-accumulation, outputs and VJPs are FP32 for this operation. Host, installed
-consumer and optional module checks have their own evidence in the
-[implementation record](../planning/native-data-geometry-2026-11-01/IMPLEMENTATION.md).
-
-This is a bounded prepared operation with explicit homes and device ownership,
-not a general distributed-autograd service. A wholly inactive remote projection
-omits participant transfer; mixed activity still transfers its full prepared
-projection. Memcheck with full leak checking and synccheck passed the same six frozen
-programs; the record identifies the narrowly scoped handled peer-status
-suppression. Both representative scale workloads also pass an independent
-scalar reference and ATen comparison. Timing attempts were refused by the idle
-admission gate, so no speedup is claimed. These checks do not establish
-scientific biological validity or higher-order derivatives.
-
-## Continuing native Cell instances, 2026-11-01
-
-At this historical checkpoint, the C++17 `Cell<Model, Instance>` bound a
-shared model to a decayed instance value. The default factory borrows an
-lvalue model; an explicit shared owner retains its lifetime. The same model
-can accept several instance representations. The core has no mandatory
-virtual base, allocation, common ID, time, device, cache, or mutation tracker.
-Copy/move availability and sharing follow the stored representation. Forward
-returns the callable's exact result and normally acts on the continuing
-instance; owners determine physical mutation and retained-value lifetimes.
-
-At this checkpoint, typed views used ordinary instance read/write hooks.
-The then-available `CellViews` bridge offered runtime access through RTTI and
-an out-of-line destructor in `libCellerator`. Unsupported runtime requests
-threw `std::bad_cast`. Biological identity remained application-defined.
-
-`EventPrefix` retained ordered token occurrences and a prefix boundary over a
-stable borrowed descriptor. Its example appended through storage and extended
-the same Cell instance. Explicit prefix copies preserved prior boundaries.
-`DenseExpressionRow` and `MutableDenseExpressionRow` preserved feature spans,
-row stride, placement, and numeric aliasing. Owners controlled synchronization,
-generations, reordering, and borrowed-view invalidation.
-
-The event, multimodal, and `foundation.cc` examples used host storage.
-They demonstrated representation choice, shared/pooled portions, joint
-operations, caller-estimated host execution choices, model-owned cache validity,
-and retained asynchronous resources. They do not implement distributed
-transport or an expert-residency scheduler. See the
-[native guide](native_nn.qmd#use-native-data-views-directly). The Python API
-and bindings are unchanged.
-
-Validation covers the backend-disabled core, adapters and examples, affected
-host modeling and CPU NN/readout tests, and external installed-header
-consumers. A C++17 typed-only consumer compiles without RTTI and without a
-runtime library link under GCC 12 and Clang 18. CPU recurrent autograd checks
-retain earlier tensors while the same logical Cell advances, and multiple
-readouts preserve one shared base forward. The optional module add-on also builds and installs with CMake
-3.28.3, Ninja 1.11.1, and matching Clang and dependency scanner 18.1.3. Its
-external installed-package consumer passes typed Cell values and runtime
-CellViews references between import-only and ordinary-header translation
-units, and runs
-CPU model forward, backward, and optimizer steps. Device-placement checks
-propagate descriptors only; this change has no GPU execution or performance
-qualification.
-
-## NN foundation evidence, 2026-10-31
-
-The biological-meaning pass connects canonical biological identities, actual
-model indices, and repeated occurrences to neural construction and supervision.
-Prepared relations bind endpoint order, grouping, optional existing axes,
-structural generation, and device independently of mutable features. Queryable
-readouts preserve output identities and require actual registered numerical
-conditioning; descriptive context does not count as conditioning. Explicit JSON
-manifests preserve declarations beside weights without changing native-owner
-checkpoints or reconstructing executable code.
-
-The [integration qualification](../planning/nn-biological-meaning-2026-10-31/VALIDATION.md)
-records CPU integration, synthetic expression/history and auxiliary training,
-isolated wheel/import checks, and documentation rendering. Its
-[bounded V100 run](../planning/nn-biological-meaning-2026-10-31/gpu/REPORT.md)
-passed all six tests with zero skips and verified scheduler cleanup. This checks
-new compositions and prepared device structures, including FP16/FP32 attention
-VJPs and native grouped-linear interoperability. It does not qualify performance,
-scientific biological validity, distributed service, or C++ modeling parity.
-Numerical kernels and native bindings were preserved by this pass.
-
-`GatedInteractor` now rejects supplied context unless a declared conditioning
-path consumes it. Its `context=None` computation is preserved. This is an
-intentional compatibility repair for callers that previously supplied ignored
-context. Raw neural and CSR APIs, generic cells, explicit dynamics, and native
-parameter-owner/checkpoint contracts remain available.
-
-The first NN milestone supplies composable biological feature/interaction
-modules, shared trainable readouts, generic cell binding, a compatibility
-migration for explicit dynamics, and a native grouped-linear autograd adapter.
-The [qualification record](../planning/nn-foundation-2026-10-31/VALIDATION.md)
-records the combined CPU suite, native CPU composition, package validation,
-and their limits.
-
-The [CUDA adapter qualification](../planning/nn-foundation-2026-10-31/grouped_linear/REPORT.md)
-passed all 13 tests on admitted V100/SM70 hardware with zero skips. A separate
-admitted memcheck run passed the same 13 tests with zero reported errors;
-both jobs verified resource cleanup. Checks cover input and weight VJPs,
-FP16/FP32 operands, FP32 master weights, empty/ragged segments, streams,
-mutation rejection, and composed ordinary-layer training. These are bounded
-correctness and memory-access checks, not a speedup or biological claim.
-The native numerical kernels and bindings were reused unchanged.
-
-## Framework expansion evidence, 2026-10-29
-
-Focused source-package tests, native C++ tests, optional binding checks, runnable
-examples, and a CPU wheel build accompany the additions. The combined host
-build includes modeling, conditional dispatch, and the optional pinned ggml
-bridge. The new CUDA implementation has admitted V100 numerical runs for all
-eleven smoke programs and nine Python binding checks. Memcheck, racecheck,
-initcheck, and synccheck each report zero errors. The
-[V100 framework validation report](../planning/v100-framework-2026-10-29/REPORT.md)
-records exact cases and receipts. These are focused kernel and binding checks,
-not full-workload performance evidence. No speedup, production readiness,
-biological validity, GPU distributed service, or complete training-system claim
-follows. The earlier compile-only integration record remains in the
-[implementation push](../planning/framework-push-2026-10-29/DELIVERY.md).
+The factorized sigmoid operation has a separate correctness milestone covering
+its parameter ties, repeated roles, reductions, first-order VJPs and all eight
+storage-type triples. Performance selection stopped before a packet-versus-direct
+winner was accepted. [Factorized validation](../planning/interaction-layout-proposal-2026-11-02/VALIDATION.md) ·
+[Performance checkpoint](../planning/interaction-layout-proposal-2026-11-02/PAUSED.md)
 
 ## Prepared routing evidence boundary
 
-The frozen prepared-routing binary passed its 16-test correctness suite, exact CUDA correctness checks, and Compute Sanitizer memcheck, racecheck, and synccheck. The source-bound report measured a bounded lifecycle improvement for synthetic ranked `[32,8]` inputs at reuse horizon 64; the event result was inconclusive, and dense Torch was faster at larger stress shapes. Prepared routing remains opt-in, has a substantial cold-first cost, and is not evidence of a full-model or biological speedup. See the [qualification report](https://github.com/tumlinso/Cellerator/blob/94c534fc794fe8cc3e0434e4a50f379401ddbb3c/bench/sparse_support/experiments/prepared_routing/REPORT.md) and [frozen correctness receipt](https://github.com/tumlinso/Cellerator/blob/main/planning/coherence/qualification/cuda/complete-correctness-fixed-state.json).
+Prepared entity-to-mechanism routing is opt-in. The frozen route passed its
+final 16-test suite and focused device correctness and sanitizer runs. The
+synthetic ranked `[32,8]` case improved at reuse horizon 64. The event result
+was inconclusive and dense Torch led at larger stress shapes. Include the cold
+preparation cost for short-lived work.
+[Pinned lifecycle report](https://github.com/tumlinso/Cellerator/blob/94c534fc794fe8cc3e0434e4a50f379401ddbb3c/bench/sparse_support/experiments/prepared_routing/REPORT.md) ·
+[Final correctness receipt](https://github.com/tumlinso/Cellerator/blob/3ade52dc76c70f497bc521d9b3f20b696e290461/planning/coherence/qualification/cuda/complete-correctness-fixed-state.json)
 
-Other source-bound sparse, tokenization, layout, and performance records retain their own workload and validation limits. The [reference and history index](experiments_and_history.qmd) routes those pages. The prior dated implementation record is preserved in [historical snapshot](https://github.com/tumlinso/Cellerator/blob/main/docs/history/current_implementation_2026-10-28.qmd).
+A separate indexed-value experiment prepared shared edge values for the union
+of primal and derivative candidates. On its synthetic event fixture, the
+steady training step fell from 14.758 ms to 5.028 ms. The small control slowed
+and the denser ranked case was nearly even. Initial preparation was outside the
+timed step. [Indexed-value evidence](../bench/sparse_support/experiments/indexed_values/evidence/qualification/v13/REPORT.md)
 
 ## Gaps
 
-Cellerator is not near complete. Distributed GPU transport integration, performance qualification of the new kernels, broad end-to-end training, richer dynamical solvers, and biological validation remain open. Residency movement and physical execution still need concrete runtime callbacks; planner costs are supplied estimates. Texo owns language compiler/IR integration; Cellerator owns numerical geometry planning and execution preparation. Keep correctness, scientific validity, usability, and performance claims separate and bounded by their evidence.
+The learned expert-bank route scores the whole bank before top-k. Connecting
+cell-specific accessibility to learned candidate scoring and training remains
+open. Native queues and transfer owners cover explicit placements and
+lifetimes, while autonomous multi-GPU population execution, GPU collective
+qualification, and end-to-end branch-aware training remain research and
+engineering goals. Performance gains and biological validity require separate
+experiments on the intended workloads.
+[Model example](biological_framework.qmd) · [Measurement guidance](performance_validation.qmd)
+
+## Earlier implementation records
+
+The [pre-consolidation implementation record](../planning/archive/docs/current_implementation.qmd)
+preserves the dated entries for compatibility retirement, Cellerator/CCell and
+AnnData++ migration, the earlier native Cell wrappers, wheel and module checks,
+Texo ownership, and subsystem validation. The
+[28 October snapshot](../planning/archive/docs/history/current_implementation_2026-10-28.qmd)
+preserves the earlier record and its prepared-routing correction. See the
+[references and history guide](experiments_and_history.qmd) for related reports.

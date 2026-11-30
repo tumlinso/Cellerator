@@ -1,121 +1,77 @@
-# Numerical operations
+# Preprocessing operations and buffer contracts
 
-Use `import cellerator.preprocess;` for methods over typed native Cellerator views.
-Scanpy 1.11.5 supplies independent comparison cases. Callers retain their input
-owners, supply result and scratch
-buffers and own all threading. The standard reference allocates no memory,
-including for sizing, validation, preparation, and empty inputs.
+Use `import cellerator.preprocess;` with typed Cellerator views. Choose a
+checked entry point when establishing a buffer or numerical contract.
+`QcStatus` reports the failure code, its location, and any required capacity.
+Trusted entry points require validated shapes, data, strides, alignment,
+sparse structure, capacity, and aliasing. The standard numerical reference
+uses supplied storage for sizing, validation, preparation, and execution.
+[Module interface](../../../components/preprocess/src/cellerator.preprocess.cppm)
 
-Every operation defines its input representation, output pointers and
-capacities, scratch requirement, and write set. Checked entry points report
-status, location, and required capacity without constructing exception
-messages. Trusted entry points assume the documented dtype, shape, layout,
-alignment, lifetime, aliasing, and sparse structure preconditions. Output
-initialization and zeroing are explicit. A capacity failure does not grow or
-materialize storage. Capacity and shape checks run before numerical writes when
-the operation can check them at entry. A later data-dependent `QcStatus` failure
-can leave output and scratch partly modified; the reference does not roll back.
-Callers must use the status to determine whether outputs are valid and re-run
-the operation after correcting the input if needed.
+Capacity and shape checks run before numerical writes when determinable at
+entry. A later data-dependent failure can leave outputs and scratch partly
+modified. Check the returned status before using results. A failed staged
+HVG accumulation invalidates the moments for subsequent merging or scoring.
+Clear them and replay after correcting the input.
 
-Callers create or acquire arrays, attach metadata, materialize selections, and
-perform any required conversion. The optional Cellerator AnnData component can fill native
-buffers from backed selections. Dense matrix inputs may have signed element
-strides. Sparse inputs use canonical CSR or CSC with independently typed indices
-and offsets. Stored zeros do not alter mathematical values. Materialize an
-arbitrary gather before passing it to direct numerical traversal.
+## Views, arithmetic, and transformations {#normalization-and-transformations}
 
-Integer input supports summaries and count operations. Floating transforms
-write FP32 or FP64 destinations. Reductions accumulate in FP64. Source and
-destination overlap is operation-specific and must follow its declared
-contract. The caller controls parallel decomposition, partial results, merge
-order, synchronization, and workspace ownership.
+Dense matrices can use signed element strides. Sparse matrices use canonical
+CSR or CSC with independently typed minor indices and major offsets. Stored
+zeros contribute the same numerical values as implicit zeros. Materialize an
+arbitrary gather before numerical traversal and retain its owner. Sparse
+destinations use the source's orientation, indices, and offsets. Checked
+transforms validate internal destination overlap and the applicable
+source/destination overlap rules. Use the trusted option only when those
+preconditions and the value contract are established. [Backed buffer reads](../anndata.md)
+
+| Operation | Contract |
+| --- | --- |
+| `normalization_factors`, `normalize_into`, `apply_normalization` | Given finite nonnegative counts, scale each nonzero row to a target using its eligible total. The automatic target is the median of positive eligible row totals. An all-zero matrix gives target one, and zero-total rows remain zero. Optional feature exclusion removes a feature from size-factor calculation when it exceeds the chosen fraction of any row's original total. Report row factors, the included-feature mask, and applied target in caller storage. Applying a zero factor leaves the corresponding row unchanged. |
+| `log1p_into` | Use natural `log1p` or the supplied base. The transform preserves sparse structure. |
+| `scale_into`, `apply_scale` | Estimate feature means and sample standard deviations, optionally over selected rows. Center, scale, and clip as requested. Without centering, implicit zero values can remain implicit. Centering shifts them by the feature mean and requires a dense destination. Respect the operation's separate rules for estimation and application rows. |
+
+Count summaries accept integer input and return unsigned 64-bit detection
+counts and FP64 numerical summaries. Floating transforms write FP32 or FP64.
+Reductions use FP64. Prepare any necessary conversion and output storage
+explicitly. `NormalizationOptions::trusted` also bypasses the per-value
+finite/nonnegative scan when the caller already guarantees that contract.
 
 ## Quality control, filtering, and statistics
 
-Quality control computes per-cell and per-feature totals and detected counts,
-feature means and dropout, optional logarithmic summaries, named feature-group
-totals and percentages, and optional top-feature percentages. Results remain
-in input axis order. Count values use unsigned 64-bit integers; floating
-summaries use FP64. QC count inputs must be finite and nonnegative.
+QC computes per-cell and per-feature totals and detected counts, feature means
+and dropout, optional logarithmic summaries, named feature-group totals and
+percentages, and optional top-feature percentages. QC count data must be finite
+and nonnegative. Results keep the source axis order.
 
-Filtering combines minimum and maximum total-count and detected-feature bounds
-into an axis-aligned mask. It does not mutate or slice the dataset. All supplied
-bounds must pass.
-
-Feature statistics return per-feature means and sample variances. An optional
-observation mask limits selected rows. An empty selection produces NaNs; one
-selected observation has zero variance by the reference convention.
-
-## Normalization and transformations
-
-Total normalization scales each nonzero row to a target using its eligible
-total. The default target is the median of positive eligible row totals. An
-all-zero matrix reports target one; zero-total rows remain zero. Optional
-highly-expressed-feature exclusion removes a feature from size-factor
-calculation when it exceeds the chosen fraction of any row's original total.
-Normalization requires finite nonnegative counts. The operation reports row
-factors, the included-feature mask, and the applied target into caller storage.
-`normalization_factors` computes those values without applying them;
-`apply_normalization` applies caller-selected row factors separately. A zero
-factor leaves its row unchanged. `NormalizationOptions::trusted` skips the
-per-value finite/nonnegative scan when the caller guarantees the input
-contract.
-
-Log transformation computes natural `log1p` by default, or uses the explicit
-base supplied by the caller. It preserves sparse structure. Scaling computes
-feature means and sample standard deviations, optionally from a row mask. It
-can center, scale, and clip values. Sparse scaling without centering preserves
-implicit zeros; centering requires a dense destination. Application rows and
-parameter-estimation rows follow the operation's explicit mask contract.
-
-Integer input is summarized directly. Floating transforms write FP32 or FP64;
-use caller conversion when an integer source needs a floating destination.
-Conversions and dense materialization are caller operations outside the
-standard numerical reference.
+Filtering intersects the supplied minimum and maximum bounds on count totals
+and detection. The returned mask is aligned to the input axis and can drive
+a subsequent selection. Feature statistics return per-feature means and
+sample variances over the observation mask. An empty selection produces NaNs.
+One observation has zero sample variance by the reference convention.
+For staged calculations, initialize partials explicitly and merge them in the
+caller's chosen order. [QC interface](../../../components/preprocess/src/qc.cppm)
 
 ## Highly variable features
 
-The reference supports Seurat and Cell Ranger dispersion methods. Both compute
-feature means and dispersion, group features into mean-expression bins,
-normalize dispersion within each bin, and apply either cutoffs or top-score
-selection. An optional batch code per row produces batch-aware selection,
-selected-batch counts, and the all-batches intersection.
+Seurat and Cell Ranger score dispersion within mean-expression bins and apply
+cutoffs or top-score selection. Seurat reverses the declared input log transform
+before calculating counts. Cell Ranger computes dispersion directly on supplied
+values. A single-batch top-score rule includes all ties at its cutoff, so the
+result can contain more features than requested. In the batched path, order
+candidates by selected-batch count, then normalized dispersion, then original
+feature order. Output arrays remain in original feature order and include
+selected-batch counts and the intersection when requested.
 
-Seurat expects logarithmized input and reverses the specified logarithm base
-before computing counts. Cell Ranger computes dispersion directly on supplied
-values. Feature order determines deterministic tie results. Single-batch
-top-score selection includes every feature tied at the cutoff, so the count may
-exceed the requested number. Batched top-score selection ranks by selected
-batch count, then normalized dispersion, then stable original feature order.
-Outputs preserve original feature alignment. Intermediate and result arrays
-are caller-owned.
+For a larger input, clear caller-owned batch-major moments, accumulate row ranges,
+merge worker-local moments, and score the merged result. Each worker owns its
+mutable scratch and outputs. Score scratch is a transient byte buffer aligned
+for `size_t` and `double`. Keep input, output, and scratch regions disjoint for
+the duration of scoring. Combined calls use the same calculation for a single
+invocation. [HVG interface](../../../components/preprocess/src/hvg.cppm)
 
-Highly-variable-gene work can be staged: clear caller-owned batch-major moments,
-accumulate row ranges into them, merge worker-local moments in caller order,
-then score those moments using separately sized aligned scratch. A failed
-accumulation invalidates the moments; clear and replay before merging or
-scoring. The combined dense and sparse operations provide the same calculation
-for one call. Score output and scratch may be partially modified on failure.
-
-HVG scratch sizing reports a byte count. The caller supplies raw byte storage
-with alignment suitable for `size_t` and `double`; scratch is transient storage,
-not a live unrelated typed-object array. Input, output, and scratch storage must
-not overlap for the operation's duration.
-
-Sparse-to-sparse transforms take the orientation from each view. The
-orientations must match, and the destination must carry identical
-index and offset structure. Checked transforms validate the destination's
-internal non-overlap and source/destination overlap; trusted calls assume these
-contracts. Dense destinations may use signed strides. `log1p_into`,
-`apply_normalization`, `NormalizationOptions`, and `ScaleOptions` expose a
-trailing `trusted` option, defaulting to checked behavior. Use it only when the
-documented storage and value preconditions are already established. The
-standard operations still report capacity errors before numerical writes when
-possible and do not roll back later failures.
-
-The numerical tests and independent Scanpy fixtures cover dense, CSR, CSC,
-strided inputs, FP32/FP64 calculations, integer count summaries, empty and
-constant features, masks, normalization exclusions, score ordering, and ties.
-See [validation](validation.md) for historical source-bound evidence and
-current comparison limits.
+The numerical tests cover dense, strided, CSR, and CSC traversal and include
+empty inputs, masks, excluded features, and tie ordering. The original
+Scanpy 1.11.5 comparison and timing results identify their earlier sources
+and tolerance rules. [Native tests](../../../components/preprocess/tests/) ·
+[Historical qualification](../../../planning/archive/docs/development/preprocess/validation.md)

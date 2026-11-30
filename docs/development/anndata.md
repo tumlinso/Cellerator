@@ -1,56 +1,74 @@
 # Native AnnData buffer reads
 
-The optional `Cellerator::anndata` component exposes the existing AnnData++
-API and reads selected rank-two backed arrays into Cellerator host buffers.
-Use the AnnData++ API to open H5AD or Zarr, inspect annotations, and choose a
-selection. Standalone consumers can use `import anndatapp;` and link
-`anndatapp::anndatapp`.
+Prepare a backed selection once when the same rows and columns will be read
+into several buffers. For example, open a file with AnnData++, select
+observations in the order `{3, 1}`, and retain its `PreparedRead`. Each destination
+must match the selected shape and stored dtype. Retain the source and plan
+while reading, and keep the destination owner alive while using its view.
+The installed Cellerator component exposes this binding through
+`import cellerator.io.anndata;` and the `cellerator::anndata` namespace.
+[AnnData adapter interface](../../components/anndata/cellerator.anndata.cppm)
 
 ## Build and import
 
-Initialize the `packages/anndatapp` submodule and set
-`CELLERATOR_ENABLE_ANNDATA=ON` to build the component. AnnData++ controls its
-backends through `ANNDATAPP_ENABLE_HDF5` and `ANNDATAPP_ENABLE_ZARR`.
+Initialize `packages/anndatapp` and set `CELLERATOR_ENABLE_ANNDATA=ON` in the
+Cellerator build. Installed consumers need AnnData++ 1.2.1. Select the storage
+backend through `ANNDATAPP_ENABLE_HDF5` and `ANNDATAPP_ENABLE_ZARR`. Standalone
+file and metadata access can link `anndatapp::anndatapp` and use
+`import anndatapp;`. The common Cellerator matrix reader has a separate module,
+`cellerator.io`. [AnnData++ build and file guide](https://github.com/tumlinso/anndatapp/blob/c4b00c2d580f800b656b7e5e18e3d1782c0c1ba6/README.md) ·
+[Native matrix I/O](io.md)
 
 ```cmake
 find_package(Cellerator CONFIG REQUIRED COMPONENTS anndata)
 target_link_libraries(my_app PRIVATE Cellerator::anndata)
-set_target_properties(my_app PROPERTIES CXX_EXTENSIONS OFF)
+set_target_properties(my_app PROPERTIES CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES ON)
 ```
 
 ## Read into supplied storage
 
-Prepare a selection once, then reuse the same or compatible output storage.
-For a dense destination, supply a typed matrix view and the backing allocation
-record. The record bounds the addressed byte span even with negative strides.
-The sparse overload accepts three typed array views for values, minor indices,
-and major offsets, and returns a compressed view pointing at those buffers.
-Use the stored dtype and both stored index widths. A later I/O failure can leave
-caller-provided buffers partially written.
+For a dense destination, supply a typed view and the allocation record for the
+entire addressed byte span. The view's strides count elements and can be signed.
+Its pointer denotes the first logical element, which can lie inside the backing
+allocation. The adapter checks dtype, shape, host placement, span, and distinct
+element addresses before dispatching the read.
 
 ```cpp
+#include <stddef.h>
 #include <Cellerator/memory/allocation.hh>
 #include <Cellerator/memory/view.hh>
 
-import cellerator.anndata;
+import cellerator.io.anndata;
 
-void read_counts(const char* path, cellerator::memory::matrix_view<float> dst,
-                 const cellerator::memory::allocation& backing) {
+void read_counts(const char* path,
+                 cellerator::memory::matrix_view<float, ptrdiff_t> first,
+                 const cellerator::memory::allocation& first_backing,
+                 cellerator::memory::matrix_view<float, ptrdiff_t> second,
+                 const cellerator::memory::allocation& second_backing) {
     auto file = anndatapp::open_h5ad(path);
     auto selected = file.slice(anndatapp::indices{3, 1}).x().prepare_read();
-    cellerator::anndata::read_into(selected, dst, backing);
+    cellerator::anndata::read_into(selected, first, first_backing);
+    cellerator::anndata::read_into(selected, second, second_backing);
 }
 ```
 
-`read_into` uses stack descriptors and transfers into the supplied storage.
-AnnData++ and its backends can still allocate metadata and use scratch for
-decoding or gathering. The overload taking `BackedArray` prepares the
-selection each time. Retain a `PreparedRead` for repeated I/O.
+For CSR or CSC, inspect the prepared selection's requirements. Supply distinct
+typed arrays for values, minor indices, and major offsets. The first two need
+`nnz` elements. The third needs one more entry than the selected major-axis
+length. Match the stored value type and both integer types independently. For
+example, an array can have 32-bit indices and 64-bit offsets. The returned
+compressed view borrows those three arrays and preserves the storage orientation.
+[Dense and sparse consumer tests](../../components/anndata/tests/read.cpp)
+
+A later I/O error can leave a destination partially written. Publish its
+contents after a successful read. The adapter uses stack descriptors for
+prepared reads. Planning, metadata, and backend decode or gather scratch can
+still allocate. The overload taking `BackedArray` prepares on every call.
 
 ## Allocate explicitly
 
-`cellerator::anndata::read_allocated(selection)` sizes and allocates a single
-aligned host block for a nonempty dense payload or all three sparse arrays.
-Keep the returned move-only owner alive while using its checked
-`dense<T>()` or `compressed<I, T, O>()` view. The materialized storage
-survives closure of the source file.
+If a dedicated destination is appropriate, `read_allocated(selection)` allocates
+an aligned host block for the dense payload or all three sparse arrays. Keep
+the returned move-only `BufferedMatrix` alive while using its `dense<T>()`
+or `compressed<I, T, O>()` view. Materialized data remains available after the
+source file closes.

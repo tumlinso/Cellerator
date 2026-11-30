@@ -1,38 +1,70 @@
 # Packed geometry images
 
-The geometry image readers live under `Cellerator/geometry/`. Existing packing
-plans, row records, row-masked tiles, and execution images retain their versioned
-encodings, including the `CPK1` and `CPE2` file identifiers. The packing objective,
-recovery maps, and direct weighted row reduction preserve their meanings.
+A packing image stores physical records and the maps needed to recover their
+logical order. Choose the reader by format, validate the host image, then bind
+the projection the operation consumes.
 
-`layout::CellPackingGeometryView` describes physical feature blocks, row
-groups and recovery maps. Its statistics describe occupancy, reuse, imbalance
-and metadata costs. These are physical packing facts; they do not establish
-biological dependency restrictions. The canonical [cellular geometry
-definition](../../cellular_geometry.md) describes that separate knowledge.
+| Image | Borrowed view |
+| --- | --- |
+| `CPK1` | `validate_persistent_packing_payload_host` checks the combined plan, row order, records, tiles and value plane against the expected compatibility. `rebind_persistent_packing_payload` can map the validated view onto an equal-sized copy already placed on a device. |
+| `CPE2` | `validate_execution_image_v2_host` checks the image and its projection catalog. Prebind the chosen directory entry at the host or copied base. A typed projection provider validates or activates its own records and binds the expected value plane. A `CPK1` compatibility section keeps the original encoding. |
 
-`execution::CellPackingBinding` associates a validated payload with logical
-axes, runtime handles, generations and value planes. It aliases the existing
-payload without thawing, decoding or rewriting it. The binding exposes CPK1's
-embedded values as a projection-local value plane. Separate execution bindings
-may share the same immutable physical maps.
+See the [CPK1 reader](../../include/Cellerator/layout/packing/persistence/persistent_packing_payload.hh),
+[CPE2 reader](../../include/Cellerator/geometry/persistence/execution_image_v2.hh),
+and [projection provider contract](../../include/Cellerator/execution/preparation/provider_projection.hh).
 
-The statistics manifest separates hot summaries from cold planning sidecars.
-Statistics requiring external module, transpose, cross-partition, activation
-or quantization information remain unavailable until that information is
-supplied. The v1 `row_active_block_references` objective remains a versioned
-surrogate; later objectives must not change its recorded meaning.
+`CellPackingBinding` associates a validated CPK1 view with logical axes,
+physical order and runtime value identities. It borrows the original arrays.
+Separate bindings can share immutable maps. For CPK1 the embedded values have
+projection-local order. For a CPE2 projection with a separate value plane,
+supply the generation, order and readiness expected by that provider. Keep
+the image, any offset replica, and the numerical values in their declared
+placement through the last asynchronous reader. Copying an image, rebinding
+its addresses, and waiting for its values are distinct steps. See the
+[binding contract](../../include/Cellerator/execution/preparation/cell_packing_binding.hh)
+and [layout and execution](../layout_execution.qmd).
 
-`geometry::bind_packed_row_records` and `geometry::bind_row_masked_tiles` in
-`<Cellerator/layout/packing/persistence/packed_tensor_views.hh>` borrow the mask,
-offset, and value arrays through the native block-masked tensor views. The
-binding returns a validation status and allocates no storage. A supplied
-feature-block offset replica must match the validated plan and reside in the
-same memory placement as the source. The caller retains the source through the
-last asynchronous consumer. The bindings are available with the installed
-native geometry and tensor headers.
+To apply feature weights and reduce rows directly from a CPK1 payload, use
+`make_persistent_feature_weighted_row_reduction_view`. The path consumes the
+validated records and tiles without rebuilding CSR or Blocked ELL. For other
+block-masked consumers, `geometry::bind_packed_row_records` and
+`geometry::bind_row_masked_tiles` borrow the masks, offsets and values. A
+supplied feature-block offset replica must match the validated plan and source
+placement. See the [direct reduction binding](../../include/Cellerator/layout/packing/persistence/persistent_packing_payload.hh)
+and [packed tensor views](../../include/Cellerator/layout/packing/persistence/packed_tensor_views.hh).
 
-The existing `make_persistent_feature_weighted_row_reduction_view` remains a
-direct payload consumer. It needs no CSR or Blocked-ELL reconstruction.
-Historical validation records remain bound to their original source and
-binary identities; native API renames do not extend those measurements.
+## How a packing plan becomes an image
+
+Suppose sampled rows are `A,C`, `A,C` and `B`, and the feature blocks can
+hold two columns. Separate blocks for A and C cost four row-to-block
+references across the first two rows. Grouping A with C reduces these to two.
+B needs one reference either way. On large inputs the MinHash/LSH stage
+nominates candidates from sampled support. The packing optimizer scores
+proposed moves exactly under its configured objective on the evaluation
+support. A sample and exact scoring serve different purposes. The former
+limits the search, while the latter keeps a candidate from being accepted on
+a similarity estimate alone. See the [candidate finder](../../include/Cellerator/geometry/discovery/gene_candidate_discovery.hh)
+and [packing optimizer](../../include/Cellerator/geometry/packing/optimizer.hh).
+
+The frozen plan records feature permutation and inverse, feature-to-block
+and local offset, block widths and axis identity. Applying it to the full
+partition produces block records. Bounded local row ordering can improve
+nearby reuse, and lowering makes row-masked tiles while preserving the row
+recovery map. An output or gradient can therefore return to the same cell
+and feature. Compare against ordinary CSR, SELL, or low-sharing paths when
+co-occurrence is weak or reuse is short. Optimizing feature groups and row
+order together remains a research question. See the
+[packing design and bounded evidence](../../planning/archive/docs/cellpack_cp_bp.qmd).
+
+## Interpret the statistics
+
+The versioned `row_active_block_references` objective measures a physical
+surrogate. Occupancy, imbalance, padding and reuse characterize execution.
+Admissible biological dependencies require model or scientific evidence.
+Supply cold sidecar information for statistics that need module, transpose,
+cross-partition, activation or quantization data. Treat unavailable statistics
+as unknown. Keep canonical storage distinct from a replaceable execution image
+when comparing regeneration costs. See the [cellular geometry definition](../../cellular_geometry.md),
+[physical geometry view](../../include/Cellerator/layout/cell_packing_geometry.hh),
+[storage design history](../../planning/archive/docs/storage_distribution_and_interop.qmd)
+and [source-bound image replay record](../../planning/archive/docs/history/programs/image_replay_validation.md).

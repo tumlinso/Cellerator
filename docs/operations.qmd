@@ -1,64 +1,88 @@
 ---
-title: "Operations"
+title: "Numerical operations"
 ---
 
-## Operations define the reusable unit
+## Relation forward, transpose, and edge gradient {#relation-forward-transpose-and-edge-gradient}
 
-Cellerator grows through reusable mathematical operations and the structure,
-layout, preparation, and execution semantics that make those operations useful
-for cellular models. Group by operation contract, not by one application.
-Each operation should state accepted identities and shapes, output and
-derivative behavior, precision, backend, preparation and reuse rules, and
-complete-cost evidence.
+Suppose two modeled mechanisms both carry a feature $A$ into a target $T$.
+They use distinct edge occurrences $e_0$ and $e_1$ with weights 2 and 3. A
+second target $U$ has no incoming edge. For $x_A=4$, an overwrite operation
+produces $y_T=2(4)+3(4)=20$ and $y_U=0$. Accumulate adds these contributions to
+the previous outputs, so $U$ retains its previous value.
 
-Product2 computes one output for each declared input pair:
+In a relation with destination rows and source columns, edge $e$ has source
+$s(e)$ and destination $d(e)$. For channel $k$, write the forward sum and
+reverse derivatives as
 
-\[ y_i = c_i x_{a_i} x_{b_i} \]
+$$
+y_{d,k}=\sum_{e:d(e)=d} w_e x_{s(e),k},\qquad
+\bar{x}_{s,k}=\sum_{e:s(e)=s} w_e\bar{y}_{d(e),k},\qquad
+\bar{w}_e=\sum_k x_{s(e),k}\bar{y}_{d(e),k}.
+$$
 
-There is no reduction across pairs. The “2” names the operation arity (two indexed
-state inputs), not a version. The Python `cellerator.ops` module currently
-exposes native CPU Product2 and forward/JVP/VJP entry points. The optional Torch package exposes
-the same operation through `product2` and `Product2Module`; its current
-autograd implementation is first-order and CPU FP32. The native Product2
-implementation still lives under the current `src/compute` and `src/execution`
-routes. The target operation-family layout does not change that current source
-ownership until a complete move is reviewed.
+The middle expression is the transpose action. It switches the input and
+output axes while using the same logical edges and weights. With
+$\bar{y}_T=7$, it sends $2(7)+3(7)=35$ to $A$. The edge gradient is 28 for
+each of $e_0$ and $e_1$. If the model ties the two occurrences to one parameter,
+that parameter receives their sum, 56. Physical reordering keeps both
+occurrences and returns each contribution to its declared destination.
+[Relation semantics](../include/Cellerator/ops/relation/relation_semantics.hh) ·
+[Layout and execution](layout_execution.qmd)
 
-Other native and Torch-backed operation families exist in sparse support,
-mechanism, matrix, process, tokenization, and related areas. Their existence
-does not make them one package-wide API with shared maturity. Consult each
-facility's own contract and evidence:
+A scalar edge gradient reduces partial dots over channels. If two channel
+products for an edge are 6 and −15, separate channel panels must sum to the
+scalar −9. A requested edge-by-channel product instead assembles the two
+values $[6,-15]$ at disjoint channel coordinates. An operation with disjoint
+edge partitions can assemble scalar outputs in edge order after each dot is
+complete. The descriptor declares the output shape, neutral value and panel
+assembly rule. [Support product semantics](../include/Cellerator/ops/relation/support_product_semantics.hh) ·
+[Host conformance exercise](../tests/semantic_spine/algebra/support_product_test.cc)
 
-- [Sparse support foundation](sparse_support_foundation.qmd) covers explicit
-  support/index/routing and synthetic ranked-gene/event operations.
-- [Tokenization](tokenization.qmd) covers optional ATen tensor and sequence
-  operations.
-- [Python bindings](development/python-bindings.md) describes native Product2,
-  optional Torch indexed-mechanism support, resident CUDA, sparse support, and
-  tokenization boundaries.
-- The [source routing map](development/routing.md) is the exhaustive current
-  path and consumer inventory.
+### Mathematical identity and provider admission
 
-The opt-in prepared entity-to-mechanism route query now has a native host index,
-CUDA query implementation, and Python/Torch adapter. It reuses reverse postings
-and checks caller-supplied owner, relation, structure, route, and binding
-generations. The existing route policy is consumed as supplied. CPU/native and
-adapter checks pass, as do the 16-test suite, exact CUDA correctness check, and
-memcheck, racecheck, and synccheck for the frozen binary. A source-bound V100
-measurement found a 9.21% median horizon-64 lifecycle improvement over the
-Python route for synthetic ranked `[32,8]` inputs; the event result was
-inconclusive, and dense Torch won on the larger stress shapes. The prepared
-path remains opt-in, with Python as the default. See the
-[qualification report](https://github.com/tumlinso/Cellerator/blob/94c534fc794fe8cc3e0434e4a50f379401ddbb3c/bench/sparse_support/experiments/prepared_routing/REPORT.md)
-for its scope and limits before considering a model-level default.
+The mathematical descriptor fixes the axes, biological domain and order,
+logical edge occurrences, orientation, width, arithmetic, and output rule.
+Compare its fields, including identity bits and axis metadata. Device
+addresses, stream, value generation, code provenance and physical candidate
+belong to execution or preparation. An unchanged mathematical descriptor can
+therefore run with new values or a different compatible projection. A provider
+still checks its supported arithmetic, extents, capacities, device and aliasing.
+For a nonempty overwrite output, supply output storage even when the edge
+count is zero. [Relation semantics](../include/Cellerator/ops/relation/relation_semantics.hh) ·
+[Native prepared relation](../include/Cellerator/execution/preparation/prepared_relation.hh)
+
+The relation-update calculus supports selected width-one and width-16 profiles.
+One width-16 gradient uses FP32 operands. Its explicit alternative rounds the
+dense operands to binary16 nearest-even and accumulates products in FP32.
+The stored-weight VJP concerns the continuous relation at the represented
+weights. Test this derivative separately from the rounding of each weight
+update. Delta add stores $\operatorname{RNE}_{16}(w+\delta)$. A gradient step
+stores $\operatorname{RNE}_{16}(\operatorname{fma}(-\alpha,g,w))$. Materializing
+$\delta=-\alpha g$ introduces an extra rounding. The requested precision and
+reassociation policy apply to the sparse and hybrid providers alike.
+[Relation calculus](../include/Cellerator/ops/relation/relation_calculus.hh) ·
+[Precision and crossover](performance_validation.qmd#matched-width-16-update)
+
+## Find an operation by its computation
+
+| Computation | Contract and source |
+| --- | --- |
+| One product for each indexed state pair | Product2 gives $y_i=c_i x_{a_i}x_{b_i}$ per occurrence. Its native CPU facility includes forward, JVP and VJP. The optional Torch wrapper uses a first-order CPU FP32 autograd path. [Mechanism header](../include/Cellerator/ops/mechanism/product2/product2.hh) · [Cellerator::product2 build target](../cmake/Product2.cmake) |
+| Jointly transform two to four declared participants with a separate learned condition | The factorized interaction computes a joint product with shared parameter banks. Repeated participant slots remain distinct in the forward and contribute all corresponding terms in the VJP. [Factorized interactions](factorized_interactions.qmd) |
+| Evaluate eligible occurrences or retrieve candidates for changed sources | Use caller-declared rules, role-keyed reverse postings or the supported prepared entity-to-mechanism route. Check which worksets apply to the forward and the requested derivative. [Regulatory gates](framework_regulatory_gates.qmd) · [Incremental evaluation](incremental_cellular.qmd) · [Sparse support](sparse_support_foundation.qmd) |
+| Mix declared features, evaluate selected experts, or attend over supplied neighbors | Native operations include packed embedding, expert-major grouped linear, and scaled dot-product attention over explicit relation rows. Match the specific shape, precision and derivative contract. [CUDA operations](framework_cuda.qmd) · [Native neural composition](native_nn.qmd) |
+| Exchange material between declared compartments or model a sequence of reaction events | The process operations expose conservation and explicit endpoints. Reaction operations expose stoichiometry, propensities and changes from event application. [Cellular coupling](cellular_coupling.qmd) · [Reaction networks](reaction_networks.qmd) |
+| Apply impulses to addressed traces or retain ordered events and repeated IDs | Trace updates evolve the declared numerical law from the last anchor time. Token and occurrence storage carries sequence identity and order. [Event memory](../include/Cellerator/ops/sequence/event_memory.hh) · [Tokenization](tokenization.qmd) |
+| Calculate local moments and RNA velocity from prepared observations | The single-cell components consume native views and explicit neighbor relations. The caller defines how those neighborhoods and observations serve the model. [Single-cell methods](development/single-cell-methods.md) |
+| Inspect the combined sparse projection, training and inference path used by state reduction | The CUDA workload lives with its `stateReduceRuntimeTest` behavioral fixture. The workload composes the reusable projection, sparse operations and runtime facilities. [State reduction workload](../tests/workloads/state_reduce/README.md) |
 
 ## How new families should fit
 
-Keep the operation contract model-neutral and compose it with Torch where
-Torch already supplies the surrounding machinery. Prefer a Cellerator module
-when users need a stable model-level composition, owned parameters, or
-operation-specific preparation. Keep the derivative implementation aligned
-with the forward operation and test repeated identities, invalidation, and
-layout conversions explicitly. Add an operation family as real source and
-consumers arrive; do not add placeholder modules or promise general backend
-support ahead of implementation.
+Give arithmetic and derivatives one source owner. State the axes, accepted
+occurrences, empty and overwrite behavior, valid overlap, supported precision,
+and how structure and values are refreshed. Model code composes these
+operations and supplies the biological meaning and objective. Reuse established
+neural, tensor and autograd operations when they satisfy the same contract.
+Use independent expected values for repeated occurrences and derivative tests,
+then include preparation and return to logical order in comparisons. [Source
+routing](development/routing.md) · [Performance and validation](performance_validation.qmd)

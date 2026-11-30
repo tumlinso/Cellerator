@@ -9,10 +9,10 @@
       "gpu_status": "GPU-measured",
       "summary": "Exact role-aware reverse postings and capacity-checked variable-size retrieval.",
       "sources": [
-        "src/containers/posting_index.cc",
+        "src/structure/indexing/posting_index.cc",
         "src/geometry/dependency/posting_index.cc",
-        "src/indexing/cuda_postings.cu",
-        "include/Cellerator/containers/posting_index.hh",
+        "src/structure/indexing/cuda_postings.cu",
+        "include/Cellerator/structure/indexing/posting_index.hh",
         "include/Cellerator/geometry/dependency/posting_index.hh"
       ],
       "evidence": [
@@ -27,8 +27,8 @@
       "gpu_status": "GPU-unmeasured as an independent index",
       "summary": "Per-cell occurrence identities with separate ordinal and timestamp window predicates.",
       "sources": [
-        "src/indexing/temporal_occurrences.cc",
-        "include/Cellerator/compute/indexing/temporal_occurrences.hh"
+        "src/structure/indexing/temporal_occurrences.cc",
+        "include/Cellerator/structure/indexing/temporal_occurrences.hh"
       ],
       "evidence": [
         "tests/sparse_support/indexing_support_gating_test.cc",
@@ -43,10 +43,10 @@
       "summary": "Shared condition DAGs, cross-cell bitmaps, sparse state updates, and separate primal/derivative worksets.",
       "sources": [
         "src/ops/condition/program.cc",
-        "src/execution/dependency/workset_view.cc",
-        "src/gating/cuda_worksets.cu",
+        "src/execution/preparation/dependency/workset_view.cc",
+        "src/execution/program/dependency/cuda_worksets.cu",
         "include/Cellerator/ops/condition/program.hh",
-        "include/Cellerator/execution/dependency/workset_view.hh"
+        "include/Cellerator/execution/preparation/dependency/workset_view.hh"
       ],
       "evidence": [
         "bench/sparse_support/experiments/shared_conditions/evidence/timing_20261027_02/summary.json",
@@ -60,8 +60,8 @@
       "gpu_status": "GPU-unmeasured",
       "summary": "Seeded proposals from pools/postings/coactivation; proposal coverage is reported and is not complete retrieval.",
       "sources": [
-        "src/support/proposal_discovery.cc",
-        "include/Cellerator/compute/support/proposal_discovery.hh"
+        "src/geometry/discovery/proposal_discovery.cc",
+        "include/Cellerator/geometry/discovery/proposal_discovery.hh"
       ],
       "evidence": [
         "tests/sparse_support/indexing_support_gating_test.cc"
@@ -74,7 +74,7 @@
       "gpu_status": "GPU lifecycle tested; publication is window-boundary work",
       "summary": "Stable base plus sparse promotion/revocation delta with logical identity, epochs, tombstones, and snapshot restore.",
       "sources": [
-        "src/support/adaptive_support.cc",
+        "src/geometry/dependency/adaptive_support.cc",
         "python/bindings/sparse_support/indexing_bindings.cc"
       ],
       "evidence": [
@@ -160,8 +160,8 @@
       "gpu_status": "GPU-measured on ordered posting workloads",
       "summary": "Exact concatenation/prefix construction for disjoint ordered postings under checked preconditions; exact merge remains the fallback.",
       "sources": [
-        "src/indexing/cuda_postings.cu",
-        "include/Cellerator/compute/indexing/cuda_postings.cuh"
+        "src/structure/indexing/cuda_postings.cu",
+        "include/Cellerator/structure/indexing/cuda_postings.cuh"
       ],
       "evidence": [
         "bench/sparse_support/evidence/experiments/scaled_sparse_campaign_20261027/native_ordered_fastpath_20261028/REPORT.md"

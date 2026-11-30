@@ -1,76 +1,56 @@
 # Python bindings
 
-The distribution is named `cellerator`. Python and Torch are adapters over
-specific Cellerator contracts; neither adapter is a general replacement for
-the native API. The package is early and exposes operations with different
-backend and maturity boundaries. See the [source routing map](routing.md) and
-[current implementation record](../current_implementation.qmd) before relying
-on a capability.
+The `cellerator` distribution targets Python 3.10 or later and depends on
+NumPy. The host wheel enables native Product2 and defaults to a CUDA-off,
+compiled Torch-off build. Optional imports and build features have separate
+requirements. See the [wheel configuration](../../pyproject.toml).
 
-Compiled Python extension sources live under `python/bindings/`. The wheel
-packages `python/cellerator/` and the compiled modules installed by CMake.
-Native LibTorch and ATen adapters live under `src/interop/torch/` and have
-their own C++ targets.
+| Use | Package and build requirements | Execution boundary |
+| --- | --- | --- |
+| Cell handles, biological bindings, events and reference dynamics | `cellerator`, without importing Torch or compiled numerical extensions | Python reference composition with caller-defined state and observations |
+| CPU Product2 | `cellerator.ops`, default host extension `_native` | NumPy FP32 preparation, forward, JVP and VJP |
+| Trainable CPU Product2 | `cellerator.torch.product2`, host extension and Torch | CPU FP32 Torch operands, int64 packet indices, first-order gradients |
+| Prepared modeling and host expert dispatch adapters | `_modeling_native` and `_conditional_native` from their optional native owners | Explicit prepared native layouts or caller-selected host work |
+| CUDA indexed mechanisms | CUDA and `CELLERATOR_ENABLE_TORCH=ON` for compiled `_torch` | Explicit mechanism, capacity and precision contracts |
+| Gene tokenization | `CELLERATOR_ENABLE_TOKENIZATION=ON` and compatible Torch/ATen | Can run in a CPU build. Tokenization establishes coordinates and tensor inputs for downstream models |
+| CUDA resident operations | CUDA build with the prepared-relation, numerical and memory targets required by the resident portion of `_native` | Forward operations, borrowed views and caller stream lifetime |
+| CUDA dispatch and device arrays | `CELLERATOR_ENABLE_FRAMEWORK_CUDA=ON` and `CELLERATOR_ENABLE_FRAMEWORK_CUDA_PYTHON=ON` for `_modeling_cuda` | Torch-independent explicit storage, dispatch and state-code operations |
+| ggml conversion | `CELLERATOR_ENABLE_GGML=ON`, compiled `_ggml_native` | Optional pinned CPU block-quantization bridge |
 
-Native H5AD and Zarr access is provided by AnnData++. CCell's optional
-borrowing adapter is a C++ module. The former `cellerator.adapters.anndata`
-Python source was backed up outside the checkout.
-Cellerator numerical entry points keep explicit array and tensor contracts. See the
-[component ownership record](component-ownership.md) and
-[developer reference](../developer_reference.qmd#mandatory-native-toolchain)
-for current package boundaries and build requirements.
+The `torch` and `tokenization` extras both select `torch>=2.7,<2.8`.
+Set the necessary CMake features separately. Python extension sources live
+in `python/bindings`. Native C++ LibTorch and ATen providers have their own
+targets under `src/interop/torch` and the optional components. Check the
+[component ownership guide](component-ownership.md) and
+[current implementation record](../current_implementation.qmd).
 
 ## Modeling without a native extension
 
-`Cell`, `DynamicalCell`, `DynamicalModel`, `StepContext`, `StepResult`, and `simulate` are available from
-`cellerator` without loading the compiled numerical extension or Torch. The
-`state`, `events`, `interactions`, `dynamics`, `execution`, `inference`, and
-`spatial` packages provide model-independent reference mechanisms. State can be
-an arbitrary object or an external state reference; observations and update
-rules are supplied separately for dynamical models. Generic `Cell` handles bind
-arbitrary information to shared callable programs without a clock or mandatory
-state vector. Explicit transitions use `DynamicalModel` and `DynamicalCell`.
-`FeatureBinding`, `PreparedAlignment`, `IdentityCodec`, `PredictionQuery`, and
-`Prediction` are also available from the root without importing Torch. They
-declare model-local biological coordinates and borrowed values; they do not
-replace typed native axes, relations, or parameter owners. `Cell.query(...)`
-delegates to a supporting shared program without imposing a latent state.
-See the [neural foundation](../nn_foundation.qmd) for composable learned
-features, prepared relations, queries, supervision, manifests, readouts, and
-ordinary parameter-owned custom operations,
-and the [framework guide](../biological_framework.qmd)
-for examples and the boundary between these mechanisms and native execution.
-
-Optional adapters are explicit imports: `cellerator.adapters.torch`,
-`cellerator.adapters.distributed`, `cellerator.adapters.cuda`, and
-`cellerator.adapters.ggml`. A native host build additionally provides
-`_modeling_native` and `_conditional_native`; the new CUDA runtime and ggml
-bridge are opt-in CMake components. Importing a modeling package does not imply
-that those compiled components are installed.
+A generic `Cell` can bind model-specific information to a shared callable.
+Use `DynamicalCell`, `DynamicalModel`, `StepContext`, `StepResult` and
+`simulate` where the model has explicit transitions. `FeatureBinding`,
+`PreparedAlignment`, `IdentityCodec`, `PredictionQuery` and `Prediction`
+provide model-local coordinates and labeled requests. Torch, distributed,
+CUDA and ggml integration use explicit adapter imports. See
+[neural foundation](../nn_foundation.qmd) and [modeling examples](../biological_framework.qmd).
 
 ## Host Python and Product2
 
-The default Python build enables the `_native` extension and native Product2,
-with CUDA and the compiled Torch adapters disabled. Build the wheel from the repository root with:
+Install a host wheel from the repository root using the native toolchain.
 
 ```sh
 CMAKE_GENERATOR=Ninja \
 CMAKE_ARGS='-DCMAKE_CXX_COMPILER=clang++-18 -DCMAKE_CXX_COMPILER_CLANG_SCAN_DEPS=clang-scan-deps-18' \
-python -m pip install .
+python -m pip install '.[torch]'
 ```
 
-The `cellerator.ops` module exposes native CPU Product2 preparation, forward,
-JVP, and VJP using NumPy FP32 arrays. `cellerator.torch.product2` exposes
-`product2`, `product2_jvp`, and `Product2Module`. The module is a real
-`torch.nn.Module`: it owns coefficients as a Torch parameter, retains packet
-indices as buffers, prepares topology for the input extent, and supports
-first-order input/coefficient gradients. Inputs and outputs are CPU FP32
-vectors; packet indices are int64 in the Torch adapter. Higher-order gradients
-and a GPU Product2 path are not claimed.
+`Product2Module` keeps the coefficients as parameters and the index buffers
+as persistent state. Its CPU FP32 forward supports one first-order backward
+for the selected inputs and coefficients. Torch handles parameter updates.
 
 ```python
 import torch
-from cellerator.nn import Product2Module
+from cellerator.torch.product2 import Product2Module
 
 op = Product2Module(
     torch.tensor([0.5, 1.25], dtype=torch.float32),
@@ -78,26 +58,19 @@ op = Product2Module(
     torch.tensor([1, 2], dtype=torch.int64),
 )
 x = torch.tensor([2.0, 3.0, 4.0], dtype=torch.float32)
-loss = op(x).square().mean()
-loss.backward()
+op(x).square().mean().backward()
 torch.optim.SGD(op.parameters(), lr=1e-3).step()
 ```
 
 ## Optional CUDA indexed-mechanism Torch adapter
 
-The native `cellerator.prepare_mechanism` path and compiled Torch
-`MechanismModule` require a CUDA indexed-mechanism build. `MechanismModule`
-accepts CUDA FP32 coefficients with a declared `MechanismSpec`, batch capacity,
-live-forward capacity, and `f32` or `mixed_f16` operation precision. It owns or
-shares one prepared native handle and uses the guarded update/checkpoint
-lifecycle. This is a specific mechanism contract, not a general Torch layer
-system. A CPU-only build can use Product2 without importing these optional
-symbols.
-
-Native and compiled adapters are off in ordinary C++ builds. A CUDA/Torch
-extension build must enable CUDA and Torch and use a compatible Torch/CUDA
-toolchain. The Python package declares its optional Torch extra; one supported
-build route is:
+`cellerator.prepare_mechanism` uses the native CUDA indexed-mechanism owner.
+`MechanismModule` uses that owner through the compiled Torch adapter.
+Provide CUDA FP32 coefficients, a `MechanismSpec`, batch and live-forward
+capacities and either `f32` or `mixed_f16` arithmetic. Keep the prepared
+handle alive through its forward and backward readers and publish updates
+through its guarded lifecycle. Confirm `cellerator.mechanisms_available()`
+and the build configuration before preparing a handle.
 
 ```sh
 CMAKE_GENERATOR=Ninja \
@@ -107,52 +80,46 @@ python -m pip install '.[torch]' \
   --config-settings=cmake.define.CELLERATOR_ENABLE_TORCH=ON
 ```
 
-For direct CMake builds, enable `CELLERATOR_ENABLE_PYTHON=ON`,
-`CELLERATOR_ENABLE_CUDA=ON`, and `CELLERATOR_ENABLE_TORCH=ON`. The compiled
-Torch mechanism adapter depends on the native CUDA mechanism owner. Confirm the
-configure summary and resulting targets; do not infer availability from
-installed Torch alone.
+Match the Torch and CUDA toolchain when building the compiled adapter. Check
+the native target, extension and selected precision together. See the
+[developer reference](../developer_reference.qmd) and [Python bindings build](../../python/bindings/torch/CMakeLists.txt).
 
 ## Sparse support and model slices
 
-The sparse-support Torch package provides explicit support, indexing, routing,
-gating, and selected model-slice interfaces, including `RankedGeneSlice` and
-`KaryoplastEventSlice`. These consumers use controlled fixtures; their API
-presence does not establish scientific validation or general support for
-arbitrary single-cell inputs. Native sparse-support contracts can be used
-without linking Torch. Consult the [sparse support foundation](../sparse_support_foundation.qmd)
-and its linked evidence for exact guarantees.
-
-An opt-in prepared entity-to-mechanism route query is exposed through the
-sparse-support Torch binding and `cellerator.torch.prepared_routing`. It
-consumes the caller's existing discrete route table and keys the prepared
-projection with owner, relation, structure, route, and binding generations.
-Its CPU adapter contract tests pass. The frozen binary also passed the 16-test
-suite, exact CUDA correctness, and memcheck, racecheck, and synccheck. Bounded
-V100 measurements found a long-reuse improvement for synthetic ranked `[32,8]`
-routes, an inconclusive event result, and faster dense Torch results at larger
-stress shapes. The current Python route query remains the default; prepared
-routing is opt-in and is not a biological route learner. See the
-[source-bound qualification report](https://github.com/tumlinso/Cellerator/blob/94c534fc794fe8cc3e0434e4a50f379401ddbb3c/bench/sparse_support/experiments/prepared_routing/REPORT.md)
-for exact performance and qualification scope.
+`RankedGeneSlice` and `KaryoplastEventSlice` demonstrate identity-based
+routing and gating on controlled fixtures. Prepared entity-to-mechanism
+queries are opt-in and consume a supplied discrete route table. Preserve
+the owner, structure, route and binding generations. The qualification
+includes a long-reuse gain on one ranked route and a dense Torch advantage
+on larger stress shapes. See the [sparse support foundation](../sparse_support_foundation.qmd)
+and [prepared routing report](https://github.com/tumlinso/Cellerator/blob/94c534fc794fe8cc3e0434e4a50f379401ddbb3c/bench/sparse_support/experiments/prepared_routing/REPORT.md).
 
 ## Tokenization and resident CUDA
 
-Tokenization is an optional ATen facility, separately selected with
-`CELLERATOR_ENABLE_TOKENIZATION=ON`. It provides caller-driven tensor and
-sequence operations; it does not define downstream event interpretation or a
-general model loader. It can be CPU-only and does not require the CUDA
-mechanism Torch adapter. The native `GeneTokenizer` base, concrete ranked-gene
-and event-stream classes, and annotation-built `GeneVocabulary` are exposed
-through thin bindings. Their execution inputs remain separately typed. See
-[tokenization](../tokenization.qmd#gene-tokenizer-design).
+The tokenizers use ATen and have a separate build from the compiled CUDA
+mechanism adapter. Use the ranked-gene or event-stream tokenizer with its
+typed input and a `GeneVocabulary`. Resident CUDA arrays expose forward
+operations and optional Torch views. Retain their storage and observe the
+caller stream and synchronization contract through completion. See
+[tokenization](../tokenization.qmd) and [CUDA operations](../framework_cuda.qmd).
 
-Resident CUDA buffers and numeric operations have a distinct native owner and
-optional thin Torch view. Their contracts cover stream, buffer lifetime,
-borrowed-storage, and synchronization obligations. They are forward-only and
-do not imply a general Torch autograd API. Use the facility-specific docs and
-tests rather than treating all `cellerator.torch` submodules as one uniform
-backend.
+`cellerator.adapters.cuda.available()` checks whether `_modeling_cuda`
+imports. Device allocation and execution require a usable CUDA context.
+`DeviceArray.borrow(..., owner=...)` retains an external allocation owner.
+The caller provides its extent, device and ready stream. On the same device,
+`on_stream()` orders use on a different stream with an event. Retain any
+pinned transfer storage and ticket through completion. See the
+[framework CUDA adapter](../../python/cellerator/adapters/cuda.py) and
+[extension build](../../cmake/CelleratorFrameworkCUDA.cmake).
+
+## ggml conversion
+
+Use `cellerator.adapters.ggml.available()` before calling the optional
+CPU `quantize` and `dequantize` functions. A block sign-and-scale format
+has different semantics from a per-feature state encoding with explicit
+thresholds. Treat model-weight compression as another numerical choice.
+The focused round-trip evidence covers the pinned ggml source. See
+[native data](../native_data.qmd) and the [ggml adapter](../../python/cellerator/adapters/ggml.py).
 
 ## Build a host Python extension directly
 
@@ -166,7 +133,7 @@ cmake -S . -B build-cpu -G Ninja \
 cmake --build build-cpu --target cellerator_python_extensions
 ```
 
-The installed wheel is the supported way to locate extension artifacts. Avoid
-development-tree loader variables to make an installed package import. For
-source and target ownership see [developer reference](../developer_reference.qmd);
-for maturity and evidence see [current implementation](../current_implementation.qmd).
+Use the installed wheel to locate extension artifacts. The former Python
+AnnData extension route is retired. For backed matrix access, use the
+[component ownership record](component-ownership.md#retained-inactive-source)
+and [native I/O guide](io.md).

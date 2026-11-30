@@ -2,391 +2,226 @@
 title: "Native C++ biological neural-network foundation"
 ---
 
-This page documents the current native C++ modeling surface in the optional
-`Cellerator::nn` component. It complements the
-[Python-facing NN foundation guide](nn_foundation.qmd); the C++ API is designed
-for native model authoring rather than generated from Python classes. Both sit
-within Cellerator's [biological machine-learning scope](scope.qmd) and
-[modeling architecture](architecture.qmd#cpp-and-python-modeling).
-
-The optional NN component uses C++20 and ATen/LibTorch tensors. Python is
-optional; LibTorch supplies tensor operations, ordinary optimizers, and
-autograd. Native models remain ordinary C++ callables with their own result
-types. The supported native build baseline is C++20 for C++ and CUDA targets.
-
-The separate experimental [factorized joint-interaction component](factorized_interactions.qmd)
-provides native CUDA preparation and an explicit conditional joint forward/VJP
-without a Torch dependency. Its numerical law, lifetimes and source-bound
-qualification are distinct from the conventional NN components on this page.
+A native model can take a labeled batch and return an ordinary C++ record.
+The optional `Cellerator::nn` component provides reusable layers, biological
+queries, parameter ownership and direct LibTorch interoperability. The
+reference expression model below composes those parts to predict expression
+and an optional accessibility readout. Its caller can train both outputs or
+freeze the base and train the readout on its own.
+[Model and result types](../components/nn/examples/reference_models.hh) ·
+[Training example](../components/nn/examples/train.cc)
 
 ## Use native data views directly
 
-Models take concrete arguments such as an expression batch, an ordered token
-range, or caller-owned transition state. Use `memory::const_array_view` for
-token ranges and `memory::matrix_view` for writable expression batches. Select
-a row by its matrix stride and pass its values as a borrowed array view. Pass
-feature labels separately and validate their count against the matrix columns
-when binding them. Owners control storage, mutation, and invalidation.
+A model that consumes native arrays can borrow an event range or a strided
+matrix row directly. For a two-row matrix with three columns and a stride
+of four, the second row starts at offset four. The three feature labels
+describe its columns and live separately from its values and padding.
 
-The [event example](../examples/native_cell/event_forward.cc) appends to
-caller-provisioned storage after checking its source, current prefix length,
-and capacity. The [multimodal example](../examples/native_cell/multimodal.cc)
-checks that writes reach the selected backing row without touching the
-adjacent row or padding. The
-[native relation example](../tests/framework/native/cell_relation_example.cc)
-steps caller-owned state over prepared topology and explicitly retains
-earlier results. See the [host build route](developer_reference.qmd#native-data-and-transition-examples).
+```cpp
+using namespace cellerator;
+
+double expression[] = {1.0, 0.5, 2.0, -1.0, 3.0, 4.5, 6.0, -2.0};
+const memory::matrix_view<double> matrix{
+    expression, 2, 3, 4, {memory::domain::host}};
+const memory::array_view<double> second_cell{
+    matrix.data + matrix.row_stride, matrix.columns, matrix.where};
+second_cell.data[1] = 5.25;
+```
+
+The row borrow updates `expression[5]`. Keep the underlying storage and its
+order valid through each use. The native event continuation example borrows an
+ordered prefix and appends to the caller's reserved storage after checking its
+identity, prefix length and capacity. The same model is callable for many
+independent state owners.
+[Native data view fixture](../tests/cell/multimodal.cc) ·
+[Event continuation](../tests/cell/event_forward.cc) ·
+[Prepared transition example](../tests/framework/native/cell_relation_example.cc)
 
 ## Author a model as an ordinary C++ type
 
-A model can be a struct with an `operator()` and concrete components. There is
-no required model superclass, `torch::nn::Module`, member walk, parameter
-registration, or universal tensor-valued forward result. The reference
-[`ExpressionReferenceModel`](../components/nn/examples/reference_models.hh)
-contains explicit `Parameters`, groups, a feature encoder, attention, a linear
-projection, and a target-bound readout. Its base call keeps the composition
-visible:
+The reference `ExpressionReferenceModel::operator()` accepts an
+`ExpressionBatch` with feature IDs, expression values, a matching observation
+mask and sample IDs. It uses an explicit binding to align both values and
+mask. The encoder sees the resulting model rows. Attention updates the feature
+representations within each sample group. A linear projection produces
+expression predictions, and a pooled representation supplies the optional
+auxiliary head. The `ExpressionResult` labels expressions and features in
+canonical feature order and keeps the original sample order.
 
 ```cpp
-auto encoded = encoder(
-    nn::FeatureInput{ids, values, observed, std::nullopt}, run);
-auto features = encoded + interactions(encoded, nn::AttentionLayout{}, run);
-auto expression = expression_projection(features, run).squeeze(-1);
-auto pooled = nn::mean_by_group(
-    features.reshape({features.size(0) * features.size(1), width}),
-    repeated_group_offsets(features.size(0), features.size(1)));
-return ExpressionResult{
-    std::move(expression), std::move(features), std::move(pooled),
-    feature_binding.canonical_ids(), batch.sample_ids};
-```
-
-Here `ExpressionResult` is a model-specific C++ record with expression values
-`[samples, features]`, per-feature representations `[samples, features, width]`,
-a caller-selected pooled view `[samples, width]`, and feature/sample identities.
-Returning it does not require wrapping it in
-`nn::Prediction`. That wrapper is available when a boundary needs typed query
-labels. The complete expression and event-history compositions are in the
-[reference models](../components/nn/examples/reference_models.hh), with their
-small CPU training loops in [`train.cc`](../components/nn/examples/train.cc). The
-event-history model builds packed `[START, e0, ..., e(n-2)]` inputs, keeps
-repeated event occurrences distinct, applies a prepared causal relation, and
-returns packed logits plus per-history features. Empty histories retain a START
-representation but have no next-event target.
-
-## Make parameter ownership explicit
-
-[`parameters.hh`](../components/nn/include/Cellerator/nn/parameters.hh) defines `nn::Parameters`
-as the owner of parameter slots. Components allocate through cheap, copyable
-`nn::ParameterGroup` handles; groups can be kept separate, frozen, or made
-trainable explicitly. Slot IDs and structural layout are available for
-inspection, and tied slots resolve to the same leaf tensor. Nothing discovers
-parameters by walking arbitrary model fields.
-
-The reference training code passes the owner's unique leaf tensors to an
-ordinary Torch optimizer:
-
-```cpp
-torch::optim::Adam optimizer(
-    model.parameters.torch_parameters(), torch::optim::AdamOptions(0.025));
-for (std::int64_t step = 0; step < steps; ++step) {
-    optimizer.zero_grad();
-    const auto loss = expression_loss(model, batch, true);
-    if (!loss) throw std::runtime_error("expression supervision disappeared");
-    loss->backward();
-    optimizer.step();
-}
-```
-
-`nn::Run{true}` selects training behavior such as dropout. It does not enable
-or disable autograd; gradient recording and optimizer steps remain controlled
-by the normal Torch mechanisms. `ParameterGroup::set_trainable(false)` freezes
-that group's leaves while leaving gradients through the computation to inputs
-connected. `torch_parameters()` returns each distinct owner leaf once, in slot
-order, including frozen leaves.
-
-`ParameterGroup::parameter_ids()` exposes a borrowed span of that group's owner
-slots; `group.torch_parameters()` selects its unique leaves for an optimizer.
-Group checkpoint overloads save and restore just those leaves using local slot
-IDs. Intentionally tied leaves remain shared with any other groups. Adding an
-existing parameter adopts the same leaf handle and rejects implicit device or
-dtype conversions; detach, cast, and placement choices are explicit.
-
-Several functional forms accept borrowed tensors instead of allocating slots:
-[`layers.hh`](../components/nn/include/Cellerator/nn/layers.hh) exposes
-`nn::LinearParameters`, which can refer to caller-owned weight and bias tensors;
-[`features.hh`](../components/nn/include/Cellerator/nn/features.hh) and
-[`attention.hh`](../components/nn/include/Cellerator/nn/attention.hh) provide corresponding
-functional parameter records. These calls do not move, clone, or register the
-borrowed tensors. The caller keeps their ownership and lifetime.
-By contrast, `Parameters` owns its slots, `PreparedRelation` copies its host CSR
-structure and owns its realized device buffers, and `PreparedTargets` owns its
-prepared index tensors. Query payload feature IDs and observation coordinates
-are borrowed views; keep their declarations alive while using a result built
-from an lvalue request. An rvalue request is retained by the returned payload,
-though any lvalue objects referenced by that request must still outlive it.
-
-The queried `predict` path retains one typed lifetime frame per batched call.
-It holds the base result, rvalue model/input/request values, selector-produced
-values, and user-defined full-head results whose gathers may return borrowed
-views. Multiple predictions share that frame; there is no per-prediction owner
-allocation. An rvalue conditioned invocation needs one additional retained
-owner because a conditioner can return a view into its input even by value.
-Lvalue dependencies remain caller-owned. Direct model and decoder composition
-avoids these retention allocations and leaves result lifetimes explicit; normal
-numerical operations still have their ordinary allocation costs.
-
-## Bind biological identities at the boundary
-
-[`biology::FeatureBinding`](../include/Cellerator/biology/feature_binding.hh)
-resolves canonical biological identities to model rows. Its preparation returns
-[`execution::FeatureSourceBinding`](../include/Cellerator/execution/dependency/feature_binding.hh),
-which records source gather positions, canonical indices when supplied, model
-indices, and an optional projected physical map. These are coordinates for
-aligning values; the caller retains the numerical storage.
-`FeatureInput::ids` are numerical model rows; they are not canonical IDs. The
-caller prepares the binding and aligns measurements before passing tensors to
-the encoder. A source position, biological identity, model index, occurrence
-ordinal, and physical offset are different coordinates.
-
-The native C++ types keep logical structure separate from its physical
-realization:
-
-- [`structure::LogicalAxis`](../include/Cellerator/structure/identity.hh)
-  declares a semantic domain, logical order, and extent. It does not declare a
-  partition, geometry, or buffer.
-- [`structure::OccurrenceCoordinates`](../include/Cellerator/structure/coordinates.hh)
-  declares ordered identities, group offsets, an optional logical axis, and a
-  structure generation. Repeated identities are valid occurrences.
-  `structure::OccurrenceOrderToken` identifies that exact declaration, so
-  equal extents do not make distinct orders compatible.
-- [`layout::AxisBinding`](../include/Cellerator/layout/axis_binding.hh)
-  associates physical geometry and partition identities with a logical axis.
-  [`layout::OccurrenceMap`](../include/Cellerator/layout/occurrence_map.hh)
-  associates occurrence ordinals with physical buffer positions and retains
-  the order token it was built for.
-- `execution::FeatureSourceBinding` is the prepared source-to-model mapping.
-  `FeatureBinding::prepare(...)` aligns a unique feature axis;
-  `FeatureBinding::map_occurrences(...)` maps occurrences independently and
-  retains repeated identities. Neither path owns or coerces the value tensor.
-
-`FeatureBindingOptions` and `FeatureBindingDescriptor` keep `axis` (the
-`structure::LogicalAxis`) separate from `physical_axis` (the
-`layout::AxisBinding`). Native descriptor serialization keeps no-axis and
-full, nonempty physical-axis records at schema version 1. Version 2 represents
-logical-only axes and zero-extent axes; a zero-extent physical binding retains
-its geometry and partition identities. This descriptor capability does not relax
-`FeatureBinding::from_ids`' requirement for at least one canonical identity.
-The current Python `FeatureBinding.from_manifest` reader accepts version 1 and
-explicitly rejects native version 2; the C++ namespace split does not add a
-Python axis or layout API.
-
-For example, an ordered source `("gene-B", "gene-A", "gene-B")` can map to
-model indices `(11, 7, 11)` while an `OccurrenceMap` maps its occurrence
-ordinals `(0, 1, 2)` to physical buffer positions `(2, 0, 1)`. Reordering the
-buffer changes that physical map, not the logical identities or model mapping.
-
-```cpp
-#include <Cellerator/biology/feature_binding.hh>
-#include <Cellerator/layout/occurrence_map.hh>
-#include <Cellerator/structure/coordinates.hh>
-
-#include <cassert>
-#include <cstdint>
-#include <string>
-#include <vector>
-
-int main() {
-    using Identity = std::string;
-    const cellerator::structure::LogicalAxis source_axis{
-        cellerator::structure::domain_id{1, 0},
-        cellerator::structure::order_id{2, 0}, 3};
-    const auto source =
-        cellerator::structure::OccurrenceCoordinates<Identity>::from_ids(
-            std::vector<Identity>{"gene-B", "gene-A", "gene-B"},
-            std::vector<std::int64_t>{0, 3}, source_axis);
-    const cellerator::layout::AxisBinding physical_axis{
-        source_axis, cellerator::structure::geometry_id{3, 0},
-        cellerator::structure::partition_id{4, 0}};
-    const auto physical = cellerator::layout::OccurrenceMap::from_positions(
-        source.order_token(), std::vector<std::int64_t>{2, 0, 1}, physical_axis);
-    const auto genes = cellerator::biology::FeatureBinding<Identity>::from_ids(
-        std::vector<Identity>{"gene-A", "gene-B"},
-        std::vector<std::int64_t>{7, 11});
-    const auto prepared = genes.map_occurrences(source, &physical);
-    assert((prepared.source_positions() == std::vector<std::int64_t>{0, 1, 2}));
-    assert((prepared.model_indices() == std::vector<std::int64_t>{11, 7, 11}));
-    assert((prepared.physical_positions() == std::vector<std::int64_t>{2, 0, 1}));
-}
-```
-
-`nn::FeatureEncoder` combines model-row embeddings with optional values,
-observation status, and aligned attributes. Its `FeatureInput` explicitly
-contains `ids`, optional `values`, optional Boolean `observed`, and optional
-`attributes`. It does not infer aliases, normalize measurements, rank features,
-or assign biological meaning to integer rows.
-
-For ordered or repeated participants, use `structure::OccurrenceCoordinates`
-and pass any physical placement separately through `layout::OccurrenceMap`.
-
-[`PreparedRelation`](../components/nn/include/Cellerator/nn/relations.hh) binds CSR support
-to source and target occurrence-order tokens, group declarations, structural
-generation, and an explicit device.
-CSR rows address target occurrence ordinals and columns address source
-occurrence ordinals. Optional layout bindings preserve the physical
-realization separately.
-Preparation owns copies of host structure and can explicitly realize it on a
-device with `.to(device)`; duplicate edges and empty neighborhoods are
-retained. `.causal()` constructs a prefix-only relation while preserving its
-declared endpoints. A change to endpoint order, topology, grouping, generation,
-or device requires a compatible prepared relation; changes to feature values
-alone do not redefine that structure.
-
-## Compose interactions, readouts, and learning questions
-
-[`attention.hh`](../components/nn/include/Cellerator/nn/attention.hh) defines
-`nn::RelationAttention`, which supports dense grouped layouts and prepared
-relations. The default `AttentionKernel::aten` implementation is differentiable
-ATen; `AttentionKernel::cellerator_csr` opts into the staged CSR CUDA kernel
-described under [backend limits](#native-operations-and-limits).
-`nn::InteractionPrograms` adds learned queries over features and can use a
-caller-prepared overlapping relation. Construct an `nn::PreparedRelationPair`
-from the forward relation on the execution device, with features as sources
-and programs as targets. Pass its address in `ProgramCall::relation` and reuse
-the pair across calls with the same topology. Keep the pair alive until
-asynchronous work that uses it completes. Pair construction prepares the
-reverse relation. One-way attention accepts a `PreparedRelation`.
-[`programs.hh`](../components/nn/include/Cellerator/nn/programs.hh) defines this composition
-and `nn::GatedInteractor`, which supplies a separate composition for
-independently gated participant occurrences. These components compute the
-relationships the caller declares; they do not infer a hard regulatory
-topology or establish causal interpretation.
-
-Readouts are also concrete values. `nn::readout(decoder, selector, binding)`
-combines a decoder with a selector for the model result and a target binding.
-The selector can be a member pointer, as in the example below.
-[`query.hh`](../components/nn/include/Cellerator/nn/query.hh) provides the typed request
-composer. A `query` request supplies prepared target identities and
-`nn::ObservationCoordinates`; `nn::predict` invokes the base model once and
-evaluates the requested readouts against that same result:
-
-```cpp
+auto result = model(batch, nn::Run{training});
 auto view = nn::readout(model.atac_readout,
-                        &ex::ExpressionResult::pooled,
-                        model.atac_binding);
-auto targets = model.atac_binding.prepare(
-    model.atac_binding.canonical_ids());
-auto request = nn::query(view, targets, coordinates);
+                        &ex::ExpressionResult::pooled, model.atac_binding);
+auto request = nn::query(view, prepared_targets, coordinates);
 auto prediction = nn::predict(model, batch, nn::Run{training}, request);
 ```
 
-For repeated queries on a device, `nn::prepare_targets(binding, requested_ids,
-device)` creates `PreparedTargets` with reusable model-index and output-column
-tensors. A plain `binding.prepare(...)` is a host alignment; the direct
-`FeatureReadout` overload materializes its index tensor during each call.
-Calling a `Readout` directly returns the decoder's value type. The optional
-`Prediction` wrapper is added at the query boundary by `nn::predict`.
+These calls illustrate two separate entry points. Use the direct call when
+consuming its typed result. Use `nn::predict` for a batch of labeled requests
+that share a single base evaluation. The model's inputs, components and results
+are its own types. `nn::Run{true}` selects behavior such as dropout, while
+gradient recording follows ATen's autograd settings.
+[Reference callable](../components/nn/examples/reference_models.hh) ·
+[Query implementation](../components/nn/include/Cellerator/nn/query.hh)
 
-[`readouts.hh`](../components/nn/include/Cellerator/nn/readouts.hh) implements
-`FeatureReadout`, a query-capable head that selects the requested target
-embedding rows and computes those outputs. A conventional full-output head can
-instead compute all outputs and gather requested columns afterward. The
-returned `Prediction<Values, Payload>` keeps the head's value type and adds
-optional feature and observation coordinates; ordinary model calls remain free
-to return custom types.
+## Make parameter ownership explicit
 
-`nn::conditioned(model, input, conditioner, condition)` makes numerical
-conditioning an explicit call: the conditioner receives the input and
-condition and produces the actual input passed to the model. Descriptive
-observation coordinates only label predictions; they are not silently used as
-conditioning. For tensor-valued predictions,
-`align_prediction_targets` aligns target feature IDs and sample/window groups,
-and `categorical_target_columns` maps event labels to prediction class columns.
-[`supervision.hh`](../components/nn/include/Cellerator/nn/supervision.hh) provides these
-alignment helpers. `reduce_prediction_loss` requires a declared
-`SupervisionUnit::observation` or `SupervisionUnit::cell`. Observation
-reduction weights valid scalar loss terms equally; cell reduction pools valid
-terms within each physical cell and then weights valid cells equally, requiring
-physical cell IDs separately from sample/window IDs. These helpers align or
-reduce a caller-defined objective rather than choosing one for every model.
+The model keeps one `nn::Parameters` owner and uses numeric
+`nn::ParameterGroup` allocations for the base and ATAC head. A tied slot
+resolves to the same tensor leaf. `parameters.torch_parameters()` returns
+each distinct owner leaf once, including frozen leaves. A group's equivalent
+method selects that group's unique leaves. Adopting a tensor preserves its
+storage, placement and dtype. Convert or detach it explicitly before adoption
+if needed.
 
-The [training example](../components/nn/examples/train.cc) shows ordinary optimizer
-loops for masked expression prediction, next-event prediction, and auxiliary
-ATAC readouts with either a frozen or jointly trained base. Its fixtures are
-synthetic examples of API composition, not biological validation or a
-prescribed model architecture.
+The example creates an ordinary Torch optimizer from the explicit leaves.
+Each update clears the selected gradients, evaluates the caller's objective,
+runs backward, then steps the optimizer. Freeze the base group with
+`set_trainable(false)` for head-only training. For a tied leaf, trainability
+changes affect every group that uses that leaf. Group checkpoint overloads
+operate on local slot IDs and preserve shared leaves. Store biological
+declarations beside numerical weights so changed feature maps can be detected
+at load time.
+[Parameter groups](../components/nn/include/Cellerator/nn/parameters.hh) ·
+[Checkpoints](../components/nn/include/Cellerator/nn/checkpoint.hh) ·
+[Biological manifests](../components/nn/include/Cellerator/nn/manifest.hh)
+
+Functional versions of linear layers, encoders and attention accept tensors
+supplied by the caller. Retain borrowed tensors and any owners needed by
+forward and backward. Model-specific code can pass data views through these
+layers and determine storage at the numerical boundary.
+[Linear layers](../components/nn/include/Cellerator/nn/layers.hh) ·
+[Features](../components/nn/include/Cellerator/nn/features.hh) ·
+[Attention](../components/nn/include/Cellerator/nn/attention.hh)
+
+## Bind biological identities at the boundary
+
+A canonical feature identity answers which gene or peak an observation names.
+The model row selects learned parameters. A source column selects a value in
+the caller's measurement order. The `biology::FeatureBinding` aligns these
+coordinates and produces an `execution::FeatureSourceBinding`. Its
+`prepare` path aligns unique feature axes. Its `map_occurrences` path keeps
+the repeated occurrences of a history or relation distinct.
+[Biological binding](../include/Cellerator/biology/feature_binding.hh) ·
+[Prepared source mapping](../include/Cellerator/execution/preparation/dependency/feature_binding.hh)
+
+For example, a source occurrence order `(B, A, B)` may map to model rows
+`(11, 7, 11)`. An `OccurrenceMap` can then map occurrence ordinals
+`(0, 1, 2)` into physical buffer slots `(2, 0, 1)`. The two B occurrences
+share parameters but retain distinct positions and contribute independently
+to the computation. Keeping one map for each coordinate system allows a new
+physical ordering without modifying the model vocabulary.
+
+- `structure::LogicalAxis` declares domain, order and extent.
+- `structure::OccurrenceCoordinates` declares ordered identities and group
+  offsets. Its order token associates a relation with that declaration.
+- `layout::AxisBinding` associates physical geometry and partition identity
+  with an axis. `layout::OccurrenceMap` maps positions in the declared
+  occurrence order to physical buffer slots.
+
+`FeatureInput::ids` addresses model rows. Pass the separately aligned values,
+Boolean `observed` field and any attributes alongside those rows. A measured
+zero can affect the encoder while a withheld value is masked. Choose aliases,
+normalization and data eligibility before calling this operator.
+
+Native feature descriptors distinguish the logical axis from its physical
+binding. Native version 2 covers logical-only and zero-extent axis
+descriptors. The current Python manifest reader accepts version 1.
+[Coordinates](../include/Cellerator/structure/coordinates.hh) ·
+[Occurrence maps](../include/Cellerator/layout/occurrence_map.hh) ·
+[Layout and execution](layout_execution.qmd)
+
+## Compose interactions, readouts, and learning questions
+
+`nn::RelationAttention` supports dense groups or a `PreparedRelation`.
+The relation owns the declared CSR structure, where rows are target
+occurrences and columns are source occurrences. Empty neighborhoods and
+duplicate edges survive preparation. `.causal()` prepares prefix support
+by occurrence order. Changes in structure, declared order, groups or
+device require a compatible prepared structure. Parameter and feature-value
+changes can reuse it. For `nn::InteractionPrograms`, prepare both directions
+of a feature-to-program relation with `PreparedRelationPair` when using
+supplied support. Keep the relation alive until its numerical use finishes.
+[Relation contracts](../components/nn/include/Cellerator/nn/relations.hh) ·
+[Programs and gated interactors](../components/nn/include/Cellerator/nn/programs.hh)
+
+The expression readout above can use `nn::prepare_targets` to prepare target
+IDs and device indices for repeated calls. A query-capable head computes only
+its requested targets. A conventional head can instead compute its full output
+and gather the requested columns. A queried prediction keeps its typed values
+and labels them with target and observation coordinates. Numerical conditioning
+uses `nn::conditioned(model, input, conditioner, condition)`, which applies a
+conditioner to the base input explicitly.
+
+A batch of queries shares a retained frame for owned temporaries and borrowed
+gathers from the model, selector and head. Keep lvalue dependencies alive
+while the prediction uses them. Rvalue requests are retained, including the
+values they own. References inside those requests still borrow the caller's
+lvalues. Rvalue conditioned calls have a separate retained owner for
+conditioner-produced views. Direct model and decoder calls let the caller
+manage their lifetimes directly.
+[Typed queries and lifetime](../components/nn/include/Cellerator/nn/query.hh) ·
+[Feature readout](../components/nn/include/Cellerator/nn/readouts.hh)
+
+Align supervision by feature and observation coordinates before loss.
+Observation reduction weights each valid scalar term equally. Cell reduction
+pools terms per physical cell before weighting cells equally, so it needs both
+window and cell identities. For categorical events, map labels to class
+columns explicitly. The next-event fixture keeps repeated occurrences and
+empty histories, builds a start representation and scores only actual
+next-event targets. These reference losses and their synthetic supervision
+exercise the model and derivative contracts.
+[Supervision helpers](../components/nn/include/Cellerator/nn/supervision.hh) ·
+[Reference training](../components/nn/examples/train.cc)
 
 ## Native operations and limits
 
-The focused numerical adapters declared in
-[`ops.hh`](../components/nn/include/Cellerator/nn/ops.hh) retain narrow contracts:
+The optional first-order adapters compose with ordinary ATen parameters and
+optimizers. Their numerical owners define the forward/VJP pair.
 
-- `product2_cpu` is CPU FP32 over a one-dimensional input, coefficients, and
-  int64 index arrays; it supplies first-order gradients only.
-- `grouped_linear_cuda` takes CUDA FP16 or FP32 input and expert weights plus
-  host row offsets; empty expert segments are supported and autograd is
-  first-order only.
-- Staged CSR scaled-dot-product attention is an explicit CUDA path with matching
-  FP16/FP32 payloads, FP32 accumulation, and first-order gradients. It currently
-  requires zero dropout. The default attention kernel remains ATen.
+| Adapter | Inputs and numerical contract |
+|---|---|
+| `product2_cpu` | CPU FP32 input and coefficients plus int64 indices. |
+| `grouped_linear_cuda` | CUDA rows `[N,I]`, weights `[E,O,I]` and host segment offsets. Supports empty expert segments. CUDA FP16 or FP32 with FP32 accumulation. |
+| `csr_scaled_dot_product_attention_cuda` | Explicit CSR over query/source occurrences. Matching CUDA FP16 or FP32 payloads, FP32 accumulation and zero dropout. Empty neighborhoods contribute zero and duplicate edges retain multiplicity. The ordinary attention default is ATen. |
 
-These adapter contracts do not limit ordinary ATen compositions to the same
-shapes or derivative behavior. Source availability and a successful host build
-do not establish GPU qualification, performance improvement, or biological
-validity. The [adapter record](../planning/native-nn-foundation-2026-10-31/derivatives/REPORT.md)
-and [composition record](../planning/native-nn-foundation-2026-10-31/derivatives/COMPOSITION_REPORT.md)
-contain bounded V100 correctness/memcheck results for captured executables.
-Later host-only changes are recorded separately; this page makes no performance
-or biological claim.
+The adapters keep original tensors for autograd version checks. They keep
+each invocation's native executor and workspaces through backward and queued
+stream use. Use the guarded current stream and keep external allocations alive
+until completion. The checked Torch native and `cudaMallocAsync` allocator
+paths record stream use or retain external owners through completion events.
+The prepared CSR route reuses validated immutable structure. The current
+guarantee is first-order autograd on the stated paths. Historical CUDA reports
+give the tested V100 configurations and source revisions.
+[Adapter declarations](../components/nn/include/Cellerator/nn/ops.hh) ·
+[CUDA ownership implementation](../components/nn/src/ops_cuda.cc) ·
+[Numerical and memory checks](../planning/native-nn-foundation-2026-10-31/derivatives/REPORT.md) ·
+[Composition checks](../planning/native-nn-foundation-2026-10-31/derivatives/COMPOSITION_REPORT.md)
+
+The independently linkable native CUDA joint-product component has its own
+conditional law, precision and tape contracts. The optional ATen adapter uses
+that component for a locally differentiable operation.
+[Factorized joint interactions](factorized_interactions.qmd)
 
 ## Headers, CMake, and named modules
 
-The canonical header entry point is
-[`<Cellerator/nn.hh>`](../components/nn/include/Cellerator/nn.hh), with focused declarations
-under [`components/nn/include/Cellerator/nn`](https://github.com/tumlinso/Cellerator/tree/main/components/nn/include/Cellerator/nn).
-Biological identity resolution remains under `biology`; logical identities and
-occurrences live under `structure`, physical bindings under `layout`, and
-prepared source mappings under `execution`. The optional C++20
-`Cellerator::nn` target is independent of Python bindings but depends on
-LibTorch and the native Product2 target. A host configure can enable the
-component and reference executable:
-
-```sh
-cmake -S . -B /tmp/cellerator-native-nn -G Ninja \
-  -DCELLERATOR_BUILD_CCELL=OFF \
-  -DCMAKE_CXX_COMPILER=clang++-18 \
-  -DCMAKE_CXX_COMPILER_CLANG_SCAN_DEPS=clang-scan-deps-18 \
-  -DTorch_DIR=/path/to/libtorch/share/cmake/Torch \
-  -DCELLERATOR_ENABLE_CUDA=OFF \
-  -DCELLERATOR_BUILD_CCELL=OFF \
-  -DCELLERATOR_ENABLE_NN=ON \
-  -DCELLERATOR_ENABLE_MODULES=ON \
-  -DCELLERATOR_ENABLE_NN_CUDA=OFF \
-  -DCELLERATOR_ENABLE_PYTHON=OFF \
-  -DCELLERATOR_ENABLE_TORCH=OFF \
-  -DCELLERATOR_BUILD_PRODUCT2=ON \
-  -DCELLERATOR_BUILD_NN_TRAIN=ON
-cmake --build /tmp/cellerator-native-nn \
-  --target cellerator_nn native_nn_train
-/tmp/cellerator-native-nn/native_nn_train
+```cmake
+find_package(Cellerator CONFIG REQUIRED COMPONENTS nn)
+target_link_libraries(my_target PRIVATE Cellerator::nn)
 ```
 
-LibTorch is located with `Torch_DIR`; no AnnData or AnnData++ install
-prefix is required. The required CMake, Ninja, Clang and scanner versions are
-documented in the [developer reference](developer_reference.qmd#mandatory-native-toolchain).
-The [standalone build and installed-consumer route](../planning/native-nn-foundation-2026-10-31/build/README.md)
-records the environment-specific CMake invocation. Enabling the CUDA adapters
-is separate and also requires Cellerator framework CUDA, a loaded CUDA
-toolchain, and CUDA-enabled Torch.
+Use `<Cellerator/nn.hh>` with C++20 and LibTorch. For source builds, enable
+`CELLERATOR_ENABLE_NN` and the native Product2 target. To build the synthetic
+`native_nn_train` executable, enable `CELLERATOR_BUILD_NN_TRAIN`. The CUDA
+adapters additionally require `CELLERATOR_ENABLE_NN_CUDA`, framework CUDA
+and a compatible LibTorch CUDA build.
 
-Request the installed `nn` component and link `Cellerator::nn` for both
-`#include <Cellerator/nn.hh>` and `import cellerator.nn;`. To import, use a
-package built with `CELLERATOR_ENABLE_MODULES=ON`, set
-`CMAKE_CXX_EXTENSIONS OFF` before creating importer targets, and enable
-`CXX_SCAN_FOR_MODULES` on those targets. CUDA translation units use the public
-headers. The module re-exports their declarations.
-
-For Python-facing behavior and its distinct implementation boundary, see the
-[Python NN foundation guide](nn_foundation.qmd). The shared goals and remaining
-modeling questions are recorded in the
-[architecture](architecture.qmd#modeling-and-neural-network-backbone); the
-code links above define the native interfaces described on this page.
+A package built with `CELLERATOR_ENABLE_MODULES=ON` also supports
+`import cellerator.nn;` for host consumers. Set `CMAKE_CXX_EXTENSIONS OFF`
+before creating the importer and enable its `CXX_SCAN_FOR_MODULES`. CUDA
+translation units use public headers.
+[Public header](../components/nn/include/Cellerator/nn.hh) ·
+[Build owner](../components/nn/CMakeLists.txt) ·
+[Standalone build and installed consumer](../planning/native-nn-foundation-2026-10-31/build/README.md) ·
+[Python authoring](nn_foundation.qmd)

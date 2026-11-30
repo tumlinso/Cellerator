@@ -2,35 +2,40 @@
 title: "Cellerator"
 ---
 
-Cellerator is a general computational framework for biological modeling,
-especially cellular dynamics. It provides its own modeling interfaces,
-structured state and interaction machinery, numerical operations, and
-specialized native computation. Biology can guide the algorithms, layouts, and
-kernels. PyTorch is optional for neural modules, autograd, and ecosystem
-composition; the framework is not limited to Torch or dense tensors.
+Two cells can use the same learned parameters and still respond differently to
+the same input. Their measurements, histories or regulatory states may differ.
+If a change can affect only certain interactions, a model can use that
+information to decide which participants to read, which calculations to run
+and, in some cases, which data to move between devices.
 
-Cellerator enables scientific models without choosing each consumer's
-biological assumptions. AnnData, Scanpy, and RAPIDS-singlecell remain valuable
-upstream tools for established data preparation and analysis.
-
-The library is early and not near complete. The dated
-[implementation record](current_implementation.qmd) explains current
-capabilities and evidence; the [architecture](architecture.qmd) describes
-ownership boundaries and target organization.
+Cellerator provides reusable ways to express biological identities, relationships
+and learning objectives alongside ordinary neural computation. It connects
+those declarations to numerical operations, derivatives and execution. Models
+can use dense layers, attention, prepared sparse relations, state transitions
+or combinations of them. Native C++ supports model authoring and execution.
+Optional PyTorch integration supplies familiar layers, autograd and optimizers.
 
 ## Begin here
 
-1. [Biological framework](biological_framework.qmd) introduces state,
-   dynamics, context, observations, events, and interactions.
-2. [Getting started](getting_started.qmd) installs and exercises a current
-   host operation.
-3. [Model building](model_building.qmd) describes composition and scientific
-   ownership.
-4. [Operations](operations.qmd) describes current operation families.
-5. [Layout and execution](layout_execution.qmd) explains identity, support,
-   routing, gates, preparation, and runtime boundaries.
-6. [Developer reference](developer_reference.qmd) and [source routing](development/routing.md)
-   direct contributors to current source owners.
+1. Build and check a host operation. [Getting started](getting_started.qmd)
+2. Read the design definition of admissible dependencies and the conditions
+   that govern them. [Cellular geometry](cellular_geometry.qmd)
+3. Follow one regulatory event through a joint interaction and its first
+   derivatives. For a static modeling example, predict labeled ATAC peaks from
+   RNA. [Modeling chapter](biological_framework.qmd)
+4. Work through a shared relation and a pair of responses that its
+   parameterization cannot represent. [One shared relation across cells](learning/bio-design.md)
+5. Follow a logical occurrence through packing, execution and gradient recovery.
+   [Layout and execution](layout_execution.qmd)
+6. Choose a representation, objective and numerical backend for another model.
+   Compare candidates over the workloads and reuse intervals that matter.
+   [Architecture](architecture.qmd) · [Performance and validation](performance_validation.qmd)
 
-Subsystem contracts, experimental research, and historical source-bound
-records remain available in [experiments and history](experiments_and_history.qmd).
+## Find a reference
+
+| Need | Where to look |
+|---|---|
+| Numerical operations, derivatives, and backend contracts | [Operations](operations.qmd) |
+| Build, model authoring, package use, and source ownership | [Developer reference](developer_reference.qmd) |
+| Current package scope and qualification | [Implementation record](current_implementation.qmd) |
+| Research, measured examples, and older source records | [Experiments and history](experiments_and_history.qmd) |

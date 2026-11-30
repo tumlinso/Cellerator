@@ -2,385 +2,326 @@
 title: "Biological neural-network foundation"
 ---
 
-Cellerator's neural components connect biological information, learned
-relationships, histories, and requested observations to ordinary trainable
-compositions. They implement part of the
-[modeling backbone](architecture.qmd#modeling-and-neural-network-backbone);
-they do not require one cellular representation or an explicit transition rule.
-PyTorch supplies conventional layers, autograd, losses, and optimizers. Native
-operations remain independent numerical components with focused adapters.
-
-This guide describes the Python-facing NN foundation. The complementary
-[native C++ guide](native_nn.qmd) documents ordinary typed model/result classes,
-explicit parameter ownership, prepared queries and native training. Both serve
-[first-class model authoring and training in C++ and Python](architecture.qmd#cpp-and-python-modeling),
-with an idiomatic C++ library API designed directly for native model authoring,
-rather than translated Python bindings or a LibTorch frontend wrapper. Existing
-C++ operations and classes have their own qualification boundaries, not a
-blanket claim of parity across every model family or backend.
+The optional Python NN components use ordinary Torch layers, optimizers and
+autograd. They add biological input bindings, prepared relations and labeled
+readouts. Use the example below to follow RNA features from measured columns
+to an accessibility prediction and an aligned loss. Native C++ models have a
+separate typed authoring route.
+[Native C++ guide](native_nn.qmd) ·
+[Modeling and neural-network backbone](architecture.qmd#modeling-and-neural-network-backbone)
 
 ## Cells and shared learned programs
 
-`Cell(data=None, *, id=None)` is a lightweight identity and information handle.
-Its data may be measurements, a history, a structured representation, or an
-external reference. A generic cell requires no clock, mutable state vector, or
-neural model superclass. Importing it does not import Torch.
-
-```python
-from cellerator import Cell
-
-cell = Cell({"rna": [1.0, 2.0]}, id="cell-1")
-bound = cell.bind(lambda information: sum(information["rna"]))
-assert bound.predict() == 3.0
-```
-
-Binding retains the shared program and information source rather than copying
-parameters. Models can also consume batches directly. Batch execution does not
-require creating and iterating over a Python cell for every row.
-
-Explicit transitions use `DynamicalCell` and `DynamicalModel`. Their state,
-time, observations, and advancement retain the earlier dynamics contracts.
-`DynamicalCell` is a specialized `Cell`, and its generic data access follows
-current state, including external state references through
-`DynamicalCell.from_reference(...)`. Ordinary learned programs need no universal
-model base class. Use `Cell(data)` for generic information handles and
-`DynamicalCell(model, state, ...)` for explicit transitions.
+A Python `Cell(data, id=...)` can refer to measurements, ordered history, a
+structured representation or an external data reference. `cell.bind(model)`
+keeps the information and shared program together. Many cells can use the same
+parameters. A static model can consume batches directly. `DynamicalModel` and
+`DynamicalCell` are the explicit transition interfaces for state, time and
+observations. `DynamicalCell.from_reference(...)` can bind externally owned
+state. The generic cell interface is available without Torch.
+[Cell and model implementation](../python/cellerator/modeling/core.py)
 
 ## Biological features and interactions
 
-The lazy `cellerator.nn` interface exposes `FeatureEncoder`, `RelationAttention`,
-`PreparedRelation`, `InteractionPrograms`, `FeatureReadout`, `ModelWithViews`,
-and grouped-linear composition, alongside existing neural adapters.
-`cellerator.torch.nn` retains the same relevant exports.
-Conventional Torch modules compose directly with these components.
-
-`FeatureEncoder` and `RelationAttention` accept `implementation="auto"`,
-`"reference"`, or `"native"`. The optional `_nn_native` extension borrows the
-existing registered tensors and runs shared C++ computations without another
-parameter owner. The reference route remains available. Automatic selection
-preserves customized child modules and their hooks rather than bypassing their
-computation; explicit native feature encoding requires standard unhooked
-children. Tensor gradients and hooks use ordinary autograd.
-
-Attention's separate `kernel="cellerator_csr"` selects the optional staged
-CUDA kernel for a `PreparedRelation`, with no active dropout and first-order
-derivatives only. `relation.causal()` explicitly prepares causal support before
-selecting that kernel. The default `kernel="aten"` retains the ordinary
-differentiable route. Prepared buffers have host version guards, including when
-constructed under inference mode; changes require preparation of a new relation.
-
-`FeatureEncoder(vocabulary_size, width, value_size=1, attribute_size=None)`
-combines registered integer feature IDs with optional values, observation
-status, and aligned attributes. Pass `value_size=None` for identity/attribute
-inputs without measurements. Hidden values are removed before projection;
-measured zero remains distinct from unobserved information. The encoder does
-not normalize measurements, rank genes, infer aliases, or declare their
-biological meaning.
-
-Callers choose vocabulary mappings and align feature IDs, measurements, masks,
-and attributes explicitly. Feature identity, vocabulary index, event occurrence,
-and physical position are distinct. No new global registry or mandatory
-biological tensor container is introduced.
-
 ### Bind identities at the data boundary
 
-`FeatureBinding` is an immutable, model-local declaration. Construct it from an
-existing `GeneVocabulary` with `FeatureBinding.from_gene_vocabulary(vocabulary)`
-or supply ordered identities and actual model indices for genes, peaks, or other
-participants. A vocabulary's canonical gene index, token/embedding ID, unique
-feature position, and event occurrence position remain distinct.
+The input below arrives in column order B, A. The model uses numerical rows
+2 for A and 7 for B. The first cell has an observed zero for B and a withheld
+value for A. The encoder sees B's observation status and masks A's stored value
+before projection. Preserve the same alignment for values and masks.
 
 ```python
-from cellerator import FeatureBinding
+import torch
+from torch import nn
+from cellerator import FeatureBinding, PredictionQuery
+from cellerator.nn import (
+    FeatureEncoder, FeatureReadout, ModelWithViews,
+    align_prediction_targets, reduce_prediction_loss,
+)
 
 genes = FeatureBinding.from_ids(
     ("gene-A", "gene-B"), (2, 7), domain="gene", model_capacity=8,
-    metadata={"reference": "caller-declared-reference"},
 )
-alignment = genes.prepare(("gene-B", "gene-A"), genes.identities)
-# Select columns without changing the storage family; SciPy inputs stay sparse.
-aligned_values = alignment.gather(source_values, axis=-1)
-```
-
-Gene bindings reuse the native vocabulary's canonical IDs, aliases, token IDs,
-unknown policy, and reference metadata. No global registry is added. An optional
-existing `Axis` records domain/order identity and must have the declared extent.
-Unknown or ambiguous identities fail according to the declared policy;
-same-shaped incompatible declarations are not interchangeable.
-
-`binding.prepare(...)` prepares a unique feature-axis alignment.
-`binding.map_occurrences(...)` separately maps ordered histories and preserves
-repeated genes. `FeatureEncoder(..., binding=genes).encode_bound(...)` accepts
-named occurrences or a reusable `PreparedAlignment`; raw integer `forward`
-calls keep their earlier behavior. CCell owns AnnData selection and alignment;
-callers pass prepared values and identities into these Cellerator APIs. There is
-no Cellerator `AnnDataView` or `from_adata_bound(...)` adapter. Metadata does
-not automatically follow arbitrary neural transformations.
-
-Those are Python facade types with their existing Python meanings. In native
-C++, biological identity resolution remains in `biology::FeatureBinding`,
-ordered identities in `structure::OccurrenceCoordinates`, physical positions
-in `layout::OccurrenceMap`, and the prepared model mapping in
-`execution::FeatureSourceBinding`; see the [native guide](native_nn.qmd#bind-biological-identities-at-the-boundary).
-The Python `Axis` and `PreparedAlignment` APIs remain unchanged and are not
-aliases for those C++ types. Python's manifest reader continues to accept
-schema version 1 and explicitly rejects native version 2.
-
-`RelationAttention(width, heads=1, dropout=0.0)` supplies a concrete attention
-family. It supports ordinary dense source/target tensors and packed occurrences
-with optional group offsets and CSR support. Supplied relations select eligible
-source occurrences; attention learns weights among them. This does not infer
-hard regulatory memberships or establish causal interactions.
-
-- Dense attention stays within each batch group.
-- Packed groups can represent cells, windows, or other computational contexts.
-  Declared group boundaries are validated; distinct windows of one cell may
-  still be different groups.
-- Explicit population coupling can use a caller-defined larger group and CSR
-  relations. Computational grouping is not a biological independence claim.
-- Repeated occurrences and duplicate relation entries retain multiplicity.
-- Causal self-attention uses occurrence order, not an inferred biological clock.
-- Empty neighborhoods contribute zero; residual updates are separate modules.
-
-Context can condition features through ordinary learned modules before
-interaction. Aggregation defines output participants explicitly; arbitrary
-neural transformations are not assumed to preserve biological metadata.
-
-### Prepare relational structure once
-
-`PreparedRelation.from_csr(...)` binds support to declared source and target
-occurrence orders, extents, optional axes, group offsets, structural generation,
-and device. It owns the prepared structural buffers and retains duplicate edges
-and empty neighborhoods. Use `attention(source, target, relation=prepared, ...)`
-with matching endpoint declarations. The prepared route reuses device indices
-without revalidating their contents through per-forward GPU scalar reads.
-
-Changing topology, order, grouping, generation, or device requires an explicitly
-prepared compatible structure; `.to(device)` prepares the device counterpart.
-Changing feature values, activity, or parameters does not rebuild it. Raw CSR
-attention and typed native relation APIs remain available. Preparation and
-device placement are visible costs; no speedup is implied by this interface.
-
-## Auxiliary views
-
-`ModelWithViews(base)` registers shared readouts without changing the base
-model's `forward` behavior:
-
-```python
-from torch import nn
-from cellerator.nn import ModelWithViews
-
-# The base explicitly returns {"regulatory": ...}; it may use any architecture.
-model = ModelWithViews(base)
-model.add_view("atac", nn.Linear(width, peak_count), source="regulatory")
-atac = model.predict(batch, view="atac")
-```
-
-A source can be the entire base result, an explicitly returned mapping key,
-or a callable `source(result, input)`. A trainable source transform should be
-an `nn.Module` so its parameters are registered. A readout may itself be a
-substantial learned module; no single canonical latent vector is required.
-
-Multiple requested views share one batched base invocation. Only requested
-heads run, and ordinary gradients remain connected. A cell bound to this model
-can request `cell.predict("atac")`. A frozen base and joint training are explicit
-parameter-training choices; freezing parameters does not imply detaching inputs.
-There is no hidden persistent representation cache. Reuse within a call is
-safe without introducing cross-call revision or graph-lifetime assumptions.
-
-Predicted ATAC and measured ATAC remain different information. Appropriate
-paired supervision and the selected representation's information content are
-scientific requirements of the particular readout experiment.
-
-### Labelled queries and actual conditioning
-
-`PredictionQuery` and `Prediction` are optional Torch-free boundary records.
-Queries declare a view, requested feature IDs, sample/window IDs, optional packed
-row offsets, numerical conditioning, and separate descriptive context metadata.
-Predictions borrow differentiable values and label their feature and sample
-coordinates without copying, moving, or detaching them.
-
-```python
-from cellerator import Cell, FeatureBinding, PredictionQuery
-from cellerator.nn import FeatureReadout, ModelWithViews
-
+columns = genes.prepare(("gene-B", "gene-A"), genes.identities)
 peaks = FeatureBinding.from_ids(("peak-A", "peak-B"), domain="peak")
-model = ModelWithViews(base)
+width = 8
+
+class Expression(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.encoder = FeatureEncoder(8, width, binding=genes)
+
+    def forward(self, batch):
+        values = columns.gather(batch["rna"], axis=-1)
+        observed = columns.gather(batch["observed"], axis=-1)
+        ids = columns.to_indices(device=values.device).expand_as(values)
+        return {"regulatory": self.encoder(ids, values, observed=observed)}
+
+batch = {
+    "rna": torch.tensor([[0.0, 9.0], [2.0, 1.0]]),
+    "observed": torch.tensor([[True, False], [True, True]]),
+    "sample_ids": ("cell-1", "cell-2"),
+}
+model = ModelWithViews(Expression())
 model.add_view(
     "atac", FeatureReadout(peaks, width), source="regulatory",
     output_binding=peaks, queryable=True,
 )
-request = PredictionQuery("atac", feature_ids=("peak-B",))
-prediction = Cell(history, id="cell-1").bind(model).query(request)
 ```
 
-`FeatureReadout` composes target embeddings, existing attention, and a projection.
-Query-capable heads receive prepared host model indices and compute requested
-outputs. Ordinary heads can instead declare an output binding, compute the full
-output, and gather its final feature axis afterward; that full computation still
-costs work. Operations that change participants must declare their output binding.
+`FeatureBinding` is model-local. It resolves explicit identities and
+aliases, including those in a supplied `GeneVocabulary`. `prepare` aligns a
+unique feature axis. `map_occurrences` separately maps an ordered history and
+keeps repeated identities. For instance, B, A, B can encode as 7, 2, 7 with
+three distinct event positions. `FeatureEncoder.encode_bound` also accepts
+named inputs or a prepared alignment. When a caller chooses to drop unknown
+features, use the corresponding gather for values and their aligned fields.
+The native feature binding and its logical and physical coordinate types
+are documented separately. The Python manifest reader supports version 1;
+version 2 is currently a native descriptor format.
+[Identity binding](../python/cellerator/biology.py) ·
+[Encoder](../python/cellerator/torch/features.py) ·
+[Native coordinates](native_nn.qmd#bind-biological-identities-at-the-boundary)
 
-`model.query(batch, (query_a, query_b))` shares one batched base evaluation for
-queries using the same conditioning object, including `None`. Distinct
-conditioning objects require separate evaluations. A registered
-`conditioner(batch, conditioning)` must produce the actual base input whenever
-conditioning is non-`None`; unsupported conditioning raises before execution.
-Trainable conditioners should be ordinary registered modules. Context metadata
-only labels results and never substitutes for numerical conditioning.
+### Prepare relational structure once
 
-Sample IDs label the caller-selected input/output order. Queries do not select
-or reorder input samples implicitly. Packed offsets map occurrence rows to
-sample/window identifiers. Different windows belonging to one physical cell
-need distinct observation keys or an explicit supervision row map.
+`RelationAttention` can use dense groups or an explicit CSR relation whose
+rows name target occurrences and columns name source occurrences.
+`PreparedRelation.from_csr` keeps the endpoint orders, extents, optional
+axes, groups and structural generation with the prepared device indices.
+Repeated entries retain multiplicity. Empty neighborhoods contribute zero.
+A causal relation uses the declared occurrence order. Biological time and
+the source of a history are application inputs. Groups can be cells, windows
+or explicitly coupled groups.
+
+Use a compatible prepared relation while structure, order and device hold.
+Refresh it on a topology or ordering change and use `.to(device)` to
+prepare another device copy. Ordinary value or parameter updates can reuse
+it. Reuse avoids per-forward GPU validation of index contents, while version
+guards catch mutation of the prepared tensors.
+[Relation types](../python/cellerator/torch/relations.py) ·
+[Relation attention](../python/cellerator/torch/relation_attention.py)
+
+## Auxiliary views
+
+`ModelWithViews` registers ordinary `nn.Module` readouts. Its base forward
+still returns the base result. A head can use that entire result, a named
+field such as `regulatory`, or a source callable. Register a trainable source
+as an `nn.Module`. Batched queries run only the requested heads and share a
+base execution for requests with the same conditioning object.
+
+### Labelled queries and actual conditioning
+
+Use `PredictionQuery` to label requested output features and samples. The
+result holds differentiable values and their declared coordinates. The
+`FeatureReadout` computes the requested target rows. A full-output head can
+instead gather after its full computation.
+
+```python
+request = PredictionQuery(
+    "atac", feature_ids=("peak-B",), sample_ids=("cell-1", "cell-2"),
+)
+prediction = model.query(batch, request)
+assert prediction.feature_ids == ("peak-B",)
+assert prediction.sample_ids == ("cell-1", "cell-2")
+assert prediction.values.shape == (2, 1)
+```
+
+Query sample IDs label the input batch in its existing order. Select or
+reorder the input explicitly. Packed row offsets declare which occurrences
+belong to each sample or window. A query with numerical conditioning invokes
+a registered `conditioner(batch, conditioning)` to construct the actual
+base input. An unsupported condition fails before execution. Context
+metadata only labels the result. Separate conditioning objects require
+separate base evaluations.
+[Query coordinates](../python/cellerator/biology.py) ·
+[Conditioning and views](../python/cellerator/torch/views.py) ·
+[Target readout](../python/cellerator/torch/readouts.py)
 
 ### Supervision and saved biological meaning
 
-Use `align_prediction_targets(...)` with a prepared feature mapping and explicit
-sample/window coordinates before ordinary unreduced Torch losses.
-`categorical_target_columns(prediction, event_labels)` maps biological or token
-labels to columns of `Prediction.feature_ids`; noncontiguous token IDs are not
-class-column offsets.
+The measured targets below arrive with cells in reverse order and both peaks
+present. Prepare the requested feature subset and align rows before the loss.
+A model's predicted accessibility can support a scientific claim only under
+the observation and evaluation design appropriate to that claim.
 
-`reduce_prediction_loss(losses, unit=...)` requires an explicit reduction unit.
-`"observation"` weights valid scalar loss terms equally. `"cell"` pools valid
-terms across all windows belonging to each declared physical cell, then weights
-cells equally; supply separate observation/window `sample_ids` and physical
-`cell_ids`. Missing measurements use an explicit validity mask. Empty supervision
-returns a differentiable zero and zero valid count; examples skip the optimizer
-when all objectives are empty. The helpers add no trainer or automatic objective.
+```python
+target_columns = peaks.prepare(("peak-A", "peak-B"), prediction.feature_ids)
+measurements = torch.tensor([[0.0, 1.0], [1.0, 0.0]])
+logits, observed_targets = align_prediction_targets(
+    prediction, measurements, target_columns,
+    target_sample_ids=("cell-2", "cell-1"),
+)
+terms = nn.functional.binary_cross_entropy_with_logits(
+    logits, observed_targets, reduction="none",
+)
+loss, observed_count = reduce_prediction_loss(terms, unit="observation")
+loss.backward()
+```
 
-`biological_manifest(...)`, `save_biological_manifest(...)`,
-`load_biological_manifest(...)`, and `validate_biological_manifest(...)` record and
-check explicit versioned JSON declarations beside ordinary weights. They include
-feature/token mappings, reference metadata, declared relation endpoints and
-grouping, output bindings, view names, and supplied selector identifiers.
-External prepared relations are passed explicitly with `relations={...}`.
-Validate compatibility **before** calling the existing weight loader. Optional
-weight-file pairing records its filename and SHA-256; the manifest does not load
-weights, instantiate a model, or execute selectors. A selector identifier records
-a declaration, not proof that reconstructed code is equivalent.
+Pass an explicit Boolean validity mask when targets are missing. An
+observation reduction weights valid scalar terms equally. A cell reduction
+pools terms across windows of each physical cell before weighting valid cells
+equally. It needs physical `cell_ids` in addition to observation coordinates.
+Empty supervision produces a differentiable zero and zero valid count. A
+caller can skip the optimizer update for an empty objective. For next-event
+losses, `categorical_target_columns` resolves biological or token class labels
+against the prediction columns.
+[Supervision contract](../python/cellerator/torch/supervision.py)
 
-No dictionary-valued `get_extra_state()` entries are added. Ordinary Torch
-state dictionaries and specialized native-owner checkpoint functions retain their
-contracts. Histories, conditioning values, and latent activations are not saved
-by default. Custom identities require an explicit `IdentityCodec` for JSON.
+Use a biological manifest beside ordinary weights to preserve feature maps,
+view and output bindings, selectors, and supplied relation endpoints and
+groups. Supply external prepared relations explicitly. Validate compatibility
+before loading weights. A manifest can name the paired weight file and
+SHA-256 and describe selector identifiers. Model construction, weight loading
+and running a selector remain caller operations. A custom identity can supply
+an `IdentityCodec` for the JSON representation.
+[Manifest implementation](../python/cellerator/torch/manifest.py)
 
 ## Contextual interaction programs
 
-`InteractionPrograms(width, num_programs, ...)` supplies an optional composition
-of feature-to-program attention and program-to-feature attention. Its learned
-query bank is shared; features may participate in several programs through dense
-or explicitly prepared overlapping support. It returns `program_features` and
-`feature_updates` as deliberately exposed readout sources; residual addition is
-the caller's choice.
+`InteractionPrograms` uses learned queries over features, then passes the
+program results back to features. Dense or prepared overlapping support can
+assign a feature to several programs. The returned `program_features` and
+`feature_updates` are independent readout sources, and the caller decides
+whether to add a residual. Repeated bank identities across packed groups
+share parameter rows and accumulate their gradients.
 
-Program identities are model-local learned components, without prescribed cell
-types or pathways. Packed `program_order` can repeat bank identities in separate
-groups while sharing parameters and accumulating their gradients. Registered
-context projections change computation explicitly. Empty support contributes
-zero interaction. These operations learn weights and contextual features over
-presented support, not automatically discovered hard topology or molecular
-mechanisms.
+A `GatedInteractor` can accept a trainable conditioner that produces a
+broadcastable gate contribution. Its `context_size` path instead projects
+context into participant features. Supply a compatible conditioning path
+when passing context. A caller that wants to constrain participation before
+learned scoring must supply and maintain that eligibility. Attention weights
+learned over provided support establish a model computation, whose biological
+interpretation depends on the experiment.
+[Interaction programs](../python/cellerator/torch/programs.py) ·
+[Interactor adapters](../python/cellerator/adapters/torch.py) ·
+[Prepared eligibility](framework_regulatory_gates.qmd)
 
-`GatedInteractor` also accepts an explicitly registered conditioner supplying a
-broadcastable gate contribution. `context=None` preserves its previous numerical
-behavior. Supplying context without support now raises rather than silently
-discarding it; callers that previously passed unused context must remove it or
-register an actual conditioning adapter.
+## Trajectory training {#trajectory-training}
 
-```python
-from torch import nn
-from cellerator.adapters.torch import GatedInteractor
+The optional `TrajectoryWindowRunner` trains a shared Torch model over
+independent `TrainingTrajectory` values with private state and time. Use
+`TorchModel`, `TorchDynamics` or a compatible `DynamicalModel` that exposes
+its owning module. The runner executes ragged schedules sequentially within
+one bounded backpropagation-through-time window. Different cells can take
+different increments, have different state shapes, and contribute different
+numbers of observations. A trajectory wrapper retains caller-owned state.
+Keep each cell's mutable storage private and continue with the returned states.
+[Training adapter](../python/cellerator/adapters/training.py)
 
-class GateConditioner(nn.Module):
-    def __init__(self, context_width):
-        super().__init__()
-        self.offset = nn.Linear(context_width, 1)
+### Time, observations, and losses
 
-    def forward(self, context):
-        return self.offset(context).unsqueeze(-2)  # [batch, 1, 1]
+A `TrainingStep` declares a requested increment `dt` and optional inputs,
+RNG, target and nonnegative weight. The transition receives a context at its
+start time. If it returns an explicit `StepResult.time`, that time becomes the
+next time. Otherwise the runner adds `dt`. Observations use the resulting
+time. Set `advance=False, dt=0` for an observation of the current state.
+An omitted target or zero weight skips observation and loss. `None` is a
+valid explicit target.
 
-interactor = GatedInteractor(width, hidden_width, width,
-                             conditioner=GateConditioner(context_width))
-updates = interactor(participants, context=context)
-```
+For instance, cell A can advance by 0.2 and then 0.3 with a target at 0.5,
+while cell B advances once by 0.4 with a target at 0.4. The loss callback
+receives the predicted observation, target and context and returns a finite
+scalar tensor. `mean` normalizes by positive observation weights over the
+window. `mean_trajectories` gives equal weight to each cell's weighted mean
+among cells with supervision. `sum` keeps the weighted sum. Inactive cells
+and missing targets contribute no denominator. The callback chooses its
+feature reduction and what the objective measures.
+[Irregular-time training scenario](../tests/framework/scenarios/trajectory_training.py)
 
-The existing `context_size=...` convenience path instead projects context into
-participant features; it and the explicit gate conditioner are alternative
-declared compositions. Neither path assigns context a biological interpretation.
+### Graph lifetime and optimizer ownership
+
+Each window builds one graph across its participating cells and calls backward
+once when an objective exists. The `max_steps` bound is explicit. Retained
+state and history are detached at each window boundary, including inactive
+cells. Gradients stop there. The next window uses state values produced by the
+previous parameter revision and executes with the current parameters. Put
+all relevant steps in one window when their gradients must remain connected.
+
+Parameters belong to the model's module, and the optimizer belongs to the
+caller. Step it after backward. Use `zero_grad=False` for accumulation and
+`step_optimizer=False` for backward without an optimizer update. Scale windows
+by their supervision weights when accumulating a common objective. A window
+without a loss neither clears existing gradients nor steps the optimizer.
+Keep parameter versions and saved native resources valid until backward
+completes. The runner guards ordinary parameter mutations and registration
+changes. External writes and separate optimizers require caller coordination.
+
+The default `detach_state` handles tensors and supported containers. Tensor
+detachment shares storage, so use functional transitions or an explicit
+snapshot copy when aliasing matters. Supply a pure custom detach policy for
+opaque native state or unsupported containers. This policy owns the graph
+boundary of retained event payloads and state. Callback side effects, RNG
+draws and in-place mutations can survive errors. Recover those explicitly
+before replaying a failed window.
+
+The available trajectory qualification is single-process CPU. A distributed
+collective model requires identical collective order and backward participation
+across ranks. The chosen gradient or estimator also remains part of the
+model, including when a trajectory samples discrete events. Recorded
+physical effects belong to the application to apply.
+[Trajectory tests](../tests/framework/test_trajectory_training.py) ·
+[Distributed execution](distributed_execution.qmd)
 
 ## Reference learning compositions
 
-The [NN examples](../examples/nn_foundation/README.md) demonstrate two small
-compositions using shared building blocks:
-
-- Expression features and explicit masks feed contextual interactions and
-  requested reconstruction outputs. Masked MSE exercises the modeling and
-  gradient path; it is not evidence of learned cellular mechanisms.
-- Ordered event histories use repeated integer occurrences, group offsets,
-  a computational start representation, explicit order encoding, causal
-  attention, and shifted next-event cross-entropy. Empty histories have a
-  start context and no supervised event loss without targets. No gradient
-  through sampled discrete events is invented.
-
-Auxiliary binary ATAC readouts use synthetic paired targets to exercise frozen
-and joint training. The examples use ordinary optimizers, not a new trainer
-system. CCell owns sparse AnnData selection and preparation. Cellerator accepts
-caller-prepared arrays or tensors; any conversion required by a model is explicit
-and bounded. Whole-dataset densification and implicit preprocessing are not
-required.
-
-The existing trajectory-window trainer remains useful for explicit dynamical
-models and truncation. It does not define static or autoregressive training.
-Canonical native parameter owners still require their guarded update APIs;
-ordinary Torch-owned parameters use ordinary optimizers.
-
-Run the synthetic CPU training example from a source checkout:
+The reference suite exercises masked expression prediction, shifted
+next-event cross-entropy and auxiliary ATAC with either a frozen or jointly
+trained base. The event model retains repeated occurrences and empty
+histories. An empty history can have a start representation and no
+next-event target. These synthetic objectives check composition and gradients.
+Run the CPU training example from the checkout.
 
 ```sh
-PYTHONPATH=python:. python examples/nn_foundation/train.py
+PYTHONPATH=python:. python tests/framework/nn_foundation/train.py
 ```
 
-The [qualification record](../planning/nn-foundation-2026-10-31/VALIDATION.md)
-separates framework tests, native CPU composition, admitted CUDA autograd and
-memcheck, and isolated wheel validation.
-The subsequent [biological-meaning qualification](../planning/nn-biological-meaning-2026-10-31/VALIDATION.md)
-adds bound queries, supervision, semantic manifests, overlapping programs, and
-their bounded admitted V100 checks.
+[Reference models](../tests/framework/nn_foundation/README.md) ·
+[Foundation qualification](../planning/nn-foundation-2026-10-31/VALIDATION.md) ·
+[Biological-coordinate qualification](../planning/nn-biological-meaning-2026-10-31/VALIDATION.md)
 
 ## Custom operations
 
-Start with an ordinary differentiable composition when it expresses the desired
-computation. Use custom native execution when structure or numerical work
-justifies it. An extension specifies:
+An extension needs a numerical law, coordinate and layout effects, precision
+and accumulation types, ownership of parameters and workspaces, and a
+derivative for every argument that participates in backward. Integer routing
+and relation indices carry structure. The operation's derivative contract
+states how any discrete selection is treated.
 
-1. Its mathematical inputs/outputs, biological identity effects, and layouts.
-2. Parameter, structure, memory, mutation, and stream ownership.
-3. Supported precision and devices, including accumulation/output types.
-4. A differentiable reference or VJP for each differentiable argument, with
-   explicit limitations for integer structure and higher-order derivatives.
+`FeatureEncoder` and `RelationAttention` expose `auto`, `reference` and
+`native` implementation choices. The optional native extension borrows the
+registered tensors. Automatic selection preserves customized encoder
+children and hooks. The separate `kernel="cellerator_csr"` path uses prepared
+CSR, zero dropout and first-order CUDA derivatives. The default attention
+kernel is ATen.
+[Feature encoder](../python/cellerator/torch/features.py) ·
+[Attention backends](../python/cellerator/torch/relation_attention.py) ·
+[Native C++ first-order adapters](native_nn.qmd#native-operations-and-limits)
 
-The native CPU Product2 adapter provides an existing FP32 vector and first-order
-composition example. The new grouped-linear adapter uses ordinary Torch-owned
-weights and the existing cuBLAS-backed numerical operation:
+### Grouped linear {#grouped-linear}
 
 ```python
 from cellerator.nn import grouped_linear
 
-# Expert-major rows; host offsets partition rows among weight[E, O, I].
 output = grouped_linear(inputs, weight, row_offsets, implementation="auto")
 ```
 
-`auto` selects the reference on CPU and native execution on CUDA. Missing native
-CUDA support is an explicit error; `implementation="reference"` selects the
-Torch composition deliberately. The native path accepts matching FP16 or FP32
-operands, uses FP32 accumulation, retains Torch allocation/parameter ownership,
-and supplies first-order input and weight gradients. It performs no implicit
-precision conversion. Differentiable casts can connect FP32 master weights to
-FP16 computation. Each forward graph retains its own executor and borrowed
-views through backward on the current stream. These ownership and preparation
-costs do not establish a performance advantage.
+Inputs have shape `[N,I]`, weights `[E,O,I]`, and monotone host offsets have
+length `E+1` and delimit expert-major rows from 0 to `N`. The result has
+shape `[N,O]` in the same row order. Empty segments and zero total rows are
+valid. This local operation consumes an existing routing order.
 
-See the [extension contract record](development/custom_torch_ops.md) and
-[qualification report](../planning/nn-foundation-2026-10-31/grouped_linear/REPORT.md).
-No additional runtime operator registry or autograd engine is required.
+`auto` uses the Torch reference on CPU and the cuBLAS-backed adapter on CUDA.
+A missing CUDA adapter is an error under `auto`. Select `reference` explicitly
+to use the Torch composition on the operand device. The native adapter accepts
+matching FP16 or FP32 operands, accumulates in FP32 and returns values and
+gradients in the operand dtype. It can make strided operands contiguous, with
+ordinary differentiable casts available when the caller uses FP32 master
+weights. First-order input and weight gradients use the saved native executor
+for that invocation. Torch ownership, tensor version checks and current-stream
+records protect the saved native operands and borrowed views through queued
+work and backward. Routing and reverse redistribution have separate contracts.
+[Grouped-linear implementation](../python/cellerator/torch/grouped_linear.py) ·
+[Bounded V100 numerical and memcheck results](../planning/nn-foundation-2026-10-31/grouped_linear/REPORT.md) ·
+[Prepared factorized interaction adapter](factorized_interactions.qmd)

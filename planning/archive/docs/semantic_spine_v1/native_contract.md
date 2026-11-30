@@ -71,7 +71,7 @@ buffers/staging can be released safely, including after submission failure. The
 caller must keep the stream alive through destruction. It does not own caller
 buffers or the stream. No multi-device/multi-stream concurrent protocol is implied.
 
-C03 validation: normal supplied demo compiled with g++ -std=c++17 -fsyntax-only
--Iinclude -I/usr/local/cuda-12.9/include examples/semantic_spine_v1/regulatory_reuse.cc
-(exit 0). Semantic header standalone C01/C02 host compilation requires no CUDA.
-This checks declarations only; GPU execution remains pending the NATIVE lane.
+The original C03 validation compiled the CUDA test in syntax-only mode.
+The C01 and C02 host checks compiled the semantic headers independently.
+The current [regulatory reuse fixture](../../tests/semantic_spine/regulatory_reuse/README.md)
+documents how to build its CPU oracle and run the native GPU check.

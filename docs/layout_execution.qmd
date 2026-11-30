@@ -2,108 +2,163 @@
 title: "Layout and execution"
 ---
 
-The [virtual-model architecture](architecture.qmd#virtual-models-and-structural-specialization)
-describes why Cellerator should specialize storage and computation around
-reusable system structure, including distributed realizations of one logical
-model. This page separates the lifetimes and execution contracts involved.
+## From sparse input to a tile
 
-The [cellular geometry definition](cellular_geometry.qmd) explains the shortcut
-that motivates these contracts: index admissible dependencies and the limited
-context needed by model-defined conditions, rather than constructing an
-unrestricted interaction space. Layouts and schedules must preserve condition
-inputs, indirect effects, and required derivative work. The logical state of
-a single Cell can be distributed across devices.
+Three cells have the following nonzero features in their expression inputs.
 
-## One modeled system, several distinct lifetimes
+| Cell | Nonzero input |
+| --- | --- |
+| 0 | $A=2, C=5$ |
+| 1 | $A=7, C=1$ |
+| 2 | $B=4$ |
 
-Biology can constrain computation because repeated model evaluations often
-share entities, relations, and structural organization. A coherent runtime
-must preserve those identities while deciding which work is active and how
-to represent it on hardware. Keep these responsibilities explicit:
+A tile of width two can store A and C together and B separately. Cells 0 and 1
+then touch one tile each. With [A, B] and [C], each touches two. Packing in
+physical order [C, A, B] places cell 0's value 5 in physical slot 0, which
+still denotes C. A gradient for slot 0 goes back to C. The tile touches
+count work in the chosen layout. Restrictions on interactions between A and
+B require a model assumption or separate evidence. [Cellular geometry](cellular_geometry.qmd) ·
+[Native data and borrowed views](native_data.qmd)
 
-```text
-identity and structure
-        ↓
-activity and eligible work
-        ↓
-physical layout and index maps
-        ↓
-prepared operation and reusable resources
-        ↓
-runtime bindings and execution
-```
+Extend the relation from the [operations example](operations.qmd#relation-forward-transpose-and-edge-gradient)
+with a third occurrence $e_2$ from C to T, with weight 4. The two original
+occurrences from A to T retain weights 2 and 3. The packed traversal
+$[e_2,e_0,e_1]$ has edge weights $[4,2,3]$. For cell 0 it produces
+$4(5)+2(2)+3(2)=30$ at T, with zero at an empty destination under overwrite.
+For an output cotangent of 7, the packed edge gradient $[35,14,14]$ returns to
+logical edge order as $[14,14,35]$. The source cotangents in physical order
+are $[28,35,0]$, which map to C, A, B. Each inverse map recovers a different
+identity space.
 
-The diagram describes distinct concepts, not a claim that every current
-operation passes through one universal pipeline. Each facility defines its
-own implemented boundary and maturity.
+The order that minimizes this operator's cost can add work for a consumer.
+If an encoder produces [A, B, C] and the next operator consumes [C, A, B],
+charge the conversion and its workspace. Two consumers can reuse one
+compatible conversion with the same input generation and lifetime. Evaluate
+a chain using the sum of operation costs and the costs of the unique
+conversions required along its dependencies. Compare retaining a producer's
+order with producing directly in the needed order. A pinned ordered export or
+consumer can constrain the choice. [Complete cost accounting](performance_validation.qmd#complete-cost-accounting)
 
 ## Identity, support, routing, gating
 
-Identity records which modeled entities and relation occurrences are meant.
-Support describes which parts are eligible for an operation or evaluation.
-Indexing gives efficient lookup; routing maps eligible work to an operation
-or mechanism; gating controls conditional work. These concepts can cooperate
-without collapsing into a single sparse matrix or dispatcher. Structure epochs
-and value generations must remain distinct when their invalidation behavior
-differs.
+A stable ID names a feature, cell, rule or occurrence. A physical slot
+locates one representation of a value. A structure epoch identifies a
+specific ordered relation and its permissible dependencies. A value
+generation identifies the contents of a binding under that structure. An
+epoch can survive the change from $x_A=2$ to $x_A=6$. Any cached numerical
+result that read A must honor the new value generation. Adding an edge
+changes the structure and can invalidate postings, packing, inverse maps and
+recorded gradients. Changing a gate's state can change eligibility while the
+prepared domain of possible dependencies stays valid.
+[Cellular geometry](cellular_geometry.qmd) · [Incremental evaluation](incremental_cellular.qmd)
 
-Cellerator has early implementations in sparse support, ordered indexing,
-routing, and gating. Their measurements and tests cover particular contracts
-and workloads. A selected sparse path must preserve identity and define
-overflow, capacity, stale-structure, update, and derivative behavior. It is
-not automatically better than dense execution, and measured indexing gains do
-not imply an end-to-end model speedup.
+Reverse postings locate affected occurrences. If a changed regulator R has
+postings [0, 2] and a changed input S has postings [1, 2], their union is
+[0, 1, 2]. Occurrence 2 is listed once in the frontier even if it reads
+both changes. Distinct occurrences with repeated participant identities
+retain their own slots. The current CUDA builder clears a claims array of
+length equal to the interaction count, visits selected rows and atomically
+claims each output. Its compact list need not be sorted. A persistent
+generation tag could avoid the clear, with additional lifetime and rollover
+requirements. That variant remains unmeasured. Eligibility and the derivative
+contract then determine which of these invalidated occurrences need numerical
+work. [CUDA frontier source](../include/Cellerator/execution/program/dependency/frontier_cuda.hh) ·
+[Regulatory gates](framework_regulatory_gates.qmd)
 
-The opt-in prepared entity-to-mechanism route query uses caller-supplied
-identity and generation values to decide whether its reverse-posting index can
-be reused. It emits a query result for the existing discrete route policy; it
-does not learn or reinterpret routes. The frozen binary passed exact CUDA
-correctness and memcheck, racecheck, and synccheck. A bounded V100 lifecycle
-measurement showed a long-reuse win for one synthetic ranked input shape, an
-inconclusive event result, and losses to dense Torch on larger stress shapes.
-The prepared strategy remains opt-in. See the
-[source-bound report](https://github.com/tumlinso/Cellerator/blob/94c534fc794fe8cc3e0434e4a50f379401ddbb3c/bench/sparse_support/experiments/prepared_routing/REPORT.md)
-for the cold-cost, workload, and comparison limits. This is an operation-
-specific example of explicit preparation identity, not a package-wide adaptive
-dispatcher.
+## Grouping work by expert revision
+
+Suppose cell 0 selects expert E at revision 8 twice, with weights 0.3 and
+0.2, and cell 1 selects the same revision with weight 0.6. Those three
+occurrences form one dispatch segment. A pending request for revision 7
+goes in its own segment. The inverse permutation sends outputs and
+cotangents to the original occurrences even when execution order changes.
+Shared parameter gradients accumulate from all contributing uses. A
+callback that acts independently on each row can preserve its calculation
+across regrouping. Key random choices to the original occurrence when that
+identity determines the stochastic law. Batch-wide normalization could
+change the computation after regrouping.
+[Native dispatch contract](../src/execution/program/conditional/README.md) ·
+[Distributed execution](distributed_execution.qmd)
 
 ## Layout and execution
 
-Layout is the physical mapping of logical values and derivatives. Execution
-defines preparation, reuse, allocation, stream and device bindings, and the
-actual lifetime of executable work. A structure discovery result is not a
-physical layout; a layout candidate is not a runtime resource; and neither is
-evidence of adaptation by itself.
+A mathematical operation and preparation key describe its valid computation,
+identities, projections, numerical policy and provider. Runtime bindings
+supply the addresses, capacities, value generations, streams and workspace for
+one execution. Prepare stable maps outside repeated execution and retain the
+physical order throughout every input, output and gradient that uses those
+maps. A canonical persisted relation can outlive any one executor. Rebuild a
+physical realization when the assumptions used to prepare it change.
 
-The architecture preserves several runtime requirements: biological domain
-and order identity are stable; structure epochs are separate from mutable
-value generations; runtime gates should be established before execution when
-possible; complete setup, conversion, allocation, synchronization, and
-execution costs matter; and candidate selection is measured rather than
-mandated by one sparse format or accelerator route. These are design
-contracts, not evidence that all operations implement adaptive execution.
+### Prepared relation lifetime {#prepared-relation-lifetime}
+
+The native prepared relation pair owns immutable topology and both forward and
+transpose projections. It maps both directions onto the same edge values for
+each instance. The caller supplies the device, owner stream, input and output
+storage and any external gradient or update buffers. The pair provides the
+prepared working storage promised by its selected provider. On the same
+device, a second instance can retain the immutable preparation and use a fresh
+value plane with its own readiness and execution counters.
+[Native prepared relation](../include/Cellerator/execution/preparation/prepared_relation.hh) ·
+[Two-instance fixture](../tests/native_foundation/values/prepared_relation_instance_values_test.cu)
+
+1. Prepare a forward descriptor and its transpose with the same logical
+   edges and compatible axes. Supply cold topology and a capacity budget.
+   Cold preparation consumes the host topology before it returns.
+2. Publish a strictly increasing nonzero value generation in the pair's
+   declared logical edge order. Keep borrowed producer storage live through
+   completion. Bind each apply to its exact generation, axes and stream.
+   For the width-16 update path, a gradient stamp binds the pair lifetime,
+   value generation, operand identities and content versions, arithmetic
+   profile and actual gradient buffer. A raw address alone cannot validate
+   a cached pack or gradient.
+3. Execute with caller-owned bindings. The native pair checks metadata,
+   capacity, stream and prohibited overlap before submitting work. Bind a
+   new value generation for changed values. For new topology, prepare a
+   newer epoch and publish its values explicitly.
+4. Observe the owner stream's result. Inspect reports accepted submissions
+   and the latest enqueued generation. Observe completion separately before
+   using outputs on the host or reusing borrowed storage. Use checked close
+   when readers may hold value leases.
+
+An external reader on another stream of the same device uses the ready/done
+protocol. The current relation readiness component admits one live ticket on
+externally serialized host calls.
+
+```text
+owner      write G -> record ready(G)
+reader     wait ready(G) -> consume G -> record done(ticket)
+owner      wait done(ticket) -> write G+1 -> record ready(G+1)
+```
+
+The first wait orders the reader after the producer. The second wait keeps the
+next write behind the reader. Hold input, output, stream and events for the
+full period in which queued work references them. Return the exact ticket
+on its issuing stream. Stale, wrong-stream or busy metadata fails before
+submission. If a partial CUDA submission or event failure poisons this owner,
+it stops accepting new numerical work. Return live tickets for cleanup and
+drain registered reads before releasing storage. Some lease-return failures
+can be retried for cleanup while the pair remains poisoned. Checked close
+rejects an outstanding ticket. The mutable lease cycle rejects unsupported
+capture, and the read-only graph path has its own contract.
+[Readiness component](../include/Cellerator/execution/preparation/readiness/relation_value_readiness.hh) ·
+[Delayed-reader checks](../tests/relation_update_spine_v1/read_lease_test.cu) ·
+[Adversarial readiness checks](../tests/relation_update_spine_v1/readiness_adversarial_test.cu)
 
 ## Fields and compilation
 
-Execution fields and compiler/IR work are experimental. The current
-`ExecutionField` composes a prepared native Product2 Torch module, uses CPU
-FP32 rank-one inputs, and exposes explicit immutable stage structure, structure
-epoch, value/binding generation, and `rebind_structure`. It has five installed
-CPU tests reported passing. It does not provide JIT compilation, GPU dispatch,
-or live recompilation. See [experimental fields](development/experimental-fields.md)
-for its narrow contract and limitations.
-
-Compilation may eventually help generate and validate execution plans, much
-as TorchScript historically relates to Torch modules, but ordinary Cellerator
-operations must not depend on a compiler runtime. Live recompilation is not a
-stable package promise. See [experiments and history](experiments_and_history.qmd)
-for legacy compiler docs and preserved evidence.
+The experimental CPU FP32 Product2 field composes prepared stages with explicit
+immutable stage structure, value bindings and structure rebind. Current field
+evidence covers installed CPU fixtures. Texo owns language compilation and
+future language specialization. [Experimental fields](development/experimental-fields.md) ·
+[Texo compiler](https://github.com/tumlinso/Texo)
 
 ## Evidence boundary
 
-Do not infer a performance claim from source presence, an execution graph, a
-sparse representation, or a microbenchmark. Report the workload, hardware,
-setup and conversion costs, numerical checks, repeated-use assumptions, and
-excluded regions. The [performance and validation guide](performance_validation.qmd)
-defines this evidence boundary; the dated [implementation record](current_implementation.qmd)
-links current results.
+A reusable layout pays when the work it removes exceeds preparation,
+maintenance, conversion, transport and synchronization cost over its useful
+lifetime. Compare the same labeled outputs and requested derivatives at the
+same precision before drawing a performance conclusion. Binding and
+correctness evidence live in the operation and implementation records.
+[Performance and validation](performance_validation.qmd) ·
+[Current implementation](current_implementation.qmd)

@@ -2,298 +2,152 @@
 title: "ATen tokenization"
 ---
 
-Cellerator's optional tokenization component transforms caller-defined features
-and event occurrences into sequences. ATen owns tensor storage, devices, views
-and dtypes. Numerical operations remain reusable independently of tokenization.
-The component does not depend on Cellerator's CUDA-mechanism Torch adapter.
-
-## Build and Python installation
-
-Select a matching Torch installation for the C++ library and Python interpreter:
-
-```sh
-cmake -S . -B build/tokenization-cpu -G Ninja \
-  -DCMAKE_CXX_COMPILER=clang++-18 \
-  -DCMAKE_CXX_COMPILER_CLANG_SCAN_DEPS=clang-scan-deps-18 \
-  -DCMAKE_PREFIX_PATH=/path/to/libtorch \
-  -DTorch_DIR=/path/to/libtorch/share/cmake/Torch \
-  -DCELLERATOR_ENABLE_CUDA=OFF \
-  -DCELLERATOR_ENABLE_TOKENIZATION=ON \
-  -DCELLERATOR_ENABLE_PYTHON=ON \
-  -DCELLERATOR_BUILD_PRODUCT2=ON \
-  -DPython_EXECUTABLE=/path/to/python \
-  -Dpybind11_DIR="$(/path/to/python -m pybind11 --cmakedir)"
-cmake --build build/tokenization-cpu --target cellerator_python_extensions -j2
-```
-
-Use CPU libtorch for a configuration without CUDA dependencies. A CUDA-enabled
-Torch package can require the CUDA toolkit even when executing CPU tensors.
-For CUDA kernels, enable `CELLERATOR_ENABLE_CUDA=ON` with a compatible CUDA
-Torch package and explicit `CMAKE_CUDA_ARCHITECTURES`.
-
-Build/install the Python package against the interpreter's existing Torch:
-
-```sh
-CMAKE_GENERATOR=Ninja \
-CMAKE_ARGS='-DCMAKE_CXX_COMPILER=clang++-18 -DCMAKE_CXX_COMPILER_CLANG_SCAN_DEPS=clang-scan-deps-18 -DTorch_DIR=/path/to/libtorch/share/cmake/Torch' \
-/path/to/python -m pip install --no-build-isolation . \
-  --config-settings=cmake.define.CELLERATOR_ENABLE_TOKENIZATION=ON
-```
-
-Add `--config-settings=cmake.define.CELLERATOR_ENABLE_CUDA=ON` for CUDA append.
-Install build dependencies (`scikit-build-core` and `pybind11`) and Torch into
-that interpreter first. The default package remains independent of libtorch;
-request tokenization explicitly. No general migration of existing native
-runtime buffers is performed by enabling this component.
-
-Installed C++ consumers use:
+An installed C++ consumer requests the `tokenization` component and links
+`Cellerator::tokenization`. Numerical code that only needs normalization,
+ranked selection or nonzero medians can request `aten_ops` and link
+`Cellerator::aten_ops`. Both targets use ATen tensor storage and build without
+`torch_python`. Source builds select the optional tokenization component and
+a compatible LibTorch through `CELLERATOR_ENABLE_TOKENIZATION=ON`.
+[Component targets](../components/tokenization/targets.cmake) ·
+[Python build and installation](development/python-bindings.md#tokenization-and-resident-cuda)
 
 ```cmake
 find_package(Cellerator CONFIG REQUIRED COMPONENTS tokenization)
 target_link_libraries(my_target PRIVATE Cellerator::tokenization)
 ```
 
-Consumers needing only numerical operations request the `aten_ops` component
-and link `Cellerator::aten_ops`. These C++ targets do not link `torch_python`.
-
 ## Representation and identity
 
-`Vocabulary` maps unique caller-defined integer identities to nonnegative token
-IDs. Build symbolic-label dictionaries at the caller boundary; keep feature
-identities explicit when columns are reordered. Move prepared vocabularies to
-the selected device explicitly. Unknown identities are errors by default;
-dropping them or using an explicit unknown token is a caller decision.
+Take two named genes `gene-A.1` and `gene-B.2`. A gene vocabulary can assign
+them internal identities 0 and 1, with model token IDs 7 and 19. A ranked
+observation with a higher score for B can produce tokens `[19, 7]`. A supplied
+event history `A, B, A` produces `[7, 19, 7]`. In the history, positions 0
+and 2 remain distinct occurrences of A, each with its own attributes.
+If the source matrix orders columns B, A, pass internal identities `[1, 0]`
+in that column order. Rank is assigned by the operation. Biological ID, model
+token, source column, rank and history occurrence carry different information.
 
-`TokenBatch` contains flat `int64` token IDs, `int64` offsets delimiting each
-sequence, and named attribute tensors shaped `[occurrences, ...]`. Attributes
-retain their dtype and move with their occurrences. Names such as `time`,
-`measurement` or `provenance` do not acquire built-in semantics. Empty sequences
-are represented by repeated offsets. Repeated token IDs are valid.
-
-Packing and padding preserve sequence boundaries and attribute alignment.
-`add_boundaries` accepts caller-created prefix/suffix batches with explicit
-attribute values, so the library does not invent special-token metadata.
+A `TokenBatch` has flat int64 token IDs, int64 sequence offsets, and named
+attributes whose leading axis is the occurrence axis. Repeated offsets encode
+empty sequences. Attributes move with their occurrence and keep their dtype.
+For example, the caller defines what a timestamp means and which timestamps
+belong to an event. Use `add_boundaries` with caller-created prefix and suffix
+batches and provide their attribute values explicitly.
+[Token batches and operations](../components/tokenization/include/Cellerator/compute/tokenization/tokenization.hh)
 
 ## Ranked features and numerical operations
 
 `ranked_feature` accepts dense `[observations, features]` or canonical CSR
-tensors, explicitly aligned unique feature identities and a vocabulary. CSR
-columns must be sorted and unique within each row. Unstored entries are zero;
-explicit zeros are ineligible by default. General nonzero measurements may be
-negative. A supplied eligibility mask restricts the original nonzero support.
+values, a unique feature identity for each column and a vocabulary. CSR
+columns are sorted and unique within each row. The default candidates are
+nonzero stored measurements, which can include negative values. Explicit and
+implicit zeros are ineligible. An optional Boolean mask further restricts the
+support. Match the dense input shape for a dense mask, or supply one entry per
+stored CSR value. The sparse path selects candidates from stored entries, with
+no dense observation-by-feature intermediate.
 
-Caller-supplied scores determine descending rank; otherwise measurements are
-scores. Equal scores are ordered by ascending feature identity, including at
-the truncation boundary. Output can retain measurements, scores and arbitrary
-aligned attributes. Sparse ranking operates on stored entries without a dense
-observation-by-feature intermediate.
+Supply optional ranking scores or use the measurements as scores. CSR scores
+must share the same row offsets and column indices as values. Higher scores
+rank first. Equal scores are resolved by ascending feature identity, including
+ties at the truncation boundary. The output can retain measured values, scores
+and aligned attributes independently. Use `normalize_features` and
+`select_ranked_features` in the separate ATen numerical layer to prepare a
+different score. Normalization preserves floating storage dtype. Promote the
+input explicitly when normalized scores must retain higher precision.
 
-`normalize_features`, `select_ranked_features` and `nonzero_feature_median`
-belong to the separate ATen numerical layer. Compose normalization before
-ranking to supply another scoring convention. Real arithmetic uses FP32 for
-half/BF16/FP32/integer input and FP64 for FP64 input, with explicit FP64
-computation available. Normalization preserves floating storage dtype; promote
-the input explicitly when FP32 or FP64 normalized scores must retain precision.
-
-Median fitting accepts supplied dense/CSR batches sharing a feature axis and
-device. It excludes zero measurements, uses the mean of the two middle values
-for even counts, and returns NaN/zero/false for empty-feature median/count/validity.
-Feature blocking bounds temporary memory. Corpus choice, input normalization,
-gene alias aggregation and persistent reference-statistics storage are caller
-responsibilities.
-
-The `geneformer_style` profile calculates
-`score[c,g] = counts[c,g] / total_counts[c] * 10000 / feature_medians[g]`.
-It accepts nonnegative measurements, retains positive expressed features and
-uses fixed supplied reference factors. Total counts are supplied independently
-of vocabulary filtering. Empty observations yield empty sequences.
-The profile uses FP32 arithmetic unless counts are FP64; its `compute_type`
-option accepts `"float32"` or `"float64"` for an explicit choice. Use FP64 for
-upstream formula comparisons where rounding could change feature ordering.
-
-This implements a Geneformer-style profile rather than all upstream dataset
-processing. Compare the supported formula against the
-[upstream tokenizer](https://geneformer.readthedocs.io/en/latest/_modules/geneformer/tokenizer.html).
-Gene-ID collapsing, model-specific vocabulary artifacts, special tokens and
-sequence lengths remain explicit caller inputs. Ties use Cellerator's stable
-identity rule; upstream NumPy sorting and different arithmetic precision may
-order ties and near-ties differently.
+The `geneformer_style` profile ranks positive measurements by
+$\mathrm{counts}_{cg}\,10{,}000/(\mathrm{total}_c\,\mathrm{median}_g)$.
+Supply total counts independently of vocabulary filtering. Reference medians
+must use the intended normalization and corpus, both chosen by the caller.
+`nonzero_feature_median` fits per-feature medians over a supplied dense or CSR
+corpus. It excludes zeros and returns NaN, count zero and validity false for an
+empty feature. Feature blocking bounds temporary memory. The scoring profile
+uses FP32 unless inputs use FP64 or the caller selects FP64 explicitly. For
+near-ties, compare scores and order under the intended precision.
+[ATen numerical operations](../components/tokenization/src/aten_ops.cc) ·
+[Supported Geneformer formula](https://geneformer.readthedocs.io/en/latest/_modules/geneformer/tokenizer.html)
 
 ## Event streams and incremental storage
 
-`event_stream` encodes supplied event identities while retaining their order,
-repetitions and attributes. It does not detect events, infer causal order, sort
-timestamps, or interpret an injected occurrence as a causal intervention.
-The Karyoplast example starts with already-defined positive gene events.
+`event_stream` encodes supplied identities in order and preserves repetitions
+and aligned attributes. The caller supplies event detection, timing, meaning
+and any intervention semantics. `SequenceBuffer` owns mutable storage for
+already encoded sequences with explicit row capacities and an attribute schema.
+Append writes only the new payload to the selected rows within capacity.
 
-`SequenceBuffer` owns ATen storage with explicit per-sequence capacities,
-current lengths and an attribute schema. `append_into` updates selected rows
-and returns device-resident success flags. Pass a reusable `status_buffer` bool
-tensor aligned to selected rows to avoid allocating status on each append;
-its contents are overwritten on the next use. A row that cannot accommodate its
-update is unchanged. `append_checked` additionally checks success on the host;
-other successful rows may already have advanced when an overflow is reported.
-`reserve` explicitly creates larger storage while preserving current contents.
-No operation automatically evicts events or chooses a model history window.
+`append_into` returns success flags on the buffer device and a view of current
+lengths. Pass a reusable Boolean status buffer to avoid a status allocation on
+each call. A capacity failure leaves that row unchanged while successful rows
+may advance. `append_checked` additionally checks the result on the host.
+`reserve` explicitly creates larger storage and preserves contents. Treat
+borrowed lengths as read-only. Supply distinct selected rows and ensure the
+inputs do not alias mutable storage or status outputs. CUDA operations run on
+the current stream for the tensor device. Order access across streams and keep
+mutations exclusive. Encoding, validation, and `compact()` can synchronize for
+data-dependent sizes. The bounded append of an already encoded batch can avoid
+reading lengths back on every step.
 
-The bounded append path writes only new payload, retains tensor ownership, and
-does not copy previous history or read lengths back to the host each step.
-Compact encoding, validation and `compact()` can synchronize to determine
-data-dependent output sizes. Encoding-into convenience functions compose
-encoding with append and may inherit the encoding synchronization costs.
-They are distinct from appending already-encoded batches on the fast path.
-Storage accessors return borrowed tensor views; treat lengths as read-only.
-Append, compaction and reserve validate length bounds before using them.
-
-Pure normalization and attribute gathers retain ordinary ATen differentiation;
-discrete identity/rank choices do not have gradients. Mutable append is for
-inference/storage and rejects gradient-tracked payloads. CUDA operations use the
-current stream on the tensor's device; callers establish ordering across
-streams and must not concurrently mutate the same buffer.
+Normalization and attribute selection can use ATen differentiation.
+Discrete identity and rank choices have no gradients. Mutable append is an
+inference/storage operation and rejects gradient-tracked payloads.
+[SequenceBuffer contract](../components/tokenization/include/Cellerator/compute/tokenization/sequence_buffer.hh) ·
+[Implementation](../components/tokenization/src/sequence_buffer.cc)
 
 ## Gene-tokenizer classes {#gene-tokenizer-design}
 
-The gene-aware C++ interface adds shared vocabulary ownership around the
-existing tokenization operations:
+`EventStreamGeneTokenizer` and `RankedGeneTokenizer` can share an immutable
+`GeneVocabulary`. The common `GeneTokenizer` base owns that vocabulary.
+The concrete classes have typed execution methods for their distinct inputs.
+Include `<Cellerator/compute/tokenization/gene_tokenizer.hh>`.
+[Native header](../components/tokenization/include/Cellerator/compute/tokenization/gene_tokenizer.hh)
 
 ### Vocabulary and mechanism ownership
 
-The class hierarchy is:
-
-```text
-GeneTokenizer                    abstract C++ mechanism contract
-  EventStreamGeneTokenizer       preserve supplied gene occurrences and order
-  RankedGeneTokenizer            select and order genes from measurements
-```
-
-Each tokenizer holds a shared, read-only
-`GeneVocabulary`, associating stable gene identifiers and aliases with model
-token IDs. Optional metadata records the annotation source, organism, assembly
-and release. The existing integer `Vocabulary` remains the mapping machinery.
-Vocabulary construction belongs to `GeneVocabulary`; mechanisms consume a
-completed vocabulary. Compiled reference catalogs are opt-in at build time.
-
-Include `<Cellerator/compute/tokenization/gene_tokenizer.hh>` and link
-`Cellerator::tokenization`:
-
-```cpp
-namespace bio = cellerator::biology;
-using namespace cellerator::tokenization;
-
-bio::GeneAnnotation catalog;
-const auto error = bio::read_gene_annotation("genes.gtf", bio::GeneAnnotationFormat::gtf, catalog);
-if (error.message) return 1;
-auto vocabulary = std::make_shared<GeneVocabulary>(GeneVocabulary::from_catalog(catalog));
-EventStreamGeneTokenizer events(vocabulary);
-RankedGeneTokenizer ranked(vocabulary);
-```
-
-`GeneTokenizer` is abstract through a pure virtual destructor. Its shared
-vocabulary contract is available through `gene_vocabulary()`. Concrete classes
-retain typed execution methods while the common input representation and
-virtual execution signature remain deferred. There is no tagged universal
-`GeneInput` or implicit conversion of measurements into biological events.
+A vocabulary records stable gene identifiers, aliases, internal identities,
+model token IDs and optional source, organism, assembly and release metadata.
+`GeneVocabulary::from_catalog` accepts an annotation loaded with the annotation
+component's plain GTF/GFF3 reader or an optional compiled catalog. The reader
+defaults to feature type `gene`, reads `gene_id` and `gene_name` in GTF, and
+`ID`, `Name` and `Alias` in GFF3. `from_records` accepts caller-supplied records.
+[Annotation reader](../components/annotation/include/Cellerator/biology/gene_annotation.hh)
 
 ### Building and preserving a gene vocabulary
 
-The Annotation component owns the plain GTF and GFF3 reader and the optional
-compiled gene catalogs.
-`GeneVocabulary::from_catalog()` takes a loaded `biology::GeneAnnotation` and
-assigns token IDs. Call `biology::read_gene_annotation()` to load a file.
-The reader defaults to the `"gene"` feature type. GTF reads `gene_id` and
-`gene_name`. GFF3 reads `ID`, `Name`, and `Alias`. See the
-[GENCODE format](https://www.gencodegenes.org/pages/data_format.html)
-and the [GFF3 specification](https://github.com/the-sequence-ontology/specifications/blob/master/gff3.md).
-
-Records are ordered by canonical gene identifier, and internal integer
-identities follow that order. Repeated records for a gene merge compatible
-aliases; conflicting symbols or explicit token assignments are errors.
-Identifier versions are retained. Canonical identifiers take precedence over
-aliases, and ambiguous alias lookup raises an error. Gene symbols are not
-assumed unique.
-
-`from_records` accepts caller-created `GeneVocabularyEntry` entries. Token IDs default
-to the canonical identity order; an existing model's assignments can be supplied
-explicitly for every gene. Annotation contents alone do not determine which
-genes a model represents or its required token assignments. `save` and `load`
-preserve the exact mapping and metadata in a versioned Cellerator text format.
-The annotation source path is metadata, not a content hash.
-
-`resolve_identity` and `resolve_identities` translate gene names into internal
-integer identities on the host. These name lookups are strict: unknown names
-raise even when the numerical vocabulary uses a drop or unknown-token policy.
-`identity_tensor(device)` returns all canonical identities in vocabulary order;
-use resolved identities in the actual matrix-column order when columns differ.
-`integer_vocabulary(device)` returns independent tensors so mutation of a
-returned mapping cannot change the shared vocabulary.
+Canonical identifier order determines internal integers and default token
+assignments. Retain explicit token assignments when loading a trained model.
+Gene identifier versions are preserved. Compatible repeated records merge
+aliases. Conflicting symbols or assignments fail. Canonical lookups take
+precedence over aliases, and ambiguous aliases raise. Name lookup is strict
+even when the low-level integer vocabulary has an explicit drop or
+unknown-token policy. Save and load the vocabulary with the model to preserve
+its assignments. Source metadata alone does not authenticate annotation content.
+[GeneVocabulary contract](../components/tokenization/include/Cellerator/compute/tokenization/gene_vocabulary.hh) ·
+[Vocabulary tests](../components/tokenization/tests/gene_vocabulary_test.cc)
 
 ### Typed execution and Python bindings
 
-`EventStreamGeneTokenizer::tokenize` accepts integer gene identities, offsets
-and attributes. `tokenize_names` additionally resolves host strings. Both retain
-the `event_stream` order, repeats and attribute contract.
-`RankedGeneTokenizer::tokenize` accepts dense/CSR measurements, aligned gene
-identities and attributes, using `RankedFeatureOptions` supplied at construction.
-Its `geneformer_style` method uses the existing normalization profile and the
-configured maximum length; its other scoring and eligibility rules come from
-that profile. Both mechanisms return `TokenBatch` and retain existing numerical
-precision and identity tie-breaking rules.
-
-`SequenceBuffer` separately owns mutable history storage. Event inference,
-lifecycle behavior and special-token semantics remain with callers. The Python
-module exposes the C++ classes directly without Python virtual overrides; the
-existing function API remains available.
-
-### Broader feature vocabularies considered
-
-A more extensive biological feature vocabulary, including chromatin regions,
-was considered. A large reference catalogue of regulatory elements does not
-establish a practical model token vocabulary or justify one token per region.
-Feature selection, grouping, sequence encoding and other representations require
-their own contracts and evidence. Reference feature identity, model token
-assignment and measured activity are distinct decisions.
-
-The current direction is to try gene tokenization first. Broader
-sequence-grounded chromatin representation is a possible later Baseplane design
-topic, consistent with the [ownership model](architecture.qmd#core-concepts-and-ownership).
-This does not commit to a universal `FeatureVocabulary`, a chromatin-token
-catalogue or a particular encoding. Shared Cellerator mapping, numerical and
-sequence-storage operations remain reusable by future consumers.
+The event class accepts integer identities through `tokenize` or host names
+through `tokenize_names`, with offsets and optional attributes. The ranked
+class accepts dense or CSR values and aligned identities, with the same rank,
+eligibility and tie rules as the numerical functions. `integer_vocabulary`
+and `identity_tensor` return independent tensors. Use resolved identities for
+matrix columns whenever the source order differs from canonical vocabulary
+order. The optional Python interface provides the same concrete mechanisms.
+[Python binding build](development/python-bindings.md#tokenization-and-resident-cuda)
 
 ## Scientific ownership and qualification
 
-Karyoplast determines what an event means and how observations produce it.
-Cytoplast owns environment and population execution. Intervention semantics,
-lifecycle commands, history windows, model state and daughter-state inheritance
-are not tokenizer protocols. Embeddings remain separate from tokenization.
+A large reference annotation identifies possible features. Choosing which
+features the model represents and whether they warrant tokens, membership
+features or exact sequence operands remains model work. Native exact sequence
+and prepared sequence execution have separate input and storage contracts.
+[Native sequence guide](development/sequence.md)
 
-Run the numerical/core/append CTests and the independent Python suite under
-`tests/tokenization`. The benchmark driver under `bench/tokenization` requires
-an explicit device and compares an ATen baseline. GPU tests, sanitizers and
-timing require admitted Device Scheduler execution. Qualification results and
-environment limits are recorded separately; CPU success does not qualify CUDA
-correctness, performance or scientific validity.
-
-## HPC CUDA and profiling
-
-PyTorch's CUDA runtime package and the CUDA development toolkit serve different
-roles. Build Cellerator's CUDA kernels with the selected HPC toolkit's `nvcc`
-and use its Nsight and Compute Sanitizer tools to inspect execution. Source
-mapping requires `CELLERATOR_ENABLE_CUDA_LINEINFO=ON`.
-
-On this host the explicit compiler is
-`/opt/nvidia/hpc_sdk/Linux_x86_64/26.1/cuda/12.9/bin/nvcc`, with
-`CMAKE_CUDA_HOST_COMPILER=/usr/bin/g++-12` and
-`CMAKE_CUDA_ARCHITECTURES=70` for V100. The installed PyTorch 2.7 package uses
-CUDA runtime 12.6. Compatibility is qualified by compilation and admitted
-execution; matching toolkit/runtime major versions alone is not qualification.
-Use the finite `bench/tokenization/profile_smoke.py` workload inside a scheduler
-job for Nsight Systems tracing or a bounded Nsight Compute kernel capture.
-
-In the qualified installation, generic HPC `compilers/bin` profiler wrappers
-defaulted to an absent CUDA 13.1 tool tree. Use these installed CUDA 12.9 tools
-explicitly rather than changing the global toolkit configuration:
-
-- `/opt/nvidia/hpc_sdk/Linux_x86_64/26.1/cuda/12.9/compute-sanitizer/compute-sanitizer`
-- `/opt/nvidia/hpc_sdk/Linux_x86_64/26.1/profilers/12.9/Nsight_Systems_2025.3/target-linux-x64/nsys`
-- `/opt/nvidia/hpc_sdk/Linux_x86_64/26.1/profilers/12.9/Nsight_Compute/ncu`
+The component tests check ranking, vocabulary lookup and incremental append.
+The Python suite includes a shared vocabulary fixture for ranked counts and
+event history. Use the benchmark owner for device options, comparable ATen
+baselines and source-bound qualification. Backend and timing evidence applies
+to the tested configurations.
+[Native test targets](../components/tokenization/targets.cmake) ·
+[Python tests](../tests/tokenization/test_tokenization.py) ·
+[Tokenization benchmark guide](../bench/tokenization/README.md)

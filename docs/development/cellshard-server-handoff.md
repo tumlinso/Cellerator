@@ -1,14 +1,17 @@
 # CellShard server handoff
 
-The standalone CellShard package is pinned at `packages/CellShard`. Configure
-it separately. Its compatibility branch records an exact snapshot of the
-retained Cellerator subtree followed by the host build changes.
+Build the CPU `cellshard` executable in the standalone package pinned at
+`packages/CellShard`. Its optional Cellerator integration consumes compiled
+C++20 modules and static libraries from a separate Cellerator build. Use the
+same Clang version, target, C++ ABI and build configuration on both sides.
+See the [CellShard build and server guide](https://github.com/tumlinso/CellShard/blob/fc9195517da0e05736f3e8da163d25dd53421cb5/README.md).
 
 ## Build the CPU executable
 
-Use Clang 18 with matching `clang-scan-deps`, Ninja, HDF5, and a native
-AnnData++ package with HDF5 enabled. If AnnData++ is outside the default search
-paths, pass `-Danndatapp_DIR=/path/to/lib/cmake/anndatapp` to the CellShard configure.
+Use Clang 18 with matching `clang-scan-deps`, Ninja, HDF5 and an installed
+AnnData++ package with HDF5 enabled. Pass
+`-Danndatapp_DIR=/path/to/lib/cmake/anndatapp` to the CellShard configure
+when the package is outside CMake's search paths.
 
 ```sh
 git submodule update --init -- packages/CellShard
@@ -27,36 +30,28 @@ cmake --build build/cellshard-host --target cellshard cellShardCshardTest
 ctest --test-dir build/cellshard-host -R '^cellShardCshard' --output-on-failure
 ```
 
-The CLI imports the compiled modules from the producer build and links its
-static libraries. Use the same Clang version, target, C++20 flags, and build
-configuration in both builds. Keep the producer checkout and build at their
-original paths. After changing Cellerator sources, rebuild `cellerator_module`
-before building CellShard again.
+Keep the producer checkout and build paths stable because the imported
+module build artifacts refer to them. After changing Cellerator source or
+configuration, rebuild its module before rebuilding the CellShard consumer.
+For preloaded matrices and caller-owned read buffers, see [native I/O](io.md).
 
-## Historical source and data recovery handoff
+## Preserve source identity and validate recovery
 
-The archived source commit records the Cellerator revision and the exact tree
-it captured. For legacy `.csh5` or `.cspack` files, preserve representative
-fixtures and the readers needed to recover them. Compare sparse values,
-ordered observation and feature IDs, assay row maps, and annotations when
-qualifying a recovery. The snapshot also preserves the original JBC evidence.
+CellShard owns the canonical archive and its storage and delivery formats.
+Derived packs and served generations belong to a particular source and
+selection. Preserve that binding when recovering or republishing a generation.
+Match source identity and ordered selection before comparing packed and
+canonical data. Sparse scalar bytes and dense block fill measure different
+costs. A small scalar payload can still require substantial block padding or
+conversion for a given consumer. See the [server design record](../../planning/archive/docs/cellshard_behavior.qmd)
+and [historical ingest and publication guide](../../planning/archive/docs/ingest_and_runtime.qmd).
 
-## Reuse the existing owners
-
-AnnData++ already owns H5AD and Zarr reads, writes, and backed block access.
-CellShard delegated H5AD input to it. The optional
-[Cellerator AnnData component](anndata.md) reads backed selections into native
-host buffers. Keep the specialized 10x, Matrix Market, and Loom importers in
-the archive and revisit individual readers when a caller needs them.
-
-Cellerator owns sparse geometry planning, native layouts and execution images,
-and routed CUDA search. Evaluate CellShard's byte-cost scoring for Blocked-ELL,
-Sliced-ELL bucketing, and compact reorder maps individually against the native
-packers when a workload warrants it.
-
-The first candidate to carry forward is reusable packing by biological identity.
-Store the assembly, annotation release, and ordered canonical feature IDs with
-the packing. Compare them once against the dataset's feature metadata, prepare
-a reusable column map when the order differs, and validate sparse topology when
-the packing depends on it. The [reference catalog](../../components/annotation/catalogs/README.md#why-this-exists)
-supplies the metadata. Binding a dataset to a prepared packing is proposed work.
+For a legacy `.csh5` or `.cspack`, keep a representative fixture with the reader
+and revision that can open it. Recover a copy and compare sparse values,
+ordered observation and feature IDs, assay row maps, and annotations. The
+original handoff preserves the compatibility snapshot, JBC evidence route,
+and proposed biological-ID remapping and packing comparisons. AnnData++
+owns standalone H5AD and Zarr access. Cellerator's optional buffer adapter
+reads backed selections into consumer storage. See the
+[original handoff](../../planning/archive/docs/development/cellshard-server-handoff.md)
+and [AnnData buffer reads](anndata.md).

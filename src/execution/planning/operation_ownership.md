@@ -17,5 +17,5 @@ under `include/Cellerator/`.
 - Independent numerical references live under `components/reference/`.
 
 See [the source layout guide](../../../docs/development/source-layout-cleanup.md)
-and [the operation-core design](../../../docs/core_execution_cp_math.qmd). The
-CP-Math v1 evidence remains in [the compatibility archive](../../../docs/history/compat/).
+and [layout and execution](../../../docs/layout_execution.qmd). The CP-Math v1
+evidence remains in [the compatibility archive](../../../planning/archive/docs/history/compat/README.md).

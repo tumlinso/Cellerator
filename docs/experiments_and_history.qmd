@@ -1,37 +1,68 @@
 ---
-title: "References and history"
+title: "Research and evidence"
 ---
 
-## Maintained technical references
+## Open research questions
 
-These pages remain in the book because they describe useful, current subsystem contracts or qualification boundaries. Their exact implementation details still require checking against the source routing guide.
+**Can data distinguish a participant from a condition?** Fit the same synthetic
+dynamical system with independent excitation and with fully confounded
+measurements. Compare a true modulation with additive context. Include a
+joint effect with weak singleton signals and a noise model that can create
+spurious quadratic terms. An estimator should recover what the informative
+experiment supports and report the unresolved alternatives under confounding.
+[Proposal and rejection criteria](research/learning-modular-flow.md)
 
-- [Sparse support, indexing, and gating](sparse_support_foundation.qmd)
-- [ATen tokenization](tokenization.qmd) and its [qualification record](tokenization_qualification.qmd)
-- [Performance and validation](performance_validation.qmd)
-- [Experimental prepared execution fields](development/experimental-fields.md)
-- [Native sequence](development/sequence.md) and [Baseplane source history](history/baseplane.md)
+**Does persistent state predict useful work across time or related cells?**
+Replay one model’s selected occurrences with fixed weights, revisions, and
+causal delivery. Compare equal-budget placement or prefetch with and without
+recent, lineage or location information. Compare candidate scoring separately
+under identical model outputs and requested gradients when testing an exact
+shortcut. If candidate sets change the model’s admissible law, evaluate predictive
+quality on held-out biological units as well as cost. The same persistence that
+helps reuse can concentrate work on one expert. Count useful batch size, candidate
+scores, derivative-only work, bytes moved, peak residency, and complete step
+time, including the preparation and wait costs the application pays.
+[Worked modeling path](biological_framework.qmd) ·
+[Placement estimates](native_scheduling.qmd) ·
+[Performance comparison](performance_validation.qmd) ·
+[Open modeling and execution questions](../planning/review-direction-cellerator/conditional-computation.md)
+
+## Results that inform a choice
+
+Read each record with its fixture, source revision or manifest, numerical
+policy, comparison, and measured interval. For current package support, use
+the maintained implementation record. [Current implementation](current_implementation.qmd)
+
+| Result | What was observed and what it changes |
+|---|---|
+| Indexed shared edge values, v13 | In one synthetic V100 event workload, 70,466 of 1.28 million edges were needed by forward or backward. Restricting value computation to that union took 5.028 ms per steady training step versus 14.758 ms for the full scan. The small control regressed and the denser ranked case was nearly even. Preparation was outside step timing. Candidate density and preparation can determine the choice. [Report and source identities](https://github.com/tumlinso/Cellerator/blob/d04b9d94acbf6f73eab958af8a49db4cc32380c4/bench/sparse_support/experiments/indexed_values/evidence/qualification/v13/REPORT.md) |
+| Prepared exact cover, N64 forward | The synthetic 2,176-edge V100 fixture favored a hybrid cover at reuse 1 and 16 after charging preparation and the recorded caller-visible execution interval. The hybrid used FP16 operands with FP32 accumulation. The cuSPARSE comparator used FP32 operands. Both matched the fixture’s FP32 reference. Hybrid ran first in every measured pair. The evidence supports this cover and numerical regime. [Fixture, source revision and evidence manifest](https://github.com/tumlinso/Cellerator/blob/d04b9d94acbf6f73eab958af8a49db4cc32380c4/docs/results/ce-exact-cover.md) |
+| Matched half-policy N16 relation updates | The hybrid improved rectangular scoring but extra packing and extraction erased the gain. In the mixed fixture at 1,024 updates, the sparse and hybrid views took 47.394 and 57.373 μs per resident update, respectively. The hybrid also lost at the other tested reuse horizons and after charging the accounted lifetime. This supports the retained sparse default in that operation. [Recorded comparison and provenance](https://github.com/tumlinso/Cellerator/blob/d04b9d94acbf6f73eab958af8a49db4cc32380c4/docs/relation_update_spine_v1/evidence/performance_analysis.md) |
+| Shared-product interaction circuit | Factoring a common participant product across eight mechanisms took 47.7281 μs versus 50.8444 μs for its unfactored prototype control. The resident forward and five-VJP comparison used the same tape and scratch sizes and checked the same fixture against an independent oracle. Setup and transport were outside the interval. The result motivates tests on other motifs. [Prototype record and pinned fixture identities](https://github.com/tumlinso/Cellerator/blob/d04b9d94acbf6f73eab958af8a49db4cc32380c4/bench/factorized_interactions/prototypes/shared_product_circuit/REPORT.md) |
+| Two-device gated product | A wholly inactive remote projection skips participant transfer. Mixed activity still moves the prepared projection. The qualified two-V100 paths checked local and returned gradients, updates and replica refresh against independent references. Timing remains open. [Implementation record, workload and receipts](https://github.com/tumlinso/Cellerator/blob/d04b9d94acbf6f73eab958af8a49db4cc32380c4/planning/native-data-geometry-2026-11-01/IMPLEMENTATION.md) |
+| Event readouts on synthetic tasks | The corrected four-class event task reached 28.12% against 25% chance. In a second task designed to depend on recent participants, history input reached 509/512 versus 122/512 for current-event input. The fixtures establish different limits on what the history representation supplied. [Source-bound records](sparse_support_foundation.qmd) |
 
 ## Preserved subsystem chapters
 
-The following detailed chapters preserve prior subsystem contracts, integration notes, and evidence context. They are not top-level product guidance or live task status. The original Quarto sources remain in `docs/`; open them in the repository or on GitHub. The current route is summarized in [architecture](architecture.qmd), [scope](scope.qmd), and [current implementation](current_implementation.qmd).
-
-- [Biological execution model](biological_execution_model.qmd)
-- [CellPack and CP-BP](cellpack_cp_bp.qmd)
-- [Core execution and CP-Math](core_execution_cp_math.qmd)
-- [Baseplane integration](baseplane_integration.qmd)
-- [Storage, distribution, and interoperability](storage_distribution_and_interop.qmd)
-- [Compute and model source notes](compute_and_models.qmd)
-- [Quantized transfer architecture](quantized_transfer_architecture.qmd)
-- [CellShard behavior](cellshard_behavior.qmd)
-- [CellShard ingest and runtime](ingest_and_runtime.qmd)
-- [Local pipeline operations](local_pipeline_ops.qmd)
-- [Migration roadmap](migration_roadmap.qmd) (target-transition history; not current task status)
+The former-path index records where to find original reports, planning
+documents, figures, scripts and their identities. When following an old
+command or link inside a frozen record, interpret it at the recorded repository
+revision and working directory. [Documentation archive](https://github.com/tumlinso/Cellerator/blob/main/planning/archive/docs/README.md)
 
 ## Historical implementation and proposals
 
-Compiler-specific design and source-layout documentation is maintained with the compiler in [Texo](https://github.com/tumlinso/Texo). The [program and campaign archive](history/programs.qmd) preserves dated program plans, contracts, audits, and evidence narratives under purpose-based names. The [2026-10-28 implementation snapshot](https://github.com/tumlinso/Cellerator/blob/main/docs/history/current_implementation_2026-10-28.qmd) retains detailed dated capability and experiment notes. Its historical entry includes a correction pointing to the final prepared-routing receipt. The [CelleraTorch archive](history/celleratorch.qmd) preserves the earlier component implementation notes and source snapshot alongside the later paused runtime proposal. The paused proposal did not implement a package; the earlier component source remains historical material outside the current installed API.
-
-The [legacy plan archive](https://github.com/tumlinso/Cellerator/blob/main/planning/archive/legacy-plans/README.md) preserves the former root plan JSONs. The [repository-note archive](https://github.com/tumlinso/Cellerator/blob/main/docs/history/repository-notes/README.md) preserves older root architecture, optimization, migration and environment notes, former guide pointers, and historical assertion source. Both indexes resolve former paths and record exact content identities. These archives are historical context; the maintained chapters above remain the current reading route.
-
-The [legacy Todo archive index](https://github.com/tumlinso/Cellerator/blob/main/planning/archive/legacy-todo/README.md) resolves archived projections, snapshots, plan inputs and runtime artifacts by former path. The current `.todo-orchestrator/project.json` and authority database remain live workflow state. Branch-preservation records remain with their project-control owners and are not duplicated here. Original source-bound reports and receipts remain unchanged; use their recorded source, workload, and validation boundaries when interpreting results.
+- Program and campaign records map former CE and JBC path names to their
+  preserved sources. [Program archive](https://github.com/tumlinso/Cellerator/blob/main/planning/archive/docs/history/programs/README.md)
+- The 28 October 2026 implementation snapshot records the contemporary
+  capability boundary and points to the final prepared-routing receipt.
+  [Dated snapshot](https://github.com/tumlinso/Cellerator/blob/main/planning/archive/docs/history/current_implementation_2026-10-28.qmd)
+- The earlier CelleraTorch component and a later paused runtime proposal have
+  their own source and status records. [CelleraTorch archive](https://github.com/tumlinso/Cellerator/blob/main/planning/archive/docs/history/celleratorch/README.md)
+- The Baseplane record identifies pinned sequence experiments and explains how
+  to recover their original fixtures. The current sequence and compiler guides
+  document the maintained routes. [Baseplane history](https://github.com/tumlinso/Cellerator/blob/main/planning/archive/docs/history/baseplane.md) ·
+  [Native sequence](development/sequence.md) · [Texo](https://github.com/tumlinso/Texo)
+- Older root documents and retired plans can be located by former path. Current
+  workflow status belongs to Project Control. [Repository notes](https://github.com/tumlinso/Cellerator/blob/main/planning/archive/docs/history/repository-notes/README.md) ·
+  [Legacy plans](https://github.com/tumlinso/Cellerator/blob/d04b9d94acbf6f73eab958af8a49db4cc32380c4/planning/archive/legacy-plans/README.md) ·
+  [Legacy Todo records](https://github.com/tumlinso/Cellerator/blob/d04b9d94acbf6f73eab958af8a49db4cc32380c4/planning/archive/legacy-todo/README.md)

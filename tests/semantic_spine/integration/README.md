@@ -26,8 +26,8 @@ They require the wrong-output execution and the missing-device execution to
 fail for their expected reasons. The wrong-output control also requires the
 live GPU reservation. The source/native witness covers two fixtures, both
 orientations and two value generations. See
-[origin_execution.json](../../../docs/semantic_spine_v1/origin_execution.json)
+[origin_execution.json](../../../planning/archive/docs/semantic_spine_v1/origin_execution.json)
 for executed commands and evidence, and
-[completion.json](../../../docs/semantic_spine_v1/completion.json) for final
+[completion.json](../../../planning/archive/docs/semantic_spine_v1/completion.json) for final
 acceptance. This directory is the integration entry point; implementations
 retain their owning lane paths.
