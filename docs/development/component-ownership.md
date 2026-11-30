@@ -93,11 +93,14 @@ submodules with their own repositories and independent builds. AnnData++
 builds independently of Cellerator. The native method components build from
 Cellerator-tracked source and export their targets through Cellerator.
 
+The CellShard submodule lives at `packages/CellShard`. Its standalone CPU CLI
+can consume compiled Cellerator modules from a separate build directory.
+See the [CellShard build instructions](cellshard-server-handoff.md).
+
 ## Retained inactive source
 
 | Source | Current status |
 |---|---|
-| `components/CellShard` | Preserved in place; detached from supported Cellerator builds and package installs. No new CellShard development or IO transfer is included. |
 | `include/Cellerator/interop/cellshard` | Preserved source only; excluded from native and SDK header installs. |
 | `src/ops/velocity` and `tests/velocity` | Inactive native adapter and tests. The supported velocity method is owned by `components/velocity` and supplied by `Cellerator::velocity`. |
 | `cmake/CelleratorVelocity.cmake` and `cmake/CelleratorVelocityModule.cmake` | Retained former integration definitions, no longer included or installed by supported builds. |
@@ -110,10 +113,8 @@ The superseded `src/preprocess` copy has been removed. Its algorithms remain in
 the original Git snapshot and each replacement source. Historical qualification
 reports retain their original source identities.
 
-Enabled retired CellShard options and required package components fail
-explicitly. Their preserved sources can contain historical standalone build
-files; those files do not re-establish supported Cellerator integration.
-See the [CellShard server handoff](cellshard-server-handoff.md) for source
+The standalone CellShard build uses its own configuration. The
+[CellShard server handoff](cellshard-server-handoff.md) records source
 preservation, legacy data recovery, and the proposed packing work.
 
 Source datasets, fixtures, recorded outputs, local histories, recovery trees,

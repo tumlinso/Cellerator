@@ -45,9 +45,9 @@ for the archived Python adapter sources.
 
 The Velocity++ build/export path is retired. `src/ops/velocity` and
 `tests/velocity` remain inactive source for later work; generic
-`CelleratorBinary16` remains separately buildable. CellShard source remains in
-`components/CellShard` but is quasi-deprecated and detached from supported
-Cellerator builds and installs. Existing ignored velocity/preprocess source,
+`CelleratorBinary16` remains separately buildable. CellShard builds as a
+[standalone package](development/cellshard-server-handoff.md) from
+`packages/CellShard`. Existing ignored velocity/preprocess source,
 datasets, fixtures, and recovery material remain in place.
 
 The dated sections below record the states and qualifications observed at
@@ -161,8 +161,8 @@ and `module_contract.cc`.
 Separate CellShard native-source host fixtures read synthetic H5AD files
 written by Python AnnData. They pass all 11 numeric dtype cases and the
 selected-partition native CSR/CSC case; see
-[`anndata_ingest_test.cc`](../components/CellShard/tests/anndata_ingest_test.cc)
-and [`create_anndata_fixtures.py`](../components/CellShard/tests/create_anndata_fixtures.py).
+[`anndata_ingest_test.cc`](../packages/CellShard/tests/anndata_ingest_test.cc)
+and [`create_anndata_fixtures.py`](../packages/CellShard/tests/create_anndata_fixtures.py).
 The relocated CellShard package also passes a fresh quantized-on build, its
 native API consumer fixture suite, and two independent `anndata` importers
 under Clang 18/C++23 at CellShard source revision

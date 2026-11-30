@@ -33,8 +33,8 @@ learning mechanisms that can reflect the question and its available constraints.
 The native method components own preprocessing, velocity, and routed search.
 Cellerator owns the reusable modeling and numerical substrate. Callers provide
 explicit prepared arrays, tensors, or views. AnnData++ owns native H5AD and
-Zarr access. CellShard source is retained as a quasi-deprecated component
-detached from supported Cellerator builds and installs. See the
+Zarr access. CellShard builds separately from the pinned package at
+`packages/CellShard`. See the
 [component ownership record](component-ownership.md).
 
 Keep entity and relation identity, structural order, activity/eligibility,
@@ -79,7 +79,7 @@ validity, or task completion.
 | Routed neighbor search | `components/neighbors` | Owns CUDA routed exact search and forward-neighbor policy. | Link `Cellerator::neighbors` and use the component headers. |
 | AnnData++ file access and buffer reads | `packages/anndatapp`, `components/anndata` | AnnData++ owns data storage and file I/O. Cellerator owns native backed-buffer reads. | Use `import anndatapp;` for standalone access and `import cellerator.anndata;` for native buffer reads. |
 | Retained velocity source | `src/ops/velocity`, `tests/velocity` | Inactive source retained for later work | Use `Cellerator::velocity` for active integration. Generic `CelleratorBinary16` remains separately buildable. |
-| Retained CellShard component | `components/CellShard/**` | Quasi-deprecated source detached from supported Cellerator builds and installs | Source is preserved; CellShard headers are excluded from host and SDK installs. Retired CMake options and Cellerator package-component requests fail clearly. |
+| Standalone CellShard package | `packages/CellShard` | Pinned native archive reader and CLI | The separate CPU build can import compiled Cellerator modules from an existing build directory. See the [CellShard build instructions](cellshard-server-handoff.md). |
 | Native mathematical or model operation | `src/ops/<family>` and matching public headers | Keep arithmetic, derivatives, and specialized backends with the operation. Keep candidate selection and generic binding in execution. | Examples include `Cellerator::ops_numeric`, `Cellerator::csr_multiply`, `Cellerator::private_ports`, and `Cellerator::indexed_mechanism`. Link the concrete owner for the operation. |
 | Native data and cellular geometry representations | `structure`, `geometry/dependency`, `state`, `tensor`, `layout`, and `interop/formats` | Structure owns identities. Geometry owns declared relationships. State owns structured model coordinates. Tensor defines encodings and layout materializes physical maps. | The installed `native_data` component exposes geometry, execution, tensor, and host operation targets. See [native data structures and cellular geometry](../native_data.qmd). |
 | Identity, support, indexing, and gating | `structure/indexing`, `geometry/dependency`, `geometry/discovery`, `ops/condition`, and the execution dependency owners | Generic postings and occurrences live in structure. Geometry owns support and discovery, condition ops evaluate predicates, and execution prepares worksets and submits dependency programs. | Link the concrete `Cellerator::support`, `Cellerator::indexing`, `Cellerator::gating`, `Cellerator::dependency_geometry`, or `Cellerator::dependency_execution` target. |

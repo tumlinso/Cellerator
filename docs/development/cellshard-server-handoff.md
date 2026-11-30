@@ -1,30 +1,45 @@
 # CellShard server handoff
 
-CellShard is detached from supported Cellerator builds and installs. The
-tracked subtree contains the legacy formats and tools, sparse packing
-experiments, and the distributed runtime and JBC experiments.
+The standalone CellShard package is pinned at `packages/CellShard`. Configure
+it separately. Its compatibility branch records an exact snapshot of the
+retained Cellerator subtree followed by the host build changes.
 
-## Preserve the source and recover useful data
+## Build the CPU executable
 
-1. Archive `components/CellShard` on a branch of the
-   [standalone CellShard repository](https://github.com/tumlinso/CellShard).
-   The audited Cellerator revision is `17cb31cc946ccc2f54e892619435db484c2e96d1`
-   and its CellShard tree is `8d227d570486336c5f3dc477451b628f2243e76e`.
-   Verify the archived branch has the same tree. Record the matching
-   Cellerator revision because the standalone build uses its headers. If the
-   server has newer CellShard work, preserve it with its own source identity.
-2. Inventory legacy files on the server. For `.csh5` datasets worth keeping,
-   preserve the reader, CSR materializer, and a representative fixture. Use
-   the existing `cellshardH5adExport` utility if useful. It uses Python for the
-   final H5AD write. Check shapes, sparse values, ordered observation and
-   feature IDs, assay row maps where applicable, and needed annotations in
-   the recovered data. Keep representative `.cspack` fixtures and any packs
-   that would be expensive to regenerate.
-3. At cutover, remove the tracked subtree and retire the detached CellShard
-   interop header and Torch example hooks. Preserve source-linked format
-   specs, fixtures, and JBC evidence on the archive branch. JBC's exact
-   coverage tests and its recorded no-promotion result belong with that
-   experiment, along with placement, residency, transport, and publication.
+Use Clang 18 with matching `clang-scan-deps`, Ninja, HDF5, and a native
+AnnData++ package with HDF5 enabled. If AnnData++ is outside the default search
+paths, pass `-Danndatapp_DIR=/path/to/lib/cmake/anndatapp` to the CellShard configure.
+
+```sh
+git submodule update --init -- packages/CellShard
+cmake -S . -B build/cellerator-host-modules -G Ninja \
+  -DCMAKE_CXX_COMPILER=clang++-18 -DCMAKE_BUILD_TYPE=Release \
+  -DCELLERATOR_ENABLE_CUDA=OFF -DCELLERATOR_ENABLE_MODULES=ON \
+  -DCELLERATOR_BUILD_TESTS=OFF -DCELLERATOR_BUILD_NATIVE_DATA_TESTS=OFF \
+  -DCELLERATOR_ENABLE_TOKENIZATION=OFF -DCELLERATOR_ENABLE_HARDWARE_PROBE=OFF
+cmake --build build/cellerator-host-modules --target cellerator_module
+cmake -S packages/CellShard -B build/cellshard-host -G Ninja \
+  -DCMAKE_CXX_COMPILER=clang++-18 -DCMAKE_BUILD_TYPE=Release \
+  -DCELLSHARD_ENABLE_CUDA=OFF -DCELLSHARD_BUILD_INGEST=OFF \
+  -DCELLSHARD_ENABLE_PYTHON=OFF -DCELLSHARD_BUILD_TESTS=ON \
+  -DCELLSHARD_CELLERATOR_BUILD_DIR="$PWD/build/cellerator-host-modules"
+cmake --build build/cellshard-host --target cellshard cellShardCshardTest
+ctest --test-dir build/cellshard-host -R '^cellShardCshard' --output-on-failure
+```
+
+The CLI imports the compiled modules from the producer build and links its
+static libraries. Use the same Clang version, target, C++20 flags, and build
+configuration in both builds. Keep the producer checkout and build at their
+original paths. After changing Cellerator sources, rebuild `cellerator_module`
+before building CellShard again.
+
+## Historical source and data recovery handoff
+
+The archived source commit records the Cellerator revision and the exact tree
+it captured. For legacy `.csh5` or `.cspack` files, preserve representative
+fixtures and the readers needed to recover them. Compare sparse values,
+ordered observation and feature IDs, assay row maps, and annotations when
+qualifying a recovery. The snapshot also preserves the original JBC evidence.
 
 ## Reuse the existing owners
 
