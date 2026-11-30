@@ -5,7 +5,7 @@ set(CMAKE_CXX_SCAN_FOR_MODULES ON)
 enable_testing()
 
 find_package(Cellerator CONFIG REQUIRED COMPONENTS preprocess velocity)
-if(TARGET anndatapp::anndatapp OR TARGET Cellerator::anndata)
+if(TARGET anndatapp::anndatapp OR TARGET Cellerator::io)
     message(FATAL_ERROR "Native method discovery imported the optional AnnData dependency")
 endif()
 

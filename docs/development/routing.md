@@ -10,7 +10,7 @@
 | Native sequence and regulatory execution | `components/sequence` and `src/execution/program/sequence` | `Cellerator::sequence` and [native sequence guide](sequence.md) |
 | Candidate planning, readiness, binding and submission | `execution/{planning,preparation,program,streaming,tuning,profiling}` with `memory` and `runtime` | `Cellerator::dependency_execution`, `Cellerator::native_data_cuda` and [scheduling](../native_scheduling.qmd) |
 | Preprocessing, velocity and routed neighbor search | `components/preprocess`, `components/velocity` and `components/neighbors` | `Cellerator::preprocess`, `Cellerator::velocity`, `Cellerator::neighbors` and [single-cell methods](single-cell-methods.md) |
-| Native matrix and format I/O | `components/io`, `components/anndata`, `components/rds` and the independent `packages/anndatapp` | `Cellerator::io`, `import cellerator.io.anndata;`, `import cellerator.io.rds;` and [native I/O](io.md) |
+| Native matrix and format I/O | `components/io` and the independent `packages/anndatapp` | `Cellerator::io`, `import cellerator.io.anndata;`, `import cellerator.io.rds;` and [native I/O](io.md) |
 | CellShard archive and delivery | Independent package pinned at `packages/CellShard` | [CellShard server handoff](cellshard-server-handoff.md) |
 | LibTorch and Python adapters | `src/interop/torch`, `python/bindings`, `python/cellerator/adapters` | [Python bindings](python-bindings.md) and [component ownership](component-ownership.md) |
 | Compiler implementation and language tooling | Texo | [Texo source](https://github.com/tumlinso/Texo) |

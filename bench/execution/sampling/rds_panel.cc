@@ -10,11 +10,11 @@
 #include <sys/stat.h>
 #include <vector>
 
-import cellerator.rds;
+import cellerator.io.rds;
 
 namespace atlas_sampling {
 namespace {
-namespace rds = cellerator::rds;
+namespace rds = cellerator::io::rds;
 using Clock = std::chrono::steady_clock;
 constexpr cellerator::memory::placement host{cellerator::memory::domain::host};
 

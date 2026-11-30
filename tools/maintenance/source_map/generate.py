@@ -135,8 +135,8 @@ def classify(p):
         'src/nn/': 'components/nn/src/',
         'tests/nn/': 'components/nn/tests/',
         'examples/native_nn/': 'components/nn/examples/',
-        'src/interop/anndata/': 'components/anndata/',
-        'tests/interop/anndata/': 'components/anndata/tests/',
+        'src/interop/anndata/': 'components/io/anndata/',
+        'tests/interop/anndata/': 'components/io/anndata/tests/',
         'include/Cellerator/compute/tokenization/': 'components/tokenization/include/Cellerator/compute/tokenization/',
         'src/compute/tokenization/': 'components/tokenization/src/',
     }
@@ -164,11 +164,15 @@ def classify(p):
         if p.rsplit('/', 1)[-1].startswith('packed_embedding'):
             return ('model packed embeddings', 'Cellerator::packed_embedding_cuda', 'retain packed occurrence embedding operations', 'retain_packed_embedding', 'optional CUDA provider', 'framework CUDA', 'tests/framework/cuda/packed_embedding_smoke.cu', 'preserve occurrence identity and packed state-code contracts')
     if p == 'packages/anndatapp':
-        return ('pinned AnnData++ source dependency', 'AnnData++ upstream repository', 'bundle the indexed gitlink revision for the optional AnnData adapter', 'retain_pinned_anndatapp', 'standard native build includes H5AD and Zarr when their backends are enabled', 'anndatapp::anndatapp and Cellerator::anndata', 'pinned source archive and installed H5AD/Zarr consumer checks', 'keep upstream module and package names and update the pin explicitly')
+        return ('pinned AnnData++ source dependency', 'AnnData++ upstream repository', 'bundle the indexed gitlink revision for the optional AnnData adapter', 'retain_pinned_anndatapp', 'standard native build includes H5AD and Zarr when their backends are enabled', 'anndatapp::anndatapp and Cellerator::io', 'pinned source archive and installed H5AD/Zarr consumer checks', 'keep upstream module and package names and update the pin explicitly')
+    if p == 'packages/CellShard':
+        return ('pinned CellShard application and libraries', 'CellShard upstream repository', 'retain the pinned native I/O consumer', 'retain_pinned_cellshard', 'optional preloaded and indexed RDS serving', 'CellShard application and client', 'CellShard serving and installed consumer checks', 'keep the process boundary and update the pin explicitly')
     if p.startswith('components/annotation/'):
         return ('native annotation catalog and GTF/GFF3 I/O', 'components/annotation', 'optional host annotation component', 'retain_reference_annotation', 'plain-text annotation input', 'Cellerator::annotation and GeneVocabulary', 'component annotation format checks', 'preserve identifiers, aliases, format selection and diagnostics')
-    if p.startswith('components/anndata/'):
-        return ('AnnData++ backed reads into native views', 'components/anndata', 'optional native acquisition adapter', 'retain_anndata_adapter', 'AnnData++ backed array reads', 'Cellerator::anndata', 'component read and installed consumer checks', 'preserve native buffer ownership and the AnnData++ package boundary')
+    if p.startswith('components/io/anndata/'):
+        return ('AnnData++ backed reads into native views', 'components/io/anndata', 'optional native acquisition adapter', 'retain_anndata_adapter', 'AnnData++ backed array reads', 'Cellerator::io', 'component read and installed consumer checks', 'preserve native buffer ownership and the AnnData++ package boundary')
+    if p.startswith(('components/io/', 'include/Cellerator/io/')):
+        return ('native matrix I/O', 'components/io', 'retain the common source and format providers together', 'retain_native_matrix_io', 'optional C++20 module and enabled format providers', 'Cellerator::io', 'native I/O tests and installed consumer checks', 'preserve borrowed matrix views, source identity, and caller-owned buffers')
     if p in ('src/cellerator.ccm', 'src/tensor/cellerator.tensor-partition.ccm', 'cmake/CelleratorPrimaryModule.cmake'):
         return ('native primary C++ module interface', 'Cellerator::cellerator', 'export canonical tensor declarations through the primary module', 'retain_primary_module', 'host C++20 module frontend', 'import cellerator', 'tests/tensor/modules', 'preserve type identity with native headers')
     for component in ('velocity', 'preprocess', 'neighbors'):

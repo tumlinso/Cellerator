@@ -1,19 +1,20 @@
 # Native matrix I/O
 
 Build the optional `Cellerator::io` component with `CELLERATOR_ENABLE_IO=ON`.
-Enable the providers needed in that build. Matrix Market also enables the
-common component when selected on its own.
+The provider options below default to `ON` within I/O. Set a provider option
+to `OFF` to omit that format and its dependencies.
 
 | Provider | Build option | Selection |
 | --- | --- | --- |
-| AnnData++ | `CELLERATOR_ENABLE_ANNDATA` | Backed H5AD or Zarr, using `X` or a named layer |
-| RDS | `CELLERATOR_ENABLE_RDS` | Indexed gzip `Matrix::dgCMatrix`, with an explicit sidecar |
-| Matrix Market | `CELLERATOR_ENABLE_MATRIX_MARKET` | Ordered general coordinate files and MEX directories |
+| AnnData++ | `CELLERATOR_IO_ENABLE_ANNDATA` | Backed H5AD or Zarr, using `X` or a named layer |
+| RDS | `CELLERATOR_IO_ENABLE_RDS` | Indexed gzip `Matrix::dgCMatrix`, with an explicit sidecar |
+| Matrix Market | `CELLERATOR_IO_ENABLE_MATRIX_MARKET` | Ordered general coordinate files and MEX directories |
 
 Installed consumers request `find_package(Cellerator CONFIG REQUIRED COMPONENTS io)`
 and link `Cellerator::io` with C++20 modules and compiler extensions disabled.
 Use `import cellerator.io.anndata;` and `import cellerator.io.rds;` for the
-format-specific APIs. The AnnData provider requires AnnData++ 1.2.1 for the
+format-specific APIs in `cellerator::io::anndata` and `cellerator::io::rds`.
+The AnnData provider requires AnnData++ 1.2.1 for the
 fixed-rank prepared transfer path. Omit `OpenOptions::array` to select the
 AnnData `X` slot. A supplied key selects a layer.
 

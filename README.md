@@ -27,8 +27,8 @@ static RNA-to-ATAC readout. [Biological modeling](docs/biological_framework.qmd)
 
 The optional [single-cell methods](docs/development/single-cell-methods.md)
 provide native preprocessing and RNA velocity over caller-owned arrays.
-The [AnnData component](docs/development/anndata.md) reads selected H5AD and
-Zarr arrays into Cellerator buffers.
+The [native I/O component](docs/development/io.md) reads selected H5AD, Zarr,
+RDS, and Matrix Market data into Cellerator buffers.
 C++ and CUDA builds require C++20 or newer; the normal CMake/Ninja package build
 exports named modules. See the [developer reference](docs/developer_reference.qmd)
 for build commands and the [implementation record](docs/current_implementation.qmd)

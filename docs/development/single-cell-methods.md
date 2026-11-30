@@ -9,7 +9,7 @@ Use a separate native I/O component when materializing a file-backed selection.
 | CPU preprocessing | `CELLERATOR_ENABLE_PREPROCESS=ON` | `Cellerator::preprocess`, `import cellerator.preprocess;` |
 | CPU RNA velocity | `CELLERATOR_ENABLE_VELOCITY=ON` | `Cellerator::velocity`, `import cellerator.velocity;` |
 | CUDA routed exact search | `CELLERATOR_ENABLE_CUDA=ON` and the chosen `CMAKE_CUDA_ARCHITECTURES` | `Cellerator::neighbors`, `<Cellerator/neighbors/exact_search.hh>` |
-| Optional backed AnnData | `CELLERATOR_ENABLE_ANNDATA=ON` and an AnnData++ storage backend | `Cellerator::anndata`, `import cellerator.io.anndata;` |
+| Optional backed AnnData | `CELLERATOR_ENABLE_IO=ON`, the AnnData provider, and an AnnData++ storage backend | `Cellerator::io`, `import cellerator.io.anndata;` |
 
 An installed C++20 consumer requests its components by name. The example
 below uses both CPU method modules. Set a compatible compiler and module scanner
@@ -48,7 +48,7 @@ They exercise the CPU methods with the file adapter disabled.
 cmake -S . -B build/single-cell -G Ninja -DCMAKE_CXX_COMPILER=clang++ \
   -DCELLERATOR_ENABLE_PREPROCESS=ON -DCELLERATOR_ENABLE_VELOCITY=ON \
   -DCELLERATOR_BUILD_TESTS=ON -DCELLERATOR_ENABLE_CUDA=OFF \
-  -DCELLERATOR_ENABLE_ANNDATA=OFF -DCMAKE_INSTALL_PREFIX="$PWD/build/methods-install"
+  -DCELLERATOR_ENABLE_IO=OFF -DCMAKE_INSTALL_PREFIX="$PWD/build/methods-install"
 cmake --build build/single-cell
 ctest --test-dir build/single-cell --output-on-failure \
   -R 'cellerator-(preprocess|velocity|single-cell)-'

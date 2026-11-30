@@ -6,13 +6,14 @@ observations in the order `{3, 1}`, and retain its `PreparedRead`. Each destinat
 must match the selected shape and stored dtype. Retain the source and plan
 while reading, and keep the destination owner alive while using its view.
 The installed Cellerator component exposes this binding through
-`import cellerator.io.anndata;` and the `cellerator::anndata` namespace.
-[AnnData adapter interface](../../components/anndata/cellerator.anndata.cppm)
+`import cellerator.io.anndata;` and the `cellerator::io::anndata` namespace.
+[AnnData adapter interface](../../components/io/anndata/cellerator.anndata.cppm)
 
 ## Build and import
 
-Initialize `packages/anndatapp` and set `CELLERATOR_ENABLE_ANNDATA=ON` in the
-Cellerator build. Installed consumers need AnnData++ 1.2.1. Select the storage
+Initialize `packages/anndatapp` and configure with `CELLERATOR_ENABLE_IO=ON`.
+`CELLERATOR_IO_ENABLE_ANNDATA` defaults to `ON`. Installed consumers need
+AnnData++ 1.2.1. Select the storage
 backend through `ANNDATAPP_ENABLE_HDF5` and `ANNDATAPP_ENABLE_ZARR`. Standalone
 file and metadata access can link `anndatapp::anndatapp` and use
 `import anndatapp;`. The common Cellerator matrix reader has a separate module,
@@ -20,8 +21,8 @@ file and metadata access can link `anndatapp::anndatapp` and use
 [Native matrix I/O](io.md)
 
 ```cmake
-find_package(Cellerator CONFIG REQUIRED COMPONENTS anndata)
-target_link_libraries(my_app PRIVATE Cellerator::anndata)
+find_package(Cellerator CONFIG REQUIRED COMPONENTS io)
+target_link_libraries(my_app PRIVATE Cellerator::io)
 set_target_properties(my_app PROPERTIES CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES ON)
 ```
 
@@ -47,8 +48,8 @@ void read_counts(const char* path,
                  const cellerator::memory::allocation& second_backing) {
     auto file = anndatapp::open_h5ad(path);
     auto selected = file.slice(anndatapp::indices{3, 1}).x().prepare_read();
-    cellerator::anndata::read_into(selected, first, first_backing);
-    cellerator::anndata::read_into(selected, second, second_backing);
+    cellerator::io::anndata::read_into(selected, first, first_backing);
+    cellerator::io::anndata::read_into(selected, second, second_backing);
 }
 ```
 
@@ -58,7 +59,7 @@ typed arrays for values, minor indices, and major offsets. The first two need
 length. Match the stored value type and both integer types independently. For
 example, an array can have 32-bit indices and 64-bit offsets. The returned
 compressed view borrows those three arrays and preserves the storage orientation.
-[Dense and sparse consumer tests](../../components/anndata/tests/read.cpp)
+[Dense and sparse consumer tests](../../components/io/anndata/tests/read.cpp)
 
 A later I/O error can leave a destination partially written. Publish its
 contents after a successful read. The adapter uses stack descriptors for

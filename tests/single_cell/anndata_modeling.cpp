@@ -6,7 +6,7 @@
 #include <Cellerator/memory/view.hh>
 #include <Cellerator/tensor/base/compressed.hh>
 
-import cellerator.anndata;
+import cellerator.io.anndata;
 import cellerator.preprocess;
 import cellerator.velocity;
 
@@ -38,8 +38,8 @@ bool half_velocity(cellerator::memory::const_matrix_view<anndata::Float16, ptrdi
 }
 
 bool model(const anndata::BackedAnnData& data) {
-    auto counts = cellerator::anndata::read_allocated(data.x());
-    auto half = cellerator::anndata::read_allocated(data.layer("half"));
+    auto counts = cellerator::io::anndata::read_allocated(data.x());
+    auto half = cellerator::io::anndata::read_allocated(data.layer("half"));
     const auto features = data.var();
     return features.size() == 2 && features.name(0) == "gene-a" && features.name(1) == "gene-b" &&
         ccell_example::normalized_readout(counts.dense<float>()) &&

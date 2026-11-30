@@ -16,10 +16,10 @@
 #include <thread>
 #include <vector>
 
-import cellerator.rds;
+import cellerator.io.rds;
 
 namespace {
-namespace rds = cellerator::rds;
+namespace rds = cellerator::io::rds;
 namespace real = cellerator::real;
 namespace memory = cellerator::memory;
 namespace gpu = memory::cuda;

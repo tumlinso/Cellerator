@@ -7,7 +7,8 @@ See the [experiment contract](docs/draft.md).
 ```sh
 cmake -S . -B build-atlas-sampling/cpu -G Ninja \
   -DCMAKE_CXX_COMPILER=clang++-18 -DCMAKE_BUILD_TYPE=Release \
-  -DCELLERATOR_ENABLE_CUDA=OFF -DCELLERATOR_ENABLE_RDS=ON
+  -DCELLERATOR_ENABLE_CUDA=OFF -DCELLERATOR_ENABLE_IO=ON \
+  -DCELLERATOR_IO_ENABLE_ANNDATA=OFF -DCELLERATOR_IO_ENABLE_MATRIX_MARKET=OFF
 cmake --build build-atlas-sampling/cpu --target cellerator_atlas_sampling
 build-atlas-sampling/cpu/bench/execution/sampling/cellerator_atlas_sampling \
   synthetic build-atlas-sampling/example 32 100000

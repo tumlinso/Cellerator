@@ -28,12 +28,13 @@ Work on single-cell preprocessing, RNA velocity, and routed search under
 [`components/neighbors`](components/neighbors/README.md). Methods use native
 Cellerator views and caller-owned storage. Keep reusable computational
 primitives with their Cellerator operation families. Keep dataset acquisition
-and buffer interoperability in the optional Cellerator AnnData component.
+and buffer interoperability in the optional Cellerator I/O component.
 
 Use `import anndatapp;` for standalone AnnData++ data access. The pinned
-upstream source is `packages/anndatapp`. Use `import cellerator.anndata;` to read
-backed selections into native Cellerator buffers. See the [AnnData buffer
-guide](docs/development/anndata.md) for package targets and allocation contracts.
+upstream source is `packages/anndatapp`. Use `import cellerator.io.anndata;`
+for the direct adapter and `import cellerator.io;` for format-independent native
+matrix reads. See the [native I/O guide](docs/development/io.md) and
+[AnnData buffer guide](docs/development/anndata.md).
 
 <!-- project-control:start -->
 This repository has a canonical Project Control interface.

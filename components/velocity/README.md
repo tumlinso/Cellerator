@@ -14,7 +14,7 @@ method.
 
 Bind a native view with `cellerator::velocity::borrow_matrix` and use the result
 in the method's `Input`. Keep the underlying buffers alive through preparation
-and execution. For file-backed inputs, use `import cellerator.anndata;` to fill native buffers
+and execution. For file-backed inputs, use `import cellerator.io.anndata;` to fill native buffers
 before binding the method. See the [API](../../docs/development/velocity/api.md) and [precision](../../docs/development/velocity/precision.md)
 guides for sizing, preparation, and numerical contracts.
 
