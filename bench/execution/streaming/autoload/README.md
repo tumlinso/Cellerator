@@ -17,3 +17,41 @@ Each sample separately reopens the prepared manifest through the native provider
 The output contains one JSON record per run followed by medians grouped by workload, mode, and cache condition. Preserve raw runs alongside the medians when evaluating trial overhead, coverage, or the significance of a difference.
 
 `pbmc.py` is a separate correctness check using the local PBMC3k fixture. It requires h5py and accepts `--path`; otherwise it resolves the file through `CELLERATOR_DATA_ROOT`. The script copies the legacy sparse arrays into a temporary versioned H5AD file and retains the original barcode and gene identifiers. Direct reads and FP16 native replay are compared with the original fixture arrays.
+
+`embryo.py` compares verified indexed RDS with fixed and adaptive spools
+using an original exon and intron pair. See the [embryo receipt](embryo-2026-12-01.md)
+for the full embryo 13 and prefix embryo 25 workloads. Supply the original
+RDS directory with `--root`, and optionally pass a fingerprint file from
+[`embryo_oracle.py`](embryo_oracle.py) with `--oracle`.
+
+Add `--same-handle --require-idle-resume` to replay the cached prefix on
+the original open dataset and check that its unfinished tail progresses
+after the read burst. Repeat with `--manifest-first` to reverse the
+order of the two subsequent reopen routes. Cached replay checks that
+the requested windows incur zero original gzip decode.
+`--observe-idle-tuning` checks whether adaptive trials resume after a
+separate cached request once the measured routes are complete.
+`--primed-manifest` adds a second shuffled pass at the manifest's stored
+precision after its first verified pass.
+
+For storage-width comparisons, `--part-inventory` records the size of
+each file that covers the tested prefix, including any last part that
+straddles its boundary. It reads each part back and checks the public
+U32 indices. On wheels with column packing controls, pass
+`--compact-columns` or `--no-compact-columns` to select the writer policy.
+[Embryo 25 comparison](embryo-columns-2026-12-01.md) · [Offline row-address study](embryo-row-indices.md)
+
+`embryo_rows.py` builds one cache per row-metadata configuration and
+rotates same-handle and primed-manifest reads after all builds are quiet.
+The [row-format receipt](embryo-row-formats-2026-12-01.md) records the
+matched file sizes, query times and paired scatter.
+
+`embryo_live.py` times scattered singles, nearby windows, grouped
+requests and scans on those retained autoload handles. The
+[live-read receipt](embryo-live-reads-2026-12-01.md) records latency,
+part visits, returned bytes and process read counters.
+
+`embryo_receipts.py` times the first request on restored embryo handles
+and repeats the same workloads within the verification interval.
+The [verification receipt benchmark](embryo-verification-receipts-2026-12-01.md)
+records both phases and the process I/O deltas.

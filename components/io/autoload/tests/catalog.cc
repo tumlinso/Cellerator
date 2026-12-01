@@ -229,13 +229,17 @@ int main(int argc, char **argv) {
     assert(row_offsets[0] == 0 && row_offsets[1] == 1 && row_offsets[2] == 1);
     assert(field_offsets[0] == 0 && field_offsets[1] == 4 && !memcmp(text, "GG-1", 4));
 
-    assert(table.save(path, 8) == Status::ok);
+    const uint64_t bytes = table.serialized_bytes(8);
+    assert(bytes && bytes < table.serialized_bytes());
+    assert(table.save(path, 8, bytes-1) == Status::capacity);
+    assert(table.save(path, 8, bytes) == Status::ok);
     Catalog stale;
     const uint64_t generations[] = {7, 2, 3, 4, 5, 6};
     assert(stale.load(path, 32*1024, generations, 6) == Status::stale);
     assert(stale.source_count() == 0);
     Catalog restored;
     assert(restored.load(path, 32*1024) == Status::ok);
+    assert(restored.serialized_bytes() == bytes);
     assert(restored.source_count() == 6);
     assert(!strcmp(restored.capture_id(0),"capture_A"));
     assert(!restored.capture_id(5));

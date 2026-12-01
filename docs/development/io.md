@@ -55,6 +55,23 @@ a request for pending data raises `BlockingIOError`. Reading ready data
 still takes the time required to transfer it.
 Keep source files and directory-backed arrays immutable for the session.
 
+Use `ds.read(source, first, count, source_precision=False)` for FP16 rows.
+Once the source is ready and the whole requested range is published, the
+live handle reads its committed parts directly, including while a worker
+is preparing a later range or saving metadata. A handle reopened on the
+original paths also checks that the cached parts belong to those inputs.
+For each immutable local pack, the live handle can reuse a successful
+checksum for up to 60 seconds. Reads still fetch the payload and check its
+structure. Reuse requires matching file identity, size and timestamps.
+Publication or a full checksum starts the interval. Repeated reads do
+not extend it. A new handle starts without these records, and an
+independent `io.read_part(path)` checks the checksum every time.
+If stored bytes change without any visible filesystem change, the next
+full checksum is the point at which the digest will detect it.
+Successive cached reads take priority over speculative work.
+Background building and tuning resume automatically between bursts. Use
+`source_precision=True` (the default) for values at their original precision.
+
 ```python
 progress = ds.wait(timeout=30)
 pin = ds.snapshot()
@@ -81,12 +98,43 @@ is applied to its indices. Read dissimilar feature sets separately or use
 `ds.next_part(timeout=30)` yields the next committed path and its source
 and row range. Another process can call `io.read_part(path)` immediately.
 Sliced-ELL stores its physical ordering with the part, so a logical read
-recovers the original cell order. `packing="csr"` requests FP16 CSR and
+recovers the original cell order. The default `packing="auto"` starts new
+caches in FP16 CSR. The tuner can select Sliced-ELL for later parts using
+measured reads. Set `packing="csr"` to keep CSR throughout. Reopening an
+existing cache reuses its parts and can restore its saved schedule.
 `tune=False` fixes the starting schedule. For a fixed, length-sorted
 Sliced-ELL layout, use `packing="sliced_ell", slice_rows=16, sort_window=256,
 tune=False`. Python's default budgets are four
 workers, 512 MiB of managed workspace and 4 GiB of cache. The Python arrays
 returned to the application own their storage separately.
+
+Automatic packing uses the lowest feature ordinal stored in each part as a
+base. CSR stores 16-bit differences when the largest difference is at most
+65,535. Sliced-ELL allows up to 65,534 because it reserves 65,535 for a
+padding slot. A larger span uses 32-bit ordinals for that part. A feature
+number above 65,535 can still fit if the other features in the part are
+nearby. The feature axis and cell order are preserved throughout.
+
+`ds.next_part()` and `io.read_part(path)` expose `column_bits` and
+`column_base`. Logical FP16 reads return the original 32-bit feature
+indices. Pass `compact_columns=False` to autoload to use 32-bit indices
+throughout a newly built cache. Existing 32-bit parts and manifests remain
+readable. Use that same switch to reuse a cache directory created by the
+previous writer. The two build policies use separate cache identities.
+For a physical Sliced-ELL view of a compact part, native callers pass
+`bind_sell` a buffer of `part.slots` 32-bit indices. The view borrows
+that buffer and the other arrays in the part for its lifetime.
+
+Two optional row encodings can be tried independently while keeping
+compact gene indices. `compact_row_maps=True` encodes Sliced-ELL's row
+permutations within each sort window. A window of up to 256 cells uses
+one byte per position, and up to 65,536 cells uses two. In source order
+the identity map is implicit. `compact_row_offsets=True` stores a base
+every 32 logical cells and a 16-bit distance to each interior row start.
+If a distance overflows, that part keeps its full-width offsets. Both
+options default to false. Logical reads still return source-order cells
+and 64-bit CSR offsets. The part reports its actual encodings through
+`row_map_bits`, `row_map_window` and `row_offset_bits`.
 
 `ds.status()` reports coverage, verification, errors and tuning activity.
 In live status, each source's `optimization` reports its selected layout,

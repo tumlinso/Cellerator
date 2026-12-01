@@ -196,6 +196,10 @@ struct ReadBatch {
     io::ReadCounters counters{};
     autoload::Completion completion{};
     size_t packed_slots = 0;
+    uint32_t column_base = 0;
+    unsigned column_bits = 0;
+    unsigned row_map_bits = 0, row_offset_bits = 0;
+    uint32_t row_map_window = 0;
     uint64_t source_generation = 0, first_cell = 0, cell_count = 0;
     bool completion_reportable = false;
 
@@ -256,7 +260,8 @@ class Session {
 public:
     Session(py::tuple inputs, unsigned workers, size_t workspace_bytes, uint64_t cache_bytes,
             py::object cache_directory, autoload::Packing packing, bool tune, bool allow_fp16,
-            unsigned slice_rows, unsigned sort_window, bool adaptive_seed) {
+            unsigned slice_rows, unsigned sort_window, bool adaptive_seed, bool compact_columns,
+            bool compact_row_maps, bool compact_row_offsets) {
         const size_t count = inputs.size();
         if (!count || count > SIZE_MAX / sizeof(autoload::Input)) throw py::value_error("expected input paths");
         FreeStorage storage;
@@ -289,7 +294,8 @@ public:
             .workspace_bytes = workspace_bytes, .cache_bytes = cache_bytes,
             .cache_directory = path_text(cache_directory), .packing = packing, .tune = tune,
             .allow_fp16_conversion = allow_fp16, .slice_rows = slice_rows, .sort_window = sort_window,
-            .adaptive_seed = adaptive_seed};
+            .adaptive_seed = adaptive_seed, .compact_columns = compact_columns,
+            .compact_row_maps = compact_row_maps, .compact_row_offsets = compact_row_offsets};
         io::Status result;
         {
             py::gil_scoped_release release;
@@ -477,6 +483,9 @@ public:
             "source"_a=part.source, "source_generation"_a=part.source_generation,
             "first"_a=part.rows.first, "count"_a=part.rows.count, "entries"_a=part.entries,
             "bytes"_a=part.bytes, "layout"_a=packing_name(part.packing), "packing"_a=packing_name(part.packing),
+            "column_bits"_a=part.column_bits, "column_base"_a=part.column_base,
+            "row_map_bits"_a=part.row_map_bits, "row_offset_bits"_a=part.row_offset_bits,
+            "row_map_window"_a=part.row_map_window,
             "validation"_a=validation_name(part.validation), "path"_a=decoded_path(part.path));
     }
 
@@ -658,6 +667,12 @@ ReadBatch read_part(py::bytes path) {
     batch.first_cell = info.rows.first;
     batch.cell_count = info.rows.count;
     batch.packed_slots = info.layout == native::PartLayout::csr ? batch.view.entries : info.slots;
+    batch.column_base = info.column_base;
+    batch.column_bits = info.compact_columns ? 16u : 32u;
+    batch.row_map_window = info.row_window;
+    batch.row_map_bits = info.layout == native::PartLayout::csr ? 0u : !info.compact_row_maps ? 32u
+        : !info.row_window ? 0u : info.row_window <= 256 ? 8u : 16u;
+    batch.row_offset_bits = info.compact_row_offsets ? 16u : 64u;
     return batch;
 }
 #endif
@@ -696,6 +711,11 @@ void bind_autoload(py::module_ &m) {
         .def_property_readonly("entries", [](const ReadBatch &b) { return b.view.entries; })
         .def_readonly("first_cell", &ReadBatch::first_cell).def_readonly("cell_count", &ReadBatch::cell_count)
         .def_readonly("packed_slots", &ReadBatch::packed_slots)
+        .def_readonly("column_base", &ReadBatch::column_base)
+        .def_readonly("column_bits", &ReadBatch::column_bits)
+        .def_readonly("row_map_bits", &ReadBatch::row_map_bits)
+        .def_readonly("row_offset_bits", &ReadBatch::row_offset_bits)
+        .def_readonly("row_map_window", &ReadBatch::row_map_window)
         .def_property_readonly("counters", [](const ReadBatch &b) {
             using namespace py::literals;
             return py::dict("valid"_a=b.counters.valid, "backend_reads"_a=b.counters.backend_reads,
@@ -709,7 +729,7 @@ void bind_autoload(py::module_ &m) {
         .def_property_readonly("source", [](const ReadBatch &b) { return b.completion.source; });
     py::class_<Session>(m, "_AutoloadSession")
         .def(py::init<py::tuple, unsigned, size_t, uint64_t, py::object, autoload::Packing, bool, bool,
-                      unsigned, unsigned, bool>())
+                      unsigned, unsigned, bool, bool, bool, bool>())
         .def("close", &Session::close).def("cancel", &Session::cancel)
         .def("status", &Session::status).def("source_info", &Session::source_info)
         .def("snapshot", &Session::snapshot).def("read", &Session::read).def("read_cells", &Session::read_cells)

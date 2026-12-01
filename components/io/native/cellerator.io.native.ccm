@@ -8,12 +8,15 @@ export import cellerator.io;
 
 export namespace cellerator::io::native {
 using ::cellerator::io::native::PartLayout;
+using ::cellerator::io::native::IndexPacking;
+using ::cellerator::io::native::RowPacking;
 using ::cellerator::io::native::PartInfo;
 using ::cellerator::io::native::PackRequirements;
 using ::cellerator::io::native::ManifestEntry;
 using ::cellerator::io::native::part_alignment;
 using ::cellerator::io::native::manifest_path_capacity;
 using ::cellerator::io::native::pack_requirements;
+using ::cellerator::io::native::measure_columns;
 using ::cellerator::io::native::pack;
 using ::cellerator::io::native::seal_part;
 using ::cellerator::io::native::part_file_budget;

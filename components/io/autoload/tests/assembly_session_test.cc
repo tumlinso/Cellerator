@@ -155,14 +155,20 @@ native::PartInfo check_part(const std::filesystem::path &path, io::Range rows, s
         "open independent part descriptor");
     Aligned bytes(info.bytes);
     require(native::read_part(path.c_str(),&info,bytes.base,info.bytes) == Status::ok,"open independent part payload");
+    require(info.compact_columns && info.compact_row_maps && info.compact_row_offsets,
+        "session publishes compact indices and row metadata");
     Destination dst(rows,info.entries);
     io::MatrixView view;
     require(native::read_rows(info,bytes.base,info.bytes,rows,dst.buffers(),&view) == Status::ok,"decode independent part");
     check_values(view,rows,source);
     if (merged) {
+        Aligned columns(info.slots*sizeof(uint32_t));
+        Aligned row_map(info.rows.count*sizeof(uint32_t));
         const uint32_t *order = nullptr;
         cellerator::tensor::base::device::SlicedEllView sell;
-        require(native::bind_sell(info,bytes.base,info.bytes,&sell,&order) == Status::ok,"bind replacement SELL");
+        require(native::bind_sell(info,bytes.base,info.bytes,&sell,&order,
+            static_cast<uint32_t *>(columns.base),info.slots,static_cast<uint32_t *>(row_map.base),
+            info.rows.count) == Status::ok,"bind replacement SELL");
         require(order[0] == 0 && order[16] == part_rows,"physical row moved across original part boundary");
     }
     return info;
@@ -190,6 +196,7 @@ int main(int argc, char **) {
     options.cache_bytes = size_t(48)<<20;
     options.cache_directory = directory.name;
     options.packing = al::Packing::sliced_ell;
+    options.compact_row_maps = options.compact_row_offsets = true;
     al::Dataset dataset;
     require(dataset.open(inputs,source_count,options) == Status::ok,"open manual autoload dataset");
     for (unsigned i = 0; i < 32 && dataset.status().parts < original_count; ++i)

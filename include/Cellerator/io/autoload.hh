@@ -44,6 +44,8 @@ struct Options {
     bool (*submit)(void *, void (*)(void *) noexcept, void *) noexcept = nullptr;
     unsigned slice_rows = 16, sort_window = 0;
     bool adaptive_seed = true;
+    bool compact_columns = true;
+    bool compact_row_maps = false, compact_row_offsets = false;
 };
 
 struct OptimizationInfo {
@@ -96,6 +98,10 @@ struct Part {
     Packing packing{};
     Validation validation{};
     char path[4096]{};
+    uint32_t column_base = 0;
+    unsigned column_bits = 32;
+    unsigned row_map_bits = 0, row_offset_bits = 64;
+    uint32_t row_map_window = 0;
 };
 
 struct ReadOptions {

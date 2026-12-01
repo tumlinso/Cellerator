@@ -33,12 +33,35 @@ publishes an MD5. An unchanged verified file is skipped on subsequent runs.
 |---|---|
 | `ATLAS_DATA_ROOT` | Destination containing `cambridge/`, `guangzhou/`, and the local `velocity/` directory. Defaults to `/mnt/block/embryo`. |
 | `ATLAS_SCOPE` | `somite` (default) or `full`. |
-| `ATLAS_STUDIES` | `cambridge`, `guangzhou`, or `cambridge,guangzhou` (default). |
+| `ATLAS_STUDIES` | Comma-separated selection from `cambridge`, `guangzhou`, and `mela`. Defaults to `cambridge,guangzhou`. |
 | `ATLAS_PROGRESS_SECONDS` | Interval between byte updates. Defaults to 10 seconds. |
-| `ATLAS_ATTEMPTS` | Attempts per file before reporting it incomplete. Defaults to 4. |
+| `ATLAS_ATTEMPTS` | Consecutive attempts without progress before reporting a file incomplete. Defaults to 4. |
 
 Use `ATLAS_SCOPE=full bash examples/atlas/download.sh --list` to preview the
 selection offline.
+
+Guangzhou files are fetched in 4 MiB ranges. If a response ends early
+(curl exit 18), the downloader checks the returned range and retains its
+received bytes. The next request begins at the new offset. A mismatched
+range leaves the existing prefix intact.
+
+### MELA
+
+After the first E8.5 replicate finishes, fetch the full processed Mouse
+Embryonic Lineage Atlas release and the authors' supplementary tables with
+
+```sh
+ATLAS_DATA_ROOT=/mnt/block/embryo ATLAS_STUDIES=mela ATLAS_SCOPE=full \
+  bash examples/atlas/download.sh
+```
+
+The script checks an existing `mela/E8.5-R1.h5td` against Zenodo's MD5 and
+resumes its own interrupted transfers from `.part` files. The full selection
+contains 16 per-embryo H5TD files spanning E7.5 through E10.0, the combined
+trees, five combined CSVs, and five supplementary tables (83.80 GB total).
+The supplementary tables are pinned to the authors' Git revision and checked
+against their Git blob hashes. Use `--list` to print the selected paths.
+[Zenodo v2](https://zenodo.org/records/23088914) · [Authors' download page](https://mela.wi.mit.edu/download/)
 
 ## Run the native example
 

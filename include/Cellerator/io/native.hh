@@ -6,6 +6,11 @@
 namespace cellerator::io::native {
 
 enum class PartLayout : uint8_t { csr, sliced_ell };
+enum class IndexPacking : uint8_t { u32, automatic };
+
+struct RowPacking {
+    bool compact_row_maps = false, compact_row_offsets = false;
+};
 
 struct PartInfo {
     uint64_t source = 0, source_generation = 0, revision = 0;
@@ -15,6 +20,10 @@ struct PartInfo {
     PartLayout layout = PartLayout::sliced_ell;
     unsigned slice_rows = 0, slice_count = 0;
     size_t slots = 0, bytes = 0;
+    uint32_t column_base = 0;
+    bool compact_columns = false;
+    uint32_t row_window = 0;
+    bool compact_row_maps = false, compact_row_offsets = false;
 };
 
 inline constexpr size_t part_alignment = 32;
@@ -22,6 +31,11 @@ inline constexpr size_t manifest_path_capacity = 256;
 
 struct PackRequirements {
     size_t workspace_bytes = 0, payload_bytes = 0;
+    uint32_t column_base = 0;
+    bool compact_columns = false;
+    uint32_t row_window = 0;
+    bool compact_row_maps = false, compact_row_offsets = false;
+    uint64_t entries = 0;
 };
 
 struct ManifestEntry {
@@ -31,14 +45,18 @@ struct ManifestEntry {
 
 // The sparse major axis is cells. For dense input the rows are cells.
 // Sizing reads the supplied view synchronously and never retains it.
+// Automatic packing measures the span of stored column ordinals and uses
+// u16 deltas where possible. Empty packs use base zero.
 [[nodiscard]] Status pack_requirements(const MatrixView &, PartLayout,
-    layout::SlicedEllPackOptions, PackRequirements *) noexcept;
+    layout::SlicedEllPackOptions, PackRequirements *, IndexPacking = IndexPacking::u32, RowPacking = {}) noexcept;
+[[nodiscard]] Status measure_columns(const MatrixView &, uint32_t *base, uint32_t *span) noexcept;
 // The caller sets source, source generation, revision, row range, axes and
 // layout. The source and both buffers are disjoint. Both output buffers are
 // aligned to part_alignment and host-visible.
 // Packed bytes and the updated descriptor are published only on success.
 [[nodiscard]] Status pack(const MatrixView &, PartInfo *, layout::SlicedEllPackOptions,
-    void *workspace, size_t workspace_bytes, void *payload, size_t payload_bytes) noexcept;
+    void *workspace, size_t workspace_bytes, void *payload, size_t payload_bytes,
+    IndexPacking = IndexPacking::u32, RowPacking = {}) noexcept;
 // Set the final publication revision after producing a private payload.
 [[nodiscard]] Status seal_part(PartInfo *, void *, size_t capacity, uint64_t revision) noexcept;
 
@@ -51,8 +69,17 @@ struct ManifestEntry {
 
 // The view and optional physical-to-logical map borrow the aligned payload.
 // Map values are relative to PartInfo::rows.first.
+// For compact parts with slots, supply at least PartInfo::slots uint32_t
+// elements disjoint from the payload. The view borrows the widened columns
+// and the remaining arrays from the payload. An omitted or short buffer
+// returns capacity.
+// When requesting a compact physical-to-logical map, supply rows.count
+// uint32_t elements disjoint from the payload and column scratch. A zero
+// row_window denotes implicit identity. An omitted map needs no row scratch.
 [[nodiscard]] Status bind_sell(const PartInfo &, void *, size_t,
-    tensor::base::device::SlicedEllView *, const uint32_t **physical_to_logical = nullptr) noexcept;
+    tensor::base::device::SlicedEllView *, const uint32_t **physical_to_logical = nullptr,
+    uint32_t *wide_columns = nullptr, size_t wide_capacity = 0,
+    uint32_t *wide_rows = nullptr, size_t wide_rows_capacity = 0) noexcept;
 [[nodiscard]] Status read_rows_requirements(const PartInfo &, const void *, size_t,
     Range, ReadPlan *) noexcept;
 // Read the packed part's checked metadata and two logical row offsets.

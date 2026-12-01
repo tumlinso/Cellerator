@@ -32,7 +32,7 @@ TuningWindow window(uint64_t work, uint64_t ns, uint64_t latency = 50, uint64_t 
 
 void workers_and_delivery() {
     Tuner tuner;
-    check(tuner.start(context), "start");
+    check(tuner.start(context) && tuner.schedule().layout == TuningLayout::csr, "start with CSR");
     TuningCandidate candidate;
     check(tuner.next(&candidate, nullptr, 0, tune_workers) && candidate.schedule.workers == 2, "trial two workers");
     check(tuner.observe(candidate, window(1, 100), window(2, 1)) == TuningDecision::incomparable,
@@ -70,17 +70,45 @@ void layouts_and_reopen() {
                                           layouts, maximum_layout_estimates);
     check(count == maximum_layout_estimates, "all layout estimates");
     check(layouts[0].bytes > layouts[1].bytes, "row sorting reduces skewed bundle padding");
-    const unsigned seed = compact_sell_seed({},layouts,count);
+    LayoutEstimate compact[maximum_layout_estimates];
+    check(estimate_layouts(lengths,64,80,context.host_bytes,order,64,slices,8,
+          compact,maximum_layout_estimates,true,true) == count,"compact layout estimates");
+    const size_t entries = 8*50+56*2;
+    check(layouts[count-1].bytes-compact[count-1].bytes == entries*sizeof(uint16_t) &&
+          compact[0].bytes < layouts[0].bytes,"charge compact feature indices in both layouts");
+    LayoutEstimate row_metadata[maximum_layout_estimates];
+    check(estimate_layouts(lengths,64,80,context.host_bytes,order,64,slices,8,
+          row_metadata,maximum_layout_estimates,true,true,true,true) == count,
+          "row metadata layout estimates");
+    constexpr size_t prefix_saved = 65*sizeof(uint64_t)-sizeof(uint32_t)-62*sizeof(uint16_t);
+    check(compact[count-1].bytes-row_metadata[count-1].bytes == prefix_saved &&
+          compact[0].bytes-row_metadata[0].bytes == prefix_saved+64*8 &&
+          compact[1].bytes-row_metadata[1].bytes == prefix_saved+64*6,
+          "charge anchored offsets and implicit or narrow row maps");
+    const TuningSchedule sell{.layout=TuningLayout::sliced_ell};
+    const unsigned seed = compact_sell_seed(sell,layouts,count);
     check(seed == 64, "screen gross padding before committing the first SELL part");
     Tuner bootstrap;
-    check(bootstrap.start(context) && bootstrap.seed_sorted(seed) &&
+    check(bootstrap.start(context,{.allow_csr=false}) && bootstrap.seed_sorted(seed) &&
           bootstrap.schedule().slice_rows == 16 && bootstrap.schedule().sort_window == seed,
           "bootstrap retains the seed height and selects sorted slices");
     check(!bootstrap.seed_sorted(256), "bootstrap preserves an established geometry");
 
-    Tuner tuner;
-    check(tuner.start(context), "layout context");
+    Tuner automatic;
     TuningCandidate candidate;
+    const LayoutEstimate equal_cost[]{{TuningLayout::csr,0,0,1024},
+                                      {TuningLayout::sliced_ell,16,0,1024}};
+    check(automatic.start(context) && automatic.next(&candidate,equal_cost,2,tune_layout) &&
+          candidate.schedule.layout == TuningLayout::sliced_ell, "trial SELL from default CSR");
+    for (uint64_t work = 1; work <= 3; ++work) {
+        const auto observation = window(work,100);
+        const auto decision = automatic.observe(candidate,observation,observation);
+        check(decision == (work == 3 ? TuningDecision::restored : TuningDecision::trial),
+              "equally fast SELL retains CSR");
+    }
+
+    Tuner tuner;
+    check(tuner.start(context,{},sell), "layout context");
     check(tuner.next(&candidate, layouts, count, tune_layout), "measured layout candidate");
     for (uint64_t work = 1; work <= 3; ++work) {
         auto base = window(work,100,0);
@@ -182,7 +210,7 @@ void measured_replay_and_repack() {
     const auto source = fixture.source();
     native::PartInfo prototype{1,11,0,{0,fixture.rows},fixture.columns,1,2};
     alignas(native::part_alignment) unsigned char storage[128u << 10];
-    TuningSchedule a, b;
+    TuningSchedule a{.layout=TuningLayout::sliced_ell}, b = a;
     a.coalesce_rows = 16;
     b.coalesce_rows = 48;
     b.sort_window = 64;

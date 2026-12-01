@@ -37,7 +37,8 @@ private:
     bool duplicate_ = false;
 };
 
-// Publication and observation are serialized by the session. Tables are
+// The session serializes publication and queries. Save and sizing can run
+// alongside queries while further publications are excluded. Tables are
 // immutable once published. Revision zero selects the latest published state.
 class Catalog {
 public:
@@ -61,7 +62,9 @@ public:
     [[nodiscard]] Status alignment_range(size_t left, size_t right, AxisRole, bool require_corroboration,
                                          Range left_rows, Alignment *, uint64_t *right_rows, size_t capacity,
                                          uint64_t revision_limit = 0) const noexcept;
-    // The limit bounds bytes written to a new file, including its header.
+    // Both sizes include the new file's header. Sizing returns zero for an
+    // uninitialized catalog and UINT64_MAX if the serialized size overflows.
+    uint64_t serialized_bytes(uint64_t revision_limit = 0) const noexcept;
     [[nodiscard]] Status save(const char *path, uint64_t revision_limit = 0,
                               uint64_t maximum_bytes = UINT64_MAX) const noexcept;
     // When supplied, generations bind the restored axes to the current inputs.

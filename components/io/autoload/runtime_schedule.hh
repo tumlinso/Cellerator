@@ -36,7 +36,7 @@ struct RuntimeSchedule {
     unsigned count = 0, running = 0, delivered = 0, samples = 0, wave = 0, cursor = 0;
     uint8_t arm = 0;
     double foreground_growth = 1.;
-    bool scheduled = false, failed = false;
+    bool scheduled = false, failed = false, interrupted = false;
 
     TuningSchedule schedule() const noexcept {
         return scheduled && arm ? candidate.schedule : tuner.schedule();

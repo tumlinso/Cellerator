@@ -60,7 +60,7 @@ class AutoloadTest(unittest.TestCase):
             self.assertIn(raw.validation, ("slice_verified", "source_verified"))
             part = ds.next_part(timeout=30)
             self.assertIsNotNone(part)
-            self.assertEqual(part["layout"], "sliced_ell")
+            self.assertEqual(part["layout"], "csr")
 
             reader = io.read_part(part["path"])
             self.assertEqual(reader.values.dtype, np.dtype("float16"))
@@ -106,7 +106,70 @@ class AutoloadTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.io.autoload(self.paths[0], slice_rows=16, sort_window=8)
 
-    def test_autoload_seeds_compact_sell(self):
+    def test_part_index_width_and_logical_reads(self):
+        cache = self.root / "width_cache"
+        for layout in ("csr", "sliced_ell"):
+            paths = []
+            readers = []
+            for options, bits in (({}, 16), ({"compact_columns": False}, 32)):
+                with self.io.autoload(self.paths[0], cache_directory=cache, packing=layout,
+                                      tune=False, **options) as ds:
+                    self.assertTrue(ds.wait(30)["complete"])
+                    part = ds.next_part(timeout=1)
+                    self.assertEqual((part["column_bits"], part["column_base"]), (bits, 0))
+                    paths.append(Path(part["path"]))
+                batch = self.io.read_part(paths[-1])
+                self.assertEqual((batch.column_bits, batch.column_base), (bits, 0))
+                self.assertEqual(batch.indices.dtype, np.dtype("uint32"))
+                readers.append(batch)
+            self.assertLess(paths[0].stat().st_size, paths[1].stat().st_size)
+            for field in ("indices", "offsets", "values"):
+                np.testing.assert_array_equal(getattr(readers[0], field), getattr(readers[1], field))
+
+    def test_compact_row_metadata_and_logical_reads(self):
+        cache = self.root / "row_metadata_cache"
+        fields = ("indices", "offsets", "values")
+        for layout in ("csr", "sliced_ell"):
+            manifests = set()
+            reference = None
+            sizes = {}
+            for maps, offsets in ((False, False), (True, False), (False, True), (True, True)):
+                with self.subTest(layout=layout, maps=maps, offsets=offsets):
+                    options = dict(cache_directory=cache, packing=layout, tune=False, sort_window=64,
+                                   compact_row_maps=maps, compact_row_offsets=offsets)
+                    with self.io.autoload(self.paths[0], **options) as ds:
+                        status = ds.wait(30)
+                        self.assertTrue(status["complete"])
+                        manifest = status["manifest"]
+                        manifests.add(manifest)
+                        part = ds.next_part(timeout=1)
+                        live = ds.read(0, 0, part["count"], source_precision=False)
+                    on_disk = self.io.read_part(part["path"])
+                    sizes[maps, offsets] = Path(part["path"]).stat().st_size
+                    map_bits = 0 if layout == "csr" else (8 if maps else 32)
+                    map_window = min(64, part["count"]) if layout == "sliced_ell" and maps else 0
+                    offset_bits = 16 if offsets else 64
+                    geometry = ("row_map_bits", "row_map_window", "row_offset_bits")
+                    expected = (map_bits, map_window, offset_bits)
+                    self.assertEqual(tuple(part[field] for field in geometry), expected)
+                    self.assertEqual(tuple(getattr(on_disk, field) for field in geometry), expected)
+                    with self.io.open_collection(manifest) as replay:
+                        reopened = replay.read(0, 0, part["count"], timeout=30)
+                    if reference is None:
+                        reference = on_disk
+                    for batch in (on_disk, live, reopened):
+                        self.assertEqual(batch.indices.dtype, np.dtype("uint32"))
+                        self.assertEqual(batch.offsets.dtype, np.dtype("uint64"))
+                        for field in fields:
+                            np.testing.assert_array_equal(getattr(batch, field), getattr(reference, field))
+            self.assertEqual(len(manifests), 4)
+            self.assertLess(sizes[False, True], sizes[False, False])
+            if layout == "csr":
+                self.assertEqual(sizes[True, True], sizes[False, True])
+            else:
+                self.assertLess(sizes[True, True], sizes[False, True])
+
+    def test_csr_start_and_explicit_sorted_sell(self):
         mex = self.root / "skewed"
         mex.mkdir()
         (mex / "features.tsv").write_text("".join(f"g{i}\tg{i}\n" for i in range(128)))
@@ -117,14 +180,14 @@ class AutoloadTest(unittest.TestCase):
                   for feature in range(count)]
         (mex / "matrix.mtx").write_text("".join(lines))
         slots = []
-        for geometry in ({}, {"sort_window": 0}):
-            with self.io.autoload(mex, cache_directory=False, **geometry) as ds:
+        with self.io.autoload(mex, cache_directory=False) as ds:
+            self.assertEqual(ds.next_part(timeout=30)["layout"], "csr")
+        for window in (256, 0):
+            with self.io.autoload(mex, cache_directory=False, packing="sliced_ell",
+                                  sort_window=window, tune=False) as ds:
                 part = ds.next_part(timeout=30)
                 self.assertEqual(part["layout"], "sliced_ell")
                 slots.append(self.io.read_part(part["path"]).packed_slots)
-                ds.wait(30)
-                seed = ds.source_info(0)["optimization"]["seed_sort_window"]
-                self.assertEqual(bool(seed), not geometry)
         self.assertLess(slots[0], slots[1] // 2)
 
     def test_close_cancels_waiters(self):

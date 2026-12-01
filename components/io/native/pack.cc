@@ -8,6 +8,7 @@ namespace {
 using tensor::base::device::SlicedEllLayout;
 using tensor::base::device::SlicedEllShape;
 using tensor::base::device::SlicedEllView;
+using tensor::base::device::SlicedEllArrays;
 
 uint64_t row_count(const MatrixView &view) noexcept {
     return view.layout == Layout::csc ? view.block.columns.count : view.block.rows.count;
@@ -87,10 +88,24 @@ bool add_array(size_t *bytes, uint64_t count, size_t width) noexcept {
         && !__builtin_add_overflow(*bytes, n, bytes);
 }
 
-bool csr_bytes(uint64_t rows, uint64_t entries, size_t *bytes) noexcept {
-    *bytes = 0;
-    return rows != UINT64_MAX && add_array(bytes, rows+1, 8) &&
-        add_array(bytes, entries, 4) && add_array(bytes, entries, 2);
+size_t column_width(bool compact) noexcept { return compact ? 2 : 4; }
+
+bool csr_bytes(uint64_t rows, uint64_t entries, size_t *bytes, bool columns = false,
+               bool offsets = false) noexcept {
+    size_t prefix;
+    if (!detail::prefix_bytes(rows, entries, offsets, &prefix)) return false;
+    const size_t width = column_width(columns);
+    // The row count is bounded by UINT32_MAX. Keep its aligned extent wide
+    // until confirming that it is addressable by this host.
+    const uint64_t aligned = (uint64_t(prefix)+width-1)&~uint64_t(width-1);
+    if (aligned > SIZE_MAX) return false;
+    *bytes = size_t(aligned);
+    return add_array(bytes, entries, width) && add_array(bytes, entries, 2);
+}
+
+bool prepare_sell(SlicedEllShape shape, bool compact, SlicedEllLayout *layout) noexcept {
+    return (compact ? SlicedEllLayout::prepare_columns<uint16_t>(shape, layout)
+                    : SlicedEllLayout::prepare(shape, layout)) == memory::status::success;
 }
 
 bool sell_shape(const PartInfo &info, SlicedEllShape *shape) noexcept {
@@ -104,11 +119,13 @@ bool sell_shape(const PartInfo &info, SlicedEllShape *shape) noexcept {
 
 bool sell_layout(const PartInfo &info, SlicedEllLayout *layout) noexcept {
     SlicedEllShape shape;
-    if (!sell_shape(info, &shape) || SlicedEllLayout::prepare(shape, layout) != memory::status::success)
+    if (!sell_shape(info, &shape) || !prepare_sell(shape, info.compact_columns, layout))
         return false;
-    size_t bytes = detail::header_bytes;
-    return add_array(&bytes, layout->bytes(), 1) && add_array(&bytes, info.rows.count, 8)
-        && add_array(&bytes, info.rows.count+1, 8)
+    size_t bytes = detail::header_bytes, prefix;
+    return detail::prefix_bytes(info.rows.count, info.entries, info.compact_row_offsets, &prefix)
+        && add_array(&bytes, layout->bytes(), 1)
+        && add_array(&bytes, info.rows.count, 2*detail::row_map_width(info.compact_row_maps, info.row_window))
+        && add_array(&bytes, prefix, 1)
         && bytes == info.bytes;
 }
 
@@ -116,7 +133,7 @@ bool expected_size(const PartInfo &info) noexcept {
     if (info.layout == PartLayout::csr) {
         size_t bytes;
         return !info.slice_rows && !info.slice_count && !info.slots &&
-            csr_bytes(info.rows.count, info.entries, &bytes) &&
+            csr_bytes(info.rows.count, info.entries, &bytes, info.compact_columns, info.compact_row_offsets) &&
             info.bytes >= detail::header_bytes && bytes == info.bytes-detail::header_bytes;
     }
     SlicedEllLayout layout;
@@ -168,30 +185,130 @@ Status dimensions(const MatrixView &view) noexcept {
     return Status::ok;
 }
 
+template<class T>
+void sparse_column_bounds(const void *p, uint64_t n, uint64_t *first, uint64_t *last) noexcept {
+    const auto *indices = static_cast<const T *>(p);
+    uint64_t lo = UINT64_MAX, hi = 0;
+    for (uint64_t i = 0; i < n; ++i) {
+        const uint64_t j = uint64_t(indices[i]);
+        lo = j < lo ? j : lo; hi = j > hi ? j : hi;
+    }
+    *first = lo; *last = hi;
+}
+
+Status column_bounds(const MatrixView &view, uint32_t *base, uint32_t *span) noexcept {
+    const auto cols = column_count(view);
+    uint64_t lo = UINT64_MAX, hi = 0;
+    if (view.layout == Layout::dense) {
+        for (uint64_t row = 0; row < row_count(view); ++row) {
+            for (uint64_t col = 0; col < cols; ++col) {
+                if (!store_dense_value(dense_address(view, row, col), view.value)) continue;
+                lo = col < lo ? col : lo; hi = col > hi ? col : hi;
+            }
+        }
+    } else {
+        const auto *p = view.indices;
+        const auto n = view.entries;
+        switch (view.index) {
+        case ScalarType::boolean:
+        case ScalarType::u8: sparse_column_bounds<uint8_t>(p,n,&lo,&hi); break;
+        case ScalarType::i8: sparse_column_bounds<int8_t>(p,n,&lo,&hi); break;
+        case ScalarType::u16: sparse_column_bounds<uint16_t>(p,n,&lo,&hi); break;
+        case ScalarType::i16: sparse_column_bounds<int16_t>(p,n,&lo,&hi); break;
+        case ScalarType::u32: sparse_column_bounds<uint32_t>(p,n,&lo,&hi); break;
+        case ScalarType::i32: sparse_column_bounds<int32_t>(p,n,&lo,&hi); break;
+        case ScalarType::u64: sparse_column_bounds<uint64_t>(p,n,&lo,&hi); break;
+        case ScalarType::i64: sparse_column_bounds<int64_t>(p,n,&lo,&hi); break;
+        default: return Status::invalid_argument;
+        }
+    }
+    // A nonempty sparse view can carry UINT64_MAX, which also leaves lo at its
+    // initial value. Reject out-of-range indices before treating it as empty.
+    if ((view.layout != Layout::dense && view.entries && hi >= cols) ||
+        (lo != UINT64_MAX && hi >= cols)) return Status::invalid_data;
+    *base = lo == UINT64_MAX ? 0 : uint32_t(lo);
+    *span = lo == UINT64_MAX ? 0 : uint32_t(hi-lo);
+    return Status::ok;
+}
+
 struct CsrArrays {
-    uint64_t *offsets;
-    uint32_t *indices;
+    void *indices;
     real::f16_t *values;
 };
 
-CsrArrays bind_csr(void *data, uint64_t rows, uint64_t entries) noexcept {
-    auto *offsets = static_cast<uint64_t *>(data);
-    auto *indices = reinterpret_cast<uint32_t *>(offsets+rows+1);
-    return {offsets, indices, reinterpret_cast<real::f16_t *>(indices+entries)};
+CsrArrays bind_csr(unsigned char *data, uint64_t rows, uint64_t entries, bool columns = false,
+                   bool offsets = false) noexcept {
+    size_t prefix = 0;
+    (void)detail::prefix_bytes(rows, entries, offsets, &prefix);
+    const size_t width = column_width(columns);
+    auto *indices = data+((prefix+width-1)&~(width-1));
+    return {indices, reinterpret_cast<real::f16_t *>(indices+entries*width)};
+}
+
+uint64_t row_prefix(const PartInfo &info, const unsigned char *p, uint64_t row) noexcept {
+    if (!info.compact_row_offsets) return load_value<uint64_t>(p+row*8);
+    if (row == info.rows.count) return info.entries;
+    const uint64_t g = row/detail::row_offset_group_size, i = row%detail::row_offset_group_size;
+    const size_t width = detail::anchor_width(info.entries);
+    p += detail::prefix_group(g, width);
+    const uint64_t base = !g ? 0 : width == 4 ? load_value<uint32_t>(p) : load_value<uint64_t>(p);
+    if (!i) return base;
+    const uint64_t delta = load_value<uint16_t>(p+(g ? width : 0)+(i-1)*2);
+    return base <= UINT64_MAX-delta ? base+delta : UINT64_MAX;
+}
+
+void store_prefix(const PartInfo &info, unsigned char *p, uint64_t row, uint64_t value) noexcept {
+    if (!info.compact_row_offsets) { __builtin_memcpy(p+row*8, &value, 8); return; }
+    if (!row || row == info.rows.count) return;
+    const uint64_t g = row/detail::row_offset_group_size, i = row%detail::row_offset_group_size;
+    const size_t width = detail::anchor_width(info.entries);
+    p += detail::prefix_group(g, width);
+    if (!i) { __builtin_memcpy(p, &value, width); return; }
+    const uint64_t base = !g ? 0 : width == 4 ? load_value<uint32_t>(p) : load_value<uint64_t>(p);
+    const uint16_t delta = uint16_t(value-base);
+    __builtin_memcpy(p+(g ? width : 0)+(i-1)*2, &delta, 2);
+}
+
+uint64_t mapped_row(const PartInfo &info, const unsigned char *map, uint64_t row) noexcept {
+    if (!info.compact_row_maps) return load_value<uint32_t>(map+row*4);
+    const uint64_t window = info.row_window;
+    if (!window) return row;
+    const uint64_t local = window <= 256 ? map[row] : load_value<uint16_t>(map+row*2);
+    return local >= window ? UINT64_MAX : row < window ? local : row-row%window+local;
+}
+
+void store_map(const PartInfo &info, unsigned char *map, uint64_t from, uint64_t to) noexcept {
+    const size_t width = detail::row_map_width(info.compact_row_maps, info.row_window);
+    if (!width) return;
+    const uint32_t value = uint32_t(info.compact_row_maps && to >= info.row_window ? to%info.row_window : to);
+    __builtin_memcpy(map+from*width, &value, width);
 }
 
 struct Row {
-    const uint32_t *indices = nullptr;
+    const void *indices = nullptr;
     const real::f16_t *values = nullptr;
     size_t entries = 0;
 };
 
 struct PartRows {
     CsrArrays csr{};
-    SlicedEllView sell{};
-    const uint32_t *inverse = nullptr;
-    const uint64_t *prefix = nullptr;
+    const unsigned *slice_row_offsets = nullptr, *slice_widths = nullptr, *slice_slot_offsets = nullptr;
+    const void *sell_indices = nullptr;
+    const real::f16_t *sell_values = nullptr;
+    const unsigned char *map = nullptr, *inverse = nullptr, *prefix = nullptr;
 };
+
+template<class Column>
+bool open_sell(const SlicedEllLayout &layout, void *data, PartRows *out) noexcept {
+    SlicedEllArrays<Column> arrays;
+    if (layout.bind_columns(data, layout.bytes(), &arrays) != memory::status::success) return false;
+    out->slice_row_offsets = arrays.slice_row_offsets;
+    out->slice_widths = arrays.slice_widths;
+    out->slice_slot_offsets = arrays.slice_slot_offsets;
+    out->sell_indices = arrays.col_idx;
+    out->sell_values = arrays.val;
+    return true;
+}
 
 bool open_rows(const PartInfo &info, const void *payload, size_t bytes, PartRows *out) noexcept {
     if (!payload || uintptr_t(payload)%part_alignment || bytes < info.bytes || !expected_size(info))
@@ -200,38 +317,42 @@ bool open_rows(const PartInfo &info, const void *payload, size_t bytes, PartRows
     if (!detail::decode_header(payload, &on_disk) || !detail::same_part(info, on_disk)) return false;
     auto *data = const_cast<unsigned char *>(static_cast<const unsigned char *>(payload))+detail::header_bytes;
     if (info.layout == PartLayout::csr) {
-        out->csr = bind_csr(data, info.rows.count, info.entries);
-        out->prefix = out->csr.offsets;
+        out->csr = bind_csr(data, info.rows.count, info.entries, info.compact_columns, info.compact_row_offsets);
+        out->prefix = data;
         return true;
     }
     SlicedEllLayout layout;
-    if (!sell_layout(info, &layout) ||
-        layout.bind(data, layout.bytes(), &out->sell) != memory::status::success) return false;
-    out->inverse = reinterpret_cast<const uint32_t *>(data+layout.bytes())+info.rows.count;
-    out->prefix = reinterpret_cast<const uint64_t *>(out->inverse+info.rows.count);
+    if (!sell_layout(info, &layout) || !(info.compact_columns ? open_sell<uint16_t>(layout, data, out)
+                                                           : open_sell<uint32_t>(layout, data, out))) return false;
+    const auto map_bytes = info.rows.count*detail::row_map_width(info.compact_row_maps, info.row_window);
+    out->map = data+layout.bytes();
+    out->inverse = out->map+map_bytes;
+    out->prefix = out->inverse+map_bytes;
     return true;
 }
 
 bool get_row(const PartInfo &info, const PartRows &part, uint64_t logical, Row *out) noexcept {
     if (logical >= info.rows.count) return false;
+    const size_t index_width = info.compact_columns ? 2 : 4;
     if (info.layout == PartLayout::csr) {
-        const auto first = part.csr.offsets[logical], end = part.csr.offsets[logical+1];
+        const auto first = row_prefix(info, part.prefix, logical), end = row_prefix(info, part.prefix, logical+1);
         if (end < first || end > info.entries) return false;
-        *out = {part.csr.indices+first, part.csr.values+first, size_t(end-first)};
+        const auto *indices = static_cast<const unsigned char *>(part.csr.indices)+first*index_width;
+        *out = {indices, part.csr.values+first, size_t(end-first)};
         return true;
     }
-    const size_t physical = part.inverse[logical];
+    const auto physical = mapped_row(info, part.inverse, logical);
     if (physical >= info.rows.count) return false;
     const auto slice = physical/info.slice_rows;
-    const auto width = part.sell.slice_widths[slice];
-    const uint64_t first = uint64_t(part.sell.slice_slot_offsets[slice]) + (physical%info.slice_rows)*uint64_t(width);
+    const auto width = part.slice_widths[slice];
+    const uint64_t first = uint64_t(part.slice_slot_offsets[slice]) + (physical%info.slice_rows)*uint64_t(width);
     if (first > info.slots || width > info.slots-first) return false;
-    const auto start = part.prefix[logical], end = part.prefix[logical+1];
+    const auto start = row_prefix(info, part.prefix, logical), end = row_prefix(info, part.prefix, logical+1);
     if (end < start || end > info.entries || end-start > width) return false;
     if (!width) { *out = {}; return true; }
-    const auto *indices = part.sell.col_idx+first;
+    const auto *indices = static_cast<const unsigned char *>(part.sell_indices)+first*index_width;
     const size_t entries = size_t(end-start);
-    *out = {indices, part.sell.val+first, entries};
+    *out = {indices, part.sell_values+first, entries};
     return true;
 }
 
@@ -243,9 +364,16 @@ MatrixInfo input_info(const PartInfo &info) noexcept {
 
 } // namespace
 
+Status measure_columns(const MatrixView &view, uint32_t *base, uint32_t *span) noexcept {
+    if (!base || !span) return Status::invalid_argument;
+    const auto status = dimensions(view);
+    return status == Status::ok ? column_bounds(view, base, span) : status;
+}
+
 Status pack_requirements(const MatrixView &view, PartLayout kind, layout::SlicedEllPackOptions options,
-                         PackRequirements *out) noexcept {
-    if (!out || (kind != PartLayout::csr && kind != PartLayout::sliced_ell)) return Status::invalid_argument;
+                         PackRequirements *out, IndexPacking encoding, RowPacking row_packing) noexcept {
+    if (!out || (kind != PartLayout::csr && kind != PartLayout::sliced_ell) ||
+        (encoding != IndexPacking::u32 && encoding != IndexPacking::automatic)) return Status::invalid_argument;
     auto status = dimensions(view);
     if (status != Status::ok) return status;
     const uint64_t rows = row_count(view), cols = column_count(view);
@@ -253,8 +381,13 @@ Status pack_requirements(const MatrixView &view, PartLayout kind, layout::Sliced
     if (kind == PartLayout::sliced_ell && (!height || (options.reorder_rows && !options.sort_window)))
         return Status::invalid_argument;
 
-    uint64_t entries = 0, slots = 0, longest = 0, slice_max = 0;
+    bool compact_offsets = row_packing.compact_row_offsets;
+    uint64_t entries = 0, slots = 0, longest = 0, slice_max = 0, anchor = 0;
     for (uint64_t row = 0; row < rows; ++row) {
+        if (compact_offsets) {
+            if (row%detail::row_offset_group_size == 0) anchor = entries;
+            else compact_offsets = entries-anchor <= UINT16_MAX;
+        }
         uint64_t end;
         const uint64_t n = row_length(view, row, entries, &end);
         if (n == UINT64_MAX || n > UINT32_MAX) return Status::invalid_data;
@@ -270,9 +403,25 @@ Status pack_requirements(const MatrixView &view, PartLayout kind, layout::Sliced
         }
     }
     if (view.layout != Layout::dense && entries != view.entries) return Status::invalid_data;
-    size_t compact_bytes;
-    if (!csr_bytes(rows, entries, &compact_bytes)) return Status::capacity;
     PackRequirements result{0, detail::header_bytes};
+    result.entries = entries;
+    result.compact_row_offsets = compact_offsets;
+    if (kind == PartLayout::sliced_ell && row_packing.compact_row_maps) {
+        const uint64_t window = !options.reorder_rows ? 0 : options.sort_window < rows ? options.sort_window : rows;
+        result.compact_row_maps = window <= 65536;
+        result.row_window = result.compact_row_maps && window > 1 ? uint32_t(window) : 0;
+    }
+    if (encoding == IndexPacking::automatic) {
+        uint32_t span;
+        status = column_bounds(view, &result.column_base, &span);
+        if (status != Status::ok) return status;
+        result.compact_columns = span <= UINT16_MAX-unsigned(kind == PartLayout::sliced_ell);
+        if (!result.compact_columns) result.column_base = 0;
+    }
+    size_t compact_bytes;
+    if (!csr_bytes(rows, entries, &compact_bytes, kind == PartLayout::csr && result.compact_columns,
+                   kind == PartLayout::csr && result.compact_row_offsets))
+        return Status::capacity;
     if (kind == PartLayout::csr) {
         if (!add_array(&result.payload_bytes, compact_bytes, 1)) return Status::capacity;
     } else {
@@ -286,11 +435,13 @@ Status pack_requirements(const MatrixView &view, PartLayout kind, layout::Sliced
         if (slots > UINT32_MAX) return Status::capacity;
         const unsigned slices = unsigned(rows/height+(rows%height != 0));
         SlicedEllLayout layout;
-        if (SlicedEllLayout::prepare({unsigned(rows), unsigned(cols), unsigned(entries), slices,
-                height, size_t(slots)}, &layout) != memory::status::success ||
+        size_t prefix;
+        if (!prepare_sell({unsigned(rows), unsigned(cols), unsigned(entries), slices,
+                height, size_t(slots)}, result.compact_columns, &layout) ||
+            !detail::prefix_bytes(rows, entries, result.compact_row_offsets, &prefix) ||
             !add_array(&result.payload_bytes, layout.bytes(), 1) ||
-            !add_array(&result.payload_bytes, rows, 8) ||
-            !add_array(&result.payload_bytes, rows+1, 8)) return Status::capacity;
+            !add_array(&result.payload_bytes, rows, 2*detail::row_map_width(result.compact_row_maps, result.row_window)) ||
+            !add_array(&result.payload_bytes, prefix, 1)) return Status::capacity;
         if (!add_array(&result.workspace_bytes, rows, 8+2*sizeof(layout::SlicedEllRow)) ||
             !add_array(&result.workspace_bytes, slices, sizeof(layout::SlicedEllSlice)) ||
             (!direct_sell(view) && (!add_array(&result.workspace_bytes, 1, 7) ||
@@ -301,12 +452,13 @@ Status pack_requirements(const MatrixView &view, PartLayout kind, layout::Sliced
 }
 
 Status pack(const MatrixView &view, PartInfo *out, layout::SlicedEllPackOptions options,
-            void *workspace, size_t temporary, void *payload, size_t capacity) noexcept {
+            void *workspace, size_t temporary, void *payload, size_t capacity, IndexPacking encoding,
+            RowPacking row_packing) noexcept {
     if (!out || !out->source_generation || out->rows.count != row_count(view)
         || out->rows.first > UINT64_MAX-out->rows.count || out->columns != column_count(view) ||
         (view.value != ScalarType::f16 && !options.allow_fp16_conversion)) return Status::invalid_argument;
     PackRequirements needed;
-    auto status = pack_requirements(view, out->layout, options, &needed);
+    auto status = pack_requirements(view, out->layout, options, &needed, encoding, row_packing);
     if (status != Status::ok) return status;
     if (capacity < needed.payload_bytes || temporary < needed.workspace_bytes) return Status::capacity;
     if (!payload || uintptr_t(payload)%part_alignment ||
@@ -321,6 +473,12 @@ Status pack(const MatrixView &view, PartInfo *out, layout::SlicedEllPackOptions 
     info.validation = view.validation;
     info.slice_count = info.slice_rows = 0;
     info.slots = 0;
+    info.column_base = needed.column_base;
+    info.compact_columns = needed.compact_columns;
+    info.row_window = needed.row_window;
+    info.compact_row_maps = needed.compact_row_maps;
+    info.compact_row_offsets = needed.compact_row_offsets;
+    info.entries = needed.entries;
     const uint64_t rows = info.rows.count, cols = info.columns;
     const bool sell = info.layout == PartLayout::sliced_ell;
     const bool direct = sell && direct_sell(view);
@@ -335,70 +493,98 @@ Status pack(const MatrixView &view, PartInfo *out, layout::SlicedEllPackOptions 
     auto *physical = logical ? logical+rows : nullptr;
     auto *slice_storage = physical ? reinterpret_cast<layout::SlicedEllSlice *>(physical+rows) : nullptr;
     const auto csr_addr = sell && !direct ? (uintptr_t(slice_storage+slices)+7u)&~uintptr_t(7) : uintptr_t(data_bytes);
-    auto *csr_data = reinterpret_cast<void *>(csr_addr);
+    auto *csr_data = reinterpret_cast<unsigned char *>(csr_addr);
+    auto csr_info = info;
+    csr_info.compact_row_offsets &= !sell;
 
     uint64_t entries = 0;
     for (uint64_t row = 0; row < rows; ++row) {
         uint64_t end;
         const auto length = row_length(view, row, entries, &end);
         if (length == UINT64_MAX) return Status::invalid_data;
-        if (!direct) static_cast<uint64_t *>(csr_data)[row] = entries;
+        if (!direct) store_prefix(csr_info, csr_data, row, entries);
         if (sell) {
             lengths[row] = unsigned(length);
             logical[row] = {row, info.rows.first+row};
         }
         entries = end;
     }
+    if (entries != info.entries) return Status::invalid_data;
     CsrArrays csr{};
     if (!direct) {
-        csr = bind_csr(csr_data, rows, entries);
-        csr.offsets[rows] = entries;
+        csr = bind_csr(csr_data, rows, entries, !sell && info.compact_columns, csr_info.compact_row_offsets);
+        store_prefix(csr_info, csr_data, rows, entries);
+        size_t prefix;
+        if (!detail::prefix_bytes(rows, entries, csr_info.compact_row_offsets, &prefix)) return Status::capacity;
+        auto *indices = static_cast<unsigned char *>(csr.indices);
+        __builtin_memset(csr_data+prefix, 0, size_t(indices-(csr_data+prefix)));
     }
-    info.entries = entries;
-    for (uint64_t row = 0; !direct && row < rows; ++row) {
-        if (dense) {
-            size_t at = size_t(csr.offsets[row]);
-            for (uint64_t col = 0; col < cols; ++col) {
-                const auto *p = dense_address(view, row, col);
-                if (!store_dense_value(p, view.value)) continue;
-                csr.indices[at] = unsigned(col);
-                if (!fp16(p, view.value, csr.values+at)) return Status::capacity;
-                ++at;
+    if (!direct) {
+        const auto fill_csr = [&]<class Column>(Column *indices, uint32_t base) noexcept {
+            for (uint64_t row = 0; row < rows; ++row) {
+                if (dense) {
+                    size_t at = size_t(row_prefix(csr_info, csr_data, row));
+                    for (uint64_t col = 0; col < cols; ++col) {
+                        const auto *p = dense_address(view, row, col);
+                        if (!store_dense_value(p, view.value)) continue;
+                        indices[at] = Column(col-base);
+                        if (!fp16(p, view.value, csr.values+at)) return Status::capacity;
+                        ++at;
+                    }
+                } else {
+                    const auto end = row_prefix(csr_info, csr_data, row+1);
+                    for (uint64_t at = row_prefix(csr_info, csr_data, row); at < end; ++at) {
+                        const auto col = integer(view.indices, view.index, at);
+                        if (col >= cols) return Status::invalid_data;
+                        indices[at] = Column(col-base);
+                        if (!fp16(values+at*value_width, view.value, csr.values+at)) return Status::capacity;
+                    }
+                }
             }
-        } else {
-            for (uint64_t at = csr.offsets[row]; at < csr.offsets[row+1]; ++at) {
-                const auto col = integer(view.indices, view.index, at);
-                if (col >= cols) return Status::invalid_data;
-                csr.indices[at] = unsigned(col);
-                if (!fp16(values+at*value_width, view.value, csr.values+at)) return Status::capacity;
-            }
-        }
+            return Status::ok;
+        };
+        status = !sell && info.compact_columns ? fill_csr(static_cast<uint16_t *>(csr.indices), info.column_base)
+                                              : fill_csr(static_cast<uint32_t *>(csr.indices), 0);
+        if (status != Status::ok) return status;
     }
     if (sell) {
         layout::SlicedEllPackPlan plan;
         if (layout::plan_sliced_ell(lengths, size_t(rows), size_t(cols), options, order, size_t(rows),
                 slice_storage, slices, &plan) != memory::status::success) return Status::capacity;
-        const auto *offsets = direct ? static_cast<const uint64_t *>(view.offsets) : csr.offsets;
-        const auto *indices = direct ? static_cast<const uint32_t *>(view.indices) : csr.indices;
+        const auto *offsets = direct ? static_cast<const uint64_t *>(view.offsets)
+                                     : reinterpret_cast<const uint64_t *>(csr_data);
+        const auto *indices = static_cast<const uint32_t *>(direct ? view.indices : csr.indices);
         const auto *values = direct ? static_cast<const real::f16_t *>(view.values) : csr.values;
         tensor::base::CompressedView<uint32_t, const real::f16_t, uint64_t> input{
             {rows, cols, entries, tensor::base::CompressedAxis::row, offsets, indices}, values};
-        if (layout::pack_sliced_ell(plan, input, logical, data_bytes, plan.layout.bytes(), physical, size_t(rows))
-                != memory::status::success) return Status::invalid_data;
-        auto *map = reinterpret_cast<uint32_t *>(data_bytes+plan.layout.bytes());
+        auto storage = plan.layout;
+        if (info.compact_columns && !prepare_sell(plan.shape, true, &storage)) return Status::capacity;
+        const auto packed = info.compact_columns
+            ? layout::detail::pack_sliced_ell_columns<uint16_t>(plan, storage, info.column_base,
+                input, logical, data_bytes, storage.bytes(), physical, size_t(rows))
+            : layout::pack_sliced_ell(plan, input, logical, data_bytes, storage.bytes(), physical, size_t(rows));
+        if (packed != memory::status::success) return Status::invalid_data;
+        auto *map = data_bytes+storage.bytes();
+        const size_t map_bytes = size_t(rows)*detail::row_map_width(info.compact_row_maps, info.row_window);
+        auto *inverse = map+map_bytes;
         for (uint64_t p = 0; p < rows; ++p) {
-            map[p] = unsigned(physical[p].logical_position);
-            map[rows+map[p]] = unsigned(p);
+            const auto logical = physical[p].logical_position;
+            store_map(info, map, p, logical);
+            store_map(info, inverse, logical, p);
         }
-        auto *prefix = reinterpret_cast<uint64_t *>(map+2*rows);
-        __builtin_memcpy(prefix, offsets, size_t(rows+1)*8);
+        auto *prefix = inverse+map_bytes;
+        size_t prefix_size;
+        if (!detail::prefix_bytes(rows, entries, info.compact_row_offsets, &prefix_size)) return Status::capacity;
+        if (info.compact_row_offsets) {
+            for (uint64_t row = 1; row < rows; ++row) store_prefix(info, prefix, row, offsets[row]);
+        } else __builtin_memcpy(prefix, offsets, prefix_size);
         info.slice_rows = options.slice_rows;
         info.slice_count = slices;
         info.slots = plan.shape.slots;
-        info.bytes = detail::header_bytes+plan.layout.bytes()+size_t(2*rows+1)*8;
+        info.bytes = detail::header_bytes+storage.bytes()+2*map_bytes+prefix_size;
     } else {
         size_t bytes;
-        if (!csr_bytes(rows, entries, &bytes)) return Status::capacity;
+        if (!csr_bytes(rows, entries, &bytes, info.compact_columns, info.compact_row_offsets)) return Status::capacity;
         info.bytes = detail::header_bytes+bytes;
     }
     if (!detail::encode_header(info, payload)) return Status::invalid_data;
@@ -407,12 +593,50 @@ Status pack(const MatrixView &view, PartInfo *out, layout::SlicedEllPackOptions 
 }
 
 Status bind_sell(const PartInfo &info, void *payload, size_t bytes,
-                 SlicedEllView *out, const uint32_t **map) noexcept {
+                 SlicedEllView *out, const uint32_t **map, uint32_t *wide_columns, size_t wide_capacity,
+                 uint32_t *wide_rows, size_t wide_rows_capacity) noexcept {
     if (!out || info.layout != PartLayout::sliced_ell) return Status::invalid_argument;
     PartRows part;
     if (!open_rows(info, payload, bytes, &part)) return Status::invalid_data;
-    *out = part.sell;
-    if (map) *map = part.inverse-info.rows.count;
+    auto *columns = static_cast<uint32_t *>(const_cast<void *>(part.sell_indices));
+    io::detail::Span packed, wide_cols{}, wide_map{};
+    if (!io::detail::span(payload, info.bytes, part_alignment, &packed)) return Status::invalid_argument;
+    if (map && info.compact_row_maps && info.rows.count) {
+        if (!wide_rows || wide_rows_capacity < info.rows.count) return Status::capacity;
+        size_t width = 0;
+        if (!add_array(&width, info.rows.count, sizeof(uint32_t)) ||
+            !io::detail::span(wide_rows, width, alignof(uint32_t), &wide_map) ||
+            io::detail::overlap(wide_map, packed)) return Status::invalid_argument;
+    }
+    if (info.compact_columns && info.slots) {
+        if (!wide_columns || wide_capacity < info.slots) return Status::capacity;
+        size_t width = 0;
+        if (!add_array(&width, info.slots, sizeof(uint32_t)) ||
+            !io::detail::span(wide_columns, width, alignof(uint32_t), &wide_cols) ||
+            io::detail::overlap(wide_cols, packed) ||
+            io::detail::overlap(wide_cols, wide_map)) return Status::invalid_argument;
+        const auto *indices = static_cast<const uint16_t *>(part.sell_indices);
+        const auto max_delta = info.columns-1-info.column_base;
+        bool invalid = false;
+        for (size_t j = 0; j < info.slots; ++j) {
+            const auto idx = indices[j];
+            invalid |= idx != UINT16_MAX && idx > max_delta;
+            wide_columns[j] = idx == UINT16_MAX ? tensor::base::sliced_ell_invalid_col : info.column_base+idx;
+        }
+        if (invalid) return Status::invalid_data;
+        columns = wide_columns;
+    }
+    if (map && info.compact_row_maps) {
+        for (uint64_t row = 0; row < info.rows.count; ++row) {
+            const auto mapped = mapped_row(info, part.map, row);
+            if (mapped >= info.rows.count) return Status::invalid_data;
+            wide_rows[row] = uint32_t(mapped);
+        }
+    }
+    *out = {unsigned(info.rows.count), unsigned(info.columns), unsigned(info.entries), info.slice_count,
+        info.slice_rows, const_cast<unsigned *>(part.slice_row_offsets), const_cast<unsigned *>(part.slice_widths),
+        const_cast<unsigned *>(part.slice_slot_offsets), columns, const_cast<real::f16_t *>(part.sell_values)};
+    if (map) *map = info.compact_row_maps ? wide_rows : reinterpret_cast<const uint32_t *>(part.map);
     return Status::ok;
 }
 
@@ -424,7 +648,7 @@ Status read_rows_requirements(const PartInfo &info, const void *payload, size_t 
     PartRows part;
     if (!open_rows(info, payload, bytes, &part)) return Status::invalid_data;
     const auto first = range.first-info.rows.first;
-    const auto begin = part.prefix[first], end = part.prefix[first+range.count];
+    const auto begin = row_prefix(info, part.prefix, first), end = row_prefix(info, part.prefix, first+range.count);
     if (end < begin || end > info.entries) return Status::invalid_data;
     auto status = plan_block(input_info(info), {{first, range.count}, {0,info.columns}}, end-begin, out);
     if (status == Status::ok) out->block.rows = range;
@@ -454,18 +678,37 @@ Status read_rows(const PartInfo &info, const void *payload, size_t bytes, Range 
     auto *pp = static_cast<uint64_t *>(buffers.offsets);
     auto *jj = static_cast<uint32_t *>(buffers.indices);
     auto *xx = static_cast<real::f16_t *>(buffers.values);
-    size_t entries = 0;
-    pp[0] = 0;
-    for (uint64_t i = 0; i < range.count; ++i) {
-        Row row;
-        if (!get_row(info, part, first+i, &row)) return Status::invalid_data;
-        if (row.entries) {
-            __builtin_memcpy(jj+entries, row.indices, row.entries*sizeof(*jj));
-            __builtin_memcpy(xx+entries, row.values, row.entries*sizeof(*xx));
+    const auto copy_rows = [&]<bool Compact>() noexcept {
+        const auto max_delta = uint32_t(info.columns ? info.columns-1-info.column_base : 0);
+        const auto limit = info.layout == PartLayout::sliced_ell && max_delta >= UINT16_MAX
+            ? UINT16_MAX-1u : max_delta;
+        size_t entries = 0;
+        pp[0] = 0;
+        for (uint64_t i = 0; i < range.count; ++i) {
+            Row row;
+            if (!get_row(info, part, first+i, &row) || row.entries > plan.entries-entries)
+                return Status::invalid_data;
+            if (row.entries) {
+                if constexpr (Compact) {
+                    const auto *indices = static_cast<const uint16_t *>(row.indices);
+                    auto *dst = jj+entries;
+                    bool invalid = false;
+                    for (size_t j = 0; j < row.entries; ++j) {
+                        const auto idx = indices[j];
+                        invalid |= idx > limit;
+                        dst[j] = info.column_base+idx;
+                    }
+                    if (invalid) return Status::invalid_data;
+                } else __builtin_memcpy(jj+entries, row.indices, row.entries*sizeof(*jj));
+                __builtin_memcpy(xx+entries, row.values, row.entries*sizeof(*xx));
+            }
+            entries += row.entries;
+            pp[i+1] = entries;
         }
-        entries += row.entries;
-        pp[i+1] = entries;
-    }
+        return entries == plan.entries ? Status::ok : Status::invalid_data;
+    };
+    status = info.compact_columns ? copy_rows.template operator()<true>() : copy_rows.template operator()<false>();
+    if (status != Status::ok) return status;
     plan.block.rows = range;
     *out = make_view(layout, plan, {buffers}, info.validation);
     return Status::ok;
@@ -474,42 +717,55 @@ Status read_rows(const PartInfo &info, const void *payload, size_t bytes, Range 
 bool detail::payload_valid(const PartInfo &info, const void *data, size_t bytes) noexcept {
     PartRows part;
     if (!open_rows(info, data, bytes, &part)) return false;
-    if (part.prefix[0] || part.prefix[info.rows.count] != info.entries) return false;
+    if (row_prefix(info, part.prefix, 0) || row_prefix(info, part.prefix, info.rows.count) != info.entries)
+        return false;
     if (info.layout == PartLayout::sliced_ell) {
-        const auto *map = part.inverse-info.rows.count;
         uint64_t slots = 0;
         for (unsigned s = 0; s < info.slice_count; ++s) {
             const uint64_t first = uint64_t(s)*info.slice_rows;
             const auto remain = info.rows.count-first;
-            if (part.sell.slice_slot_offsets[s] != slots || part.sell.slice_row_offsets[s] != first) return false;
-            slots += (remain < info.slice_rows ? remain : info.slice_rows)*part.sell.slice_widths[s];
+            if (part.slice_slot_offsets[s] != slots || part.slice_row_offsets[s] != first) return false;
+            slots += (remain < info.slice_rows ? remain : info.slice_rows)*part.slice_widths[s];
             if (slots > info.slots) return false;
         }
-        if (slots != info.slots || part.sell.slice_row_offsets[info.slice_count] != info.rows.count)
+        if (slots != info.slots || part.slice_row_offsets[info.slice_count] != info.rows.count)
             return false;
-        for (uint64_t i = 0; i < info.rows.count; ++i)
-            if (map[i] >= info.rows.count || part.inverse[map[i]] != i) return false;
-    }
-    uint64_t entries = 0;
-    for (uint64_t i = 0; i < info.rows.count; ++i) {
-        Row row;
-        if (!get_row(info, part, i, &row)) return false;
-        for (size_t j = 0; j < row.entries; ++j)
-            if (row.indices[j] >= info.columns) return false;
-        if (info.layout == PartLayout::sliced_ell) {
-            const auto width = part.sell.slice_widths[part.inverse[i]/info.slice_rows];
-            for (size_t j = row.entries; j < width; ++j)
-                if (row.indices[j] != tensor::base::sliced_ell_invalid_col ||
-                    __builtin_bit_cast(uint16_t, row.values[j]) != 0) return false;
+        for (uint64_t i = 0; i < info.rows.count; ++i) {
+            const auto logical = mapped_row(info, part.map, i);
+            if (logical >= info.rows.count || mapped_row(info, part.inverse, logical) != i) return false;
         }
-        if (__builtin_add_overflow(entries, row.entries, &entries)) return false;
     }
-    return entries == info.entries;
+    const auto validate_rows = [&]<class Column>() noexcept {
+        constexpr Column padding = Column(~Column(0));
+        const bool sell = info.layout == PartLayout::sliced_ell;
+        const auto max_delta = uint32_t(info.columns ? info.columns-1-info.column_base : 0);
+        const auto limit = sell && max_delta >= padding ? uint32_t(padding)-1u : max_delta;
+        uint64_t entries = 0;
+        for (uint64_t i = 0; i < info.rows.count; ++i) {
+            Row row;
+            if (!get_row(info, part, i, &row)) return false;
+            const auto *indices = static_cast<const Column *>(row.indices);
+            bool invalid = false;
+            for (size_t j = 0; j < row.entries; ++j) invalid |= indices[j] > limit;
+            if (invalid) return false;
+            if (sell) {
+                const auto width = part.slice_widths[mapped_row(info, part.inverse, i)/info.slice_rows];
+                for (size_t j = row.entries; j < width; ++j)
+                    if (indices[j] != padding || __builtin_bit_cast(uint16_t, row.values[j]) != 0) return false;
+            }
+            if (__builtin_add_overflow(entries, row.entries, &entries)) return false;
+        }
+        return entries == info.entries;
+    };
+    return info.compact_columns ? validate_rows.template operator()<uint16_t>()
+                                : validate_rows.template operator()<uint32_t>();
 }
 
 bool detail::prefix_offset(const PartInfo &info, size_t *out) noexcept {
     if (!expected_size(info)) return false;
-    *out = info.layout == PartLayout::csr ? header_bytes : info.bytes-size_t(info.rows.count+1)*8;
+    size_t bytes;
+    if (!prefix_bytes(info.rows.count, info.entries, info.compact_row_offsets, &bytes)) return false;
+    *out = info.layout == PartLayout::csr ? header_bytes : info.bytes-bytes;
     return true;
 }
 

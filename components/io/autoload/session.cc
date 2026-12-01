@@ -37,11 +37,18 @@ constexpr size_t path_capacity = sizeof(Part::path);
 constexpr unsigned max_workers = 32;
 
 #if CELLERATOR_AUTOLOAD_NATIVE
+constexpr uint64_t cached_read_gap_ns = 20000000;
+
 struct Assembly {
     size_t *order = nullptr;
     size_t original = 0, cursor = 0, pending = 0, failed_source = SIZE_MAX;
     unsigned failures = 0;
     bool busy = false, ordered = false;
+};
+
+struct VerifiedPart {
+    size_t sequence = 0;
+    native::detail::Verification receipt{};
 };
 #endif
 
@@ -66,6 +73,7 @@ struct OpenSource {
 
 struct State {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_t catalog_writer = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
     Options options{};
     Provider *providers = nullptr;
@@ -77,15 +85,26 @@ struct State {
     unsigned threads_count = 0;
     size_t read_scratch = 0, batch_budget = 0, base_bytes = 0, peak = 0, working = 0;
     uint64_t generation = 0, revision = 1, bytes = 0;
-    uint64_t part_budget = 0;
+    uint64_t part_budget = 0, catalog_pending = 0;
     uint64_t trials = 0, promotions = 0, rejected = 0;
     size_t part_count = 0, part_capacity = 0, restored_parts = 0;
     Catalog catalog{};
     detail::RuntimeSchedule runtime{};
 #if CELLERATOR_AUTOLOAD_NATIVE
+    pthread_mutex_t manifest_writer = PTHREAD_MUTEX_INITIALIZER;
     native::ManifestEntry *entries = nullptr, *directory = nullptr;
     uint64_t *commits = nullptr;
+    VerifiedPart *verifications = nullptr;
+    size_t verification_capacity = 0;
+    uint64_t cache_resume_ns = 0, cache_reads = 0;
+    size_t cached_readers = 0;
     Assembly assembly{};
+
+    // Part sequence numbers are append-only for the lifetime of the handle.
+    // Readers copy a receipt while holding the session lock.
+    VerifiedPart &verification(size_t sequence) noexcept {
+        return verifications[(sequence-1)%verification_capacity];
+    }
 #endif
     bool stopped = false, published = false, assembly_complete = false, materializing = false;
     int cache_lock = -1;
@@ -170,6 +189,19 @@ uint64_t file_bytes(const char *path, uint64_t fallback = 0) noexcept {
 bool cache_room(const State &s, uint64_t bytes) noexcept {
     return s.bytes <= s.part_budget && bytes <= s.part_budget-s.bytes;
 }
+
+#if CELLERATOR_AUTOLOAD_NATIVE
+// Called with the session lock held. Catalog replacement may temporarily
+// need two files. A part that could fit after the write waits for its outcome.
+Status part_room(State &s, uint64_t bytes) noexcept {
+    while (!s.stopped && !cache_room(s,bytes) && s.catalog_pending) {
+        const uint64_t retained = s.bytes-s.catalog_pending;
+        if (retained > s.part_budget || bytes > s.part_budget-retained) break;
+        (void)pthread_cond_wait(&s.changed,&s.lock);
+    }
+    return s.stopped ? Status::end : cache_room(s,bytes) ? Status::ok : Status::capacity;
+}
+#endif
 
 void account_file_change(State &s, uint64_t previous, uint64_t current) noexcept {
     if (current >= previous) s.bytes += current-previous;
@@ -257,7 +289,9 @@ Status make_directory(State &s) noexcept {
         if (!realpath(parent, absolute)) return Status::io_error;
         // Different precision, layout, and disk limits build independently.
         // Previously built indexes can consume more than a smaller limit.
-        const uint64_t policy[]{2,uint64_t(s.options.packing),s.options.allow_fp16_conversion,s.options.tune,
+        const uint64_t policy[]{(s.options.compact_columns ? 3u : 2u)
+                | (s.options.compact_row_maps ? 4u : 0u) | (s.options.compact_row_offsets ? 8u : 0u),
+            uint64_t(s.options.packing),s.options.allow_fp16_conversion,s.options.tune,
             s.options.slice_rows,s.options.sort_window,s.options.cache_bytes,s.options.adaptive_seed};
         uint64_t key = fingerprint(14695981039346656037ull,policy,sizeof(policy));
         bool reusable = true;
@@ -447,7 +481,16 @@ bool complete(const State &s) noexcept {
 #endif
 }
 
+#if CELLERATOR_AUTOLOAD_NATIVE
+bool cache_foreground(const State &s) noexcept {
+    return s.cached_readers || (s.cache_resume_ns && time_ns() < s.cache_resume_ns);
+}
+#endif
+
 bool foreground_waiting(const State &s) noexcept {
+#if CELLERATOR_AUTOLOAD_NATIVE
+    if (cache_foreground(s)) return true;
+#endif
     for (size_t i = 0; i < s.count; ++i)
         if (s.sources[i].demand) return true;
     return false;
@@ -455,6 +498,7 @@ bool foreground_waiting(const State &s) noexcept {
 
 #if CELLERATOR_AUTOLOAD_NATIVE
 bool assembly_foreground(const State &s) noexcept {
+    if (cache_foreground(s)) return true;
     for (size_t i = 0; i < s.count; ++i)
         if (s.sources[i].demand || s.sources[i].reading) return true;
     return false;
@@ -502,7 +546,7 @@ void consider_runtime_trial(State &s) noexcept {
 
 Work assign_runtime(State &s, bool foreground) noexcept {
     auto &r = s.runtime;
-    if (foreground || (r.started && r.failed)) return {};
+    if (foreground || r.interrupted || (r.started && r.failed)) return {};
     if (!r.started) {
         if (s.background) return {};
         r.start_wave(time_ns());
@@ -536,6 +580,9 @@ Work assign(State &s) noexcept {
         if (work.job != Job::none || !foreground) return work;
     }
     if (s.background >= s.runtime.schedule().workers) return {};
+#if CELLERATOR_AUTOLOAD_NATIVE
+    const bool cached = cache_foreground(s);
+#endif
     // Prioritize discovery, giving a requested source the next available worker.
     for (unsigned pass = 0; pass < 2; ++pass) {
         for (size_t j = 0; j < s.count; ++j) {
@@ -555,7 +602,12 @@ Work assign(State &s) noexcept {
             item.advancing = true; s.cursor = (i+1)%s.count;
             return {Job::advance,i};
         }
+#if CELLERATOR_AUTOLOAD_NATIVE
+        if (!cached || !item.opened_revision) refresh(s,item);
+        if (cached) continue;
+#else
         refresh(s,item);
+#endif
         if (s.runtime.scheduled && foreground) continue;
         if (item.info.stage == Stage::failed || !item.opened_revision || item.reading || item.demand) continue;
         if (item.alias != SIZE_MAX) { finish(s,item,Status::ok); continue; }
@@ -639,7 +691,7 @@ void probe(State &s, size_t i) noexcept {
     item.blocked_spool = !s.part_capacity ||
         (!s.options.allow_fp16_conversion && source.info.value != ScalarType::f16);
     const auto schedule = TuningSchedule{mib,4*mib,1,1,256,
-        s.options.packing == Packing::csr ? TuningLayout::csr : TuningLayout::sliced_ell,
+        s.options.packing == Packing::sliced_ell ? TuningLayout::sliced_ell : TuningLayout::csr,
         s.options.slice_rows,s.options.sort_window};
     (void)item.tuner.start({item.generation,1,tuning_hardware_id(),s.batch_budget,size_t(s.options.cache_bytes),
         s.options.workers ? s.options.workers : 1,2},
@@ -667,6 +719,26 @@ void advance(State &s, OpenSource &item) noexcept {
     changed(s);
 }
 
+// Only catalog publishers are serialized across this write. Queries can read
+// the installed tables, and data-part publishers share the reserved quota.
+void persist_catalog(State &s) noexcept {
+    const uint64_t reservation = s.catalog.serialized_bytes();
+    const uint64_t previous = file_bytes(s.metadata);
+    {
+        Lock guard(s.lock);
+        if (s.stopped || !cache_room(s,reservation)) return;
+        s.catalog_pending = reservation;
+        s.bytes += reservation;
+    }
+    (void)s.catalog.save(s.metadata,0,reservation);
+    const uint64_t current = file_bytes(s.metadata);
+    Lock guard(s.lock);
+    s.bytes -= reservation;
+    account_file_change(s,previous,current);
+    s.catalog_pending = 0;
+    changed(s);
+}
+
 void inspect_metadata(State &s, size_t index) noexcept {
     auto &item = s.sources[index];
     AxisTable rows, columns;
@@ -679,24 +751,29 @@ void inspect_metadata(State &s, size_t index) noexcept {
     }
     const auto left = row_cached ? Status::ok : rows.load(item.source,Axis::row,item.generation,s.batch_budget/4);
     const auto right = column_cached ? Status::ok : columns.load(item.source,Axis::column,item.generation,s.batch_budget/4);
-    Lock guard(s.lock);
-    if (!s.stopped) {
-        uint64_t revision = ++s.revision;
-        auto row_status = left;
-        auto col_status = right;
-        const char *capture = item.capture ? item.capture : item.source.capture_id;
-        if (!row_cached && left == Status::ok && row != AxisRole::unspecified)
-            row_status = s.catalog.publish(index,row,capture,&rows,revision);
-        if (!column_cached && right == Status::ok && column != AxisRole::unspecified)
-            col_status = s.catalog.publish(index,column,capture,&columns,revision);
-        item.info.catalog_complete = row_status == Status::ok && col_status == Status::ok;
-        item.metadata_revision = revision;
-        if (s.part_capacity && cache_room(s,0)) {
-            const auto previous = file_bytes(s.metadata);
-            (void)s.catalog.save(s.metadata,0,s.part_budget-s.bytes);
-            account_file_change(s,previous,file_bytes(s.metadata));
+    Lock writer(s.catalog_writer);
+    bool dirty = false;
+    {
+        Lock guard(s.lock);
+        if (!s.stopped) {
+            const uint64_t revision = ++s.revision;
+            auto row_status = left, col_status = right;
+            const char *capture = item.capture ? item.capture : item.source.capture_id;
+            if (!row_cached && left == Status::ok && row != AxisRole::unspecified) {
+                row_status = s.catalog.publish(index,row,capture,&rows,revision);
+                dirty |= row_status == Status::ok;
+            }
+            if (!column_cached && right == Status::ok && column != AxisRole::unspecified) {
+                col_status = s.catalog.publish(index,column,capture,&columns,revision);
+                dirty |= col_status == Status::ok;
+            }
+            item.info.catalog_complete = row_status == Status::ok && col_status == Status::ok;
+            item.metadata_revision = revision;
+            changed(s);
         }
     }
+    if (dirty && s.part_capacity) persist_catalog(s);
+    Lock guard(s.lock);
     item.catalogued = true;
     item.reading = false;
     changed(s);
@@ -782,6 +859,14 @@ layout::SlicedEllPackOptions pack_options(const State &s, TuningSchedule schedul
     return {schedule.slice_rows,schedule.sort_window,schedule.sort_window != 0,s.options.allow_fp16_conversion};
 }
 
+native::IndexPacking index_packing(const State &s) noexcept {
+    return s.options.compact_columns ? native::IndexPacking::automatic : native::IndexPacking::u32;
+}
+
+native::RowPacking row_packing(const State &s) noexcept {
+    return {s.options.compact_row_maps,s.options.compact_row_offsets};
+}
+
 native::PartLayout native_layout(TuningSchedule schedule) noexcept {
     return schedule.layout == TuningLayout::csr ? native::PartLayout::csr : native::PartLayout::sliced_ell;
 }
@@ -791,12 +876,13 @@ Status build_payload(const State &s, MatrixView view, native::PartInfo &part, Tu
     part.layout = native_layout(schedule);
     const auto options = pack_options(s,schedule);
     native::PackRequirements required;
-    auto status = native::pack_requirements(view,part.layout,options,&required);
+    auto status = native::pack_requirements(view,part.layout,options,&required,index_packing(s),row_packing(s));
     if (status != Status::ok) return status;
     auto *workspace = arena.take(required.workspace_bytes,32);
     auto *output = arena.take(required.payload_bytes,32);
     if (!arena.fit) return Status::capacity;
-    status = native::pack(view,&part,options,workspace,required.workspace_bytes,output,required.payload_bytes);
+    status = native::pack(view,&part,options,workspace,required.workspace_bytes,output,required.payload_bytes,
+                          index_packing(s),row_packing(s));
     if (status == Status::ok) { *payload = output; *used = arena.cursor; }
     return status;
 }
@@ -808,47 +894,68 @@ Status publish(State &s, size_t index, native::PartInfo info, void *payload, siz
         s.batch_budget-memory-info.bytes < 4096)
         return Status::capacity;
     char path[path_capacity];
+    uint64_t part_revision;
     {
         Lock guard(s.lock);
-        if (s.stopped) return Status::end;
-        if (s.part_count == s.part_capacity || !cache_room(s,reservation)) return Status::capacity;
-        const auto before = file_bytes(s.manifest);
-        const auto after = uint64_t(native::manifest_file_budget(s.part_count+1));
-        if (after > before && after-before > s.part_budget-s.bytes-reservation) return Status::capacity;
-        const auto sealed = native::seal_part(&info,payload,info.bytes,++s.revision);
-        if (sealed != Status::ok) return sealed;
-        const int n = snprintf(entry.path,sizeof(entry.path),"part.%016llx.cspack",
-                               static_cast<unsigned long long>(info.revision));
-        if (n <= 0 || size_t(n) >= sizeof(entry.path) || !format_path(path,s.path,entry.path)) return Status::capacity;
+        const auto room = part_room(s,reservation);
+        if (room != Status::ok) return room;
+        if (s.part_count == s.part_capacity || s.revision > UINT64_MAX-3) return Status::capacity;
+        part_revision = ++s.revision;
         s.bytes += reservation;
     }
+    const int n = snprintf(entry.path,sizeof(entry.path),"part.%016llx.cspack",
+                           static_cast<unsigned long long>(part_revision));
+    auto status = n > 0 && size_t(n) < sizeof(entry.path) && format_path(path,s.path,entry.path)
+        ? native::seal_part(&info,payload,info.bytes,part_revision) : Status::capacity;
+    native::detail::Verification verified{};
     const uint64_t write_start = time_ns();
-    const auto status = native::write_part(path,info,payload,info.bytes);
+    if (status == Status::ok)
+        status = native::detail::write_part(path,info,payload,info.bytes,
+            s.verification_capacity ? &verified : nullptr,write_start);
     const uint64_t write_elapsed = time_ns()-write_start;
-    Lock guard(s.lock);
-    s.bytes -= reservation;
-    if (status != Status::ok) return Status::capacity;
-    const auto actual = file_bytes(path,reservation);
-    s.bytes += actual;
-    const auto discard = [&]() noexcept {
-        if (unlink(path) == 0) s.bytes -= actual;
-    };
-    if (s.stopped || s.part_count == s.part_capacity) {
-        discard();
-        return s.stopped ? Status::end : Status::capacity;
+    if (status != Status::ok) {
+        Lock guard(s.lock);
+        s.bytes -= reservation;
+        return Status::capacity;
     }
+
+    // Only writers wait for the manifest commit. Previously published entries
+    // and their files remain readable while an append is being made durable.
+    Lock writer(s.manifest_writer);
+    const auto actual = file_bytes(path,reservation);
     const auto before = file_bytes(s.manifest);
-    const auto after = uint64_t(native::manifest_file_budget(s.part_count+1));
-    if (after > before && !cache_room(s,after-before)) { discard(); return Status::capacity; }
+    uint64_t growth = 0, revision = 0;
+    size_t count = 0;
+    {
+        Lock guard(s.lock);
+        s.bytes -= reservation;
+        s.bytes += actual;
+        count = s.part_count;
+        const auto after = uint64_t(native::manifest_file_budget(count+1));
+        if (after > before) growth = after-before;
+        status = part_room(s,growth);
+        if (status == Status::ok) {
+            if (count == s.part_capacity || s.revision > UINT64_MAX-2) status = Status::capacity;
+            else { s.bytes += growth; revision = ++s.revision; }
+        }
+    }
     entry.part = info;
-    const auto revision = s.revision+1;
-    s.entries[s.part_count] = entry;
-    s.commits[s.part_count] = revision;
     bool visible = false;
-    (void)native::append_manifest(s.manifest,revision,entry,s.part_count,&visible);
-    account_file_change(s,before,file_bytes(s.manifest));
-    if (!visible) { discard(); return Status::capacity; }
-    s.revision = revision;
+    if (revision) (void)native::append_manifest(s.manifest,revision,entry,count,&visible);
+    const auto after = file_bytes(s.manifest);
+    const bool removed = !visible && unlink(path) == 0;
+    Lock guard(s.lock);
+    if (revision) {
+        s.bytes -= growth;
+        account_file_change(s,before,after);
+    }
+    if (!visible) {
+        if (removed) s.bytes -= actual;
+        return status == Status::ok ? Status::capacity : status;
+    }
+    s.entries[count] = entry;
+    s.commits[count] = ++s.revision;
+    if (s.verification_capacity) s.verification(count+1) = {count+1,verified};
     s.published = true;
     ++s.part_count;
     auto &source = s.sources[index];
@@ -863,9 +970,9 @@ Status publish(State &s, size_t index, native::PartInfo info, void *payload, siz
     return Status::ok;
 }
 
-size_t layout_sizes(MatrixView view, native::PartInfo part, Arena sample, size_t byte_limit,
+size_t layout_sizes(const State &s, MatrixView view, native::PartInfo part, Arena sample, size_t byte_limit,
                     LayoutEstimate (&estimate)[maximum_layout_estimates]) noexcept {
-    if (!view.offsets || part.rows.count > UINT32_MAX) return 0;
+    if (!view.offsets || part.rows.count > UINT32_MAX || part.columns > UINT32_MAX) return 0;
     const size_t rows = size_t(part.rows.count);
     auto *lengths = static_cast<unsigned *>(sample.take(rows*sizeof(unsigned)));
     auto *order = static_cast<unsigned *>(sample.take(rows*sizeof(unsigned)));
@@ -883,8 +990,12 @@ size_t layout_sizes(MatrixView view, native::PartInfo part, Arena sample, size_t
         if (end < before || end-before > UINT32_MAX) return 0;
         lengths[r] = unsigned(end-before); before = end;
     }
+    uint32_t base = 0, span = part.columns ? uint32_t(part.columns-1) : 0;
+    if (s.options.compact_columns && span >= UINT16_MAX &&
+        native::measure_columns(view,&base,&span) != Status::ok) return 0;
     return estimate_layouts(lengths,rows,size_t(part.columns),byte_limit,order,rows,slices,slice_capacity,
-                            estimate,maximum_layout_estimates);
+        estimate,maximum_layout_estimates,s.options.compact_columns && span <= UINT16_MAX,
+        s.options.compact_columns && span < UINT16_MAX,s.options.compact_row_maps,s.options.compact_row_offsets);
 }
 
 void persist_tuning(State &s, const OpenSource &item, TuningRecord record) noexcept {
@@ -912,10 +1023,12 @@ void measure_bundle_trials(State &s, OpenSource &item, MatrixView view, native::
     }
     TuningCandidate candidate{};
     LayoutEstimate estimate[maximum_layout_estimates]{};
-    const size_t count = layout_sizes(view,part,arena,arena.size-arena.cursor,estimate);
+    const size_t count = layout_sizes(s,view,part,arena,arena.size-arena.cursor,estimate);
+    uint64_t cache_reads;
     {
         Lock guard(s.lock);
         if (s.stopped || foreground_waiting(s)) return;
+        cache_reads = s.cache_reads;
         constexpr unsigned delivery = tune_batch | tune_bundle | tune_coalesce;
         const unsigned knobs = part.rows.first < 1024 ? tune_layout : tune_layout | delivery;
         if (!item.tuner.next(&candidate,estimate,count,knobs)) return;
@@ -933,13 +1046,13 @@ void measure_bundle_trials(State &s, OpenSource &item, MatrixView view, native::
     TuningWindow base, trial;
     auto replay = [&](TuningSchedule selected, TuningWindow *window) noexcept {
         return detail::replay_delivery_window(item.source,part,selected,s.options.allow_fp16_conversion,
-            arena.base,arena.size,window);
+            arena.base,arena.size,window,index_packing(s),row_packing(s));
     };
     auto status = swapped ? replay(candidate.schedule,&trial) : replay(schedule,&base);
     if (status == Status::ok) {
         {
             Lock guard(s.lock);
-            if (s.stopped || foreground_waiting(s)) return;
+            if (s.stopped || s.cache_reads != cache_reads || foreground_waiting(s)) return;
         }
         status = swapped ? replay(schedule,&base) : replay(candidate.schedule,&trial);
     }
@@ -947,7 +1060,7 @@ void measure_bundle_trials(State &s, OpenSource &item, MatrixView view, native::
     TuningRecord record{};
     {
         Lock guard(s.lock);
-        if (s.stopped) return;
+        if (s.stopped || s.cache_reads != cache_reads) return;
         if (status != Status::ok) {
             item.tuner.discard(candidate); ++s.rejected; return;
         }
@@ -998,15 +1111,17 @@ Status build_bundle(State &s, size_t index, Storage &storage) noexcept {
         void *payload = nullptr;
         size_t used = 0;
         auto selected = schedule;
-        if (!rows.first && rows.count <= 256 && s.options.tune && s.options.adaptive_seed &&
+        if (schedule.layout == TuningLayout::sliced_ell && !rows.first && rows.count <= 256 &&
+            s.options.tune && s.options.adaptive_seed &&
             s.options.packing == Packing::automatic && s.options.slice_rows == 16 &&
             !s.options.sort_window && !schedule.sort_window) {
             LayoutEstimate estimates[maximum_layout_estimates]{};
-            const auto count = layout_sizes(view,part,arena,SIZE_MAX,estimates);
+            const auto count = layout_sizes(s,view,part,arena,SIZE_MAX,estimates);
             selected.sort_window = compact_sell_seed(schedule,estimates,count);
         }
         status = build_payload(s,view,part,selected,arena,&payload,&used);
-        if (status == Status::capacity && s.options.packing == Packing::automatic) {
+        if (status == Status::capacity && selected.layout == TuningLayout::sliced_ell &&
+            s.options.packing == Packing::automatic) {
             auto fallback = schedule;
             fallback.layout = TuningLayout::csr;
             status = build_payload(s,view,part,fallback,arena,&payload,&used);
@@ -1036,8 +1151,10 @@ Status build_bundle(State &s, size_t index, Storage &storage) noexcept {
 
 struct AssemblyTrial {
     native::ManifestEntry original[2]{}, replacement{};
+    native::detail::Verification verified{};
     char path[path_capacity]{};
     uint64_t reserved = 0;
+    bool interrupted = false;
 };
 
 uint64_t time_bundle_read(const char *path, const native::PartInfo &expected, Arena arena) noexcept {
@@ -1060,10 +1177,12 @@ uint64_t time_bundle_read(const char *path, const native::PartInfo &expected, Ar
 
 bool trial_assembly(State &s, Arena arena, const detail::BundleRepackPlan &plan,
                     AssemblyTrial &trial) noexcept {
-    uint64_t expected_reuses = 3;
+    uint64_t expected_reuses = 3, cache_reads;
     {
         Lock guard(s.lock);
-        if (s.stopped || assembly_foreground(s)) return false;
+        if (s.stopped) return false;
+        if (assembly_foreground(s)) { trial.interrupted = true; return false; }
+        cache_reads = s.cache_reads;
         if (s.sources[plan.part.source].completion_cells >= plan.part.rows.count) expected_reuses = 8;
     }
     const uint64_t build_start = time_ns();
@@ -1087,9 +1206,10 @@ bool trial_assembly(State &s, Arena arena, const detail::BundleRepackPlan &plan,
     uint64_t revision;
     {
         Lock guard(s.lock);
+        trial.interrupted = s.cache_reads != cache_reads || assembly_foreground(s);
         const auto manifest_bytes = native::manifest_file_budget(s.assembly.original);
         size_t required;
-        if (s.stopped || assembly_foreground(s) || s.part_count+s.assembly.pending == s.part_capacity ||
+        if (s.stopped || trial.interrupted || s.part_count+s.assembly.pending == s.part_capacity ||
             s.revision > UINT64_MAX-2 || !reservation || !sum_bytes(reservation,manifest_bytes,&required) ||
             !cache_room(s,required)) return false;
         revision = ++s.revision;
@@ -1101,7 +1221,9 @@ bool trial_assembly(State &s, Arena arena, const detail::BundleRepackPlan &plan,
         trial.reserved = reservation;
     }
     auto status = native::seal_part(&part,payload,part.bytes,revision);
-    if (status == Status::ok) status = native::write_part(trial.path,part,payload,part.bytes);
+    if (status == Status::ok)
+        status = native::detail::write_part(trial.path,part,payload,part.bytes,
+            s.verification_capacity ? &trial.verified : nullptr,time_ns());
     const uint64_t build_ns = time_ns()-build_start;
     if (status == Status::ok) {
         arena.cursor = 0;
@@ -1111,7 +1233,8 @@ bool trial_assembly(State &s, Arena arena, const detail::BundleRepackPlan &plan,
         for (unsigned i = 0; i < 3; ++i) {
             {
                 Lock guard(s.lock);
-                if (s.stopped || assembly_foreground(s)) break;
+                trial.interrupted = s.cache_reads != cache_reads || assembly_foreground(s);
+                if (s.stopped || trial.interrupted) break;
             }
             auto old = [&]() noexcept {
                 const auto started = time_ns();
@@ -1131,7 +1254,11 @@ bool trial_assembly(State &s, Arena arena, const detail::BundleRepackPlan &plan,
             const auto hi = v[0] < v[1] ? v[1] : v[0];
             return v[2] < lo ? lo : v[2] > hi ? hi : v[2];
         };
-        if (samples == 3 && wins >= 2 && guarded &&
+        {
+            Lock guard(s.lock);
+            trial.interrupted |= s.cache_reads != cache_reads || assembly_foreground(s);
+        }
+        if (!trial.interrupted && samples == 3 && wins >= 2 && guarded &&
             worth_repacking(build_ns,middle(old_ns),middle(new_ns),expected_reuses)) {
             trial.replacement.part = part;
             return true;
@@ -1234,12 +1361,14 @@ void assemble(State &s, Storage &storage) noexcept {
     if (selected != SIZE_MAX) {
         const bool replace = trial_assembly(s,arena,plan,trial);
         Lock guard(s.lock);
-        ++s.trials;
-        if (replace) {
+        s.trials += !trial.interrupted;
+        if (trial.interrupted) a.cursor = selected;
+        else if (replace) {
             s.bytes -= trial.reserved;
             s.bytes += file_bytes(trial.path,trial.reserved);
             const size_t at = s.part_count+a.pending++;
             s.entries[at] = trial.replacement;
+            if (s.verification_capacity) s.verification(at+1) = {at+1,trial.verified};
             a.order[selected] = at;
             a.order[selected+1] = SIZE_MAX;
             a.failures = 0;
@@ -1279,10 +1408,10 @@ void run_replay(State &s, Work work, Storage &storage) noexcept {
     unsigned delivered = 0;
     const uint64_t first = r.tuner.pairs()*detail::runtime_window_rows;
     for (unsigned j = 0; status == Status::ok && j < work.count; ++j) {
-        if (j) {
+        {
             Lock guard(s.lock);
             if (s.stopped) { status = Status::end; break; }
-            if (item.demand) break;
+            if (r.interrupted || foreground_waiting(s)) break;
         }
         const Range rows{first+(work.first+j)*detail::runtime_chunk_rows,detail::runtime_chunk_rows};
         CellSparsePlan plan;
@@ -1303,8 +1432,13 @@ void run_replay(State &s, Work work, Storage &storage) noexcept {
     {
         Lock guard(s.lock);
         item.reading = r.lanes[work.lane].busy = false;
-        if (status == Status::ok) r.lanes[work.lane].next -= work.count-delivered;
         --r.running;
+        if (r.interrupted) {
+            if (!r.running) { r.started = 0; r.interrupted = false; }
+            changed(s);
+            return;
+        }
+        if (status == Status::ok) r.lanes[work.lane].next -= work.count-delivered;
         r.failed |= status != Status::ok;
         auto &window = r.window[r.arm];
         for (unsigned j = 0; j < delivered; ++j) r.availability[r.delivered++] = availability[j];
@@ -1352,6 +1486,10 @@ void execute(State &s, Work work, Storage &storage) noexcept {
         Status status = Status::ok;
         const auto &bundled = s.sources[work.index];
         for (unsigned j = 0; j < work.count; ++j) {
+            {
+                Lock guard(s.lock);
+                if (s.stopped || bundled.demand || cache_foreground(s)) break;
+            }
             status = build_bundle(s,work.index,storage);
             if (status != Status::ok || j+1 == work.count) break;
             Lock guard(s.lock);
@@ -1385,6 +1523,16 @@ bool run_one(State &s, Storage &storage, bool wait) noexcept {
             work = assign(s);
             if (work.job != Job::none) break;
             if (!wait || s.stopped || complete(s)) return false;
+#if CELLERATOR_AUTOLOAD_NATIVE
+            if (!s.cached_readers && s.cache_resume_ns) {
+                const uint64_t now = time_ns();
+                if (now < s.cache_resume_ns) {
+                    const Wait gap((s.cache_resume_ns-now+999999)/1000000);
+                    (void)gap.once(s);
+                } else s.cache_resume_ns = 0;
+                continue;
+            }
+#endif
             (void)pthread_cond_wait(&s.changed,&s.lock);
         }
         ++s.active;
@@ -1430,12 +1578,15 @@ void release(State *s) noexcept {
     delete[] s->entries;
     delete[] s->directory;
     delete[] s->commits;
+    delete[] s->verifications;
+    pthread_mutex_destroy(&s->manifest_writer);
 #endif
     delete[] s->sources;
     delete[] s->providers;
     free(s->manual_storage);
     if (s->cache_lock >= 0) close(s->cache_lock);
     pthread_cond_destroy(&s->changed);
+    pthread_mutex_destroy(&s->catalog_writer);
     pthread_mutex_destroy(&s->lock);
     delete s;
 }
@@ -1526,14 +1677,21 @@ Status Dataset::open(const Input *inputs, size_t count, Options options) noexcep
     if (capacity > options.cache_bytes/4096) capacity = size_t(options.cache_bytes/4096);
     if (capacity > 65536) capacity = 65536;
     if (capacity) {
+        // Use the rest of the directory budget without shrinking the number
+        // of entries that can be restored or the workers' scratch allocations.
+        const size_t spare = budget/8-capacity*directory_cost;
+        const size_t available = spare/sizeof(VerifiedPart);
+        const size_t stamps = available < capacity ? available : capacity;
         try {
             s->entries = new native::ManifestEntry[capacity]{};
             s->directory = new native::ManifestEntry[capacity]{};
             s->commits = new uint64_t[capacity]{};
+            if (stamps) s->verifications = new VerifiedPart[stamps]{};
             if (options.tune) s->assembly.order = new size_t[capacity];
         } catch (...) { release(s); return Status::capacity; }
         s->part_capacity = capacity;
-        s->base_bytes += capacity*directory_cost;
+        s->verification_capacity = stamps;
+        s->base_bytes += capacity*directory_cost+stamps*sizeof(VerifiedPart);
     }
 #endif
     s->peak = s->base_bytes+s->catalog.bytes();
@@ -1811,8 +1969,56 @@ Status copy_narrow(MatrixView view, const PreparedRead &expected, Destination ds
 namespace {
 
 #if CELLERATOR_AUTOLOAD_NATIVE
+struct CachedReader {
+    State &state;
+    OpenSource *pending = nullptr;
+    bool held = false;
+
+    // Called with the session lock held. Cached transfers do not borrow the
+    // provider's mutable reader or its scratch.
+    void hold() noexcept {
+        ++state.cached_readers;
+        ++state.active;
+        ++state.cache_reads;
+        auto &runtime = state.runtime;
+        if (runtime.started) {
+            if (runtime.running) runtime.interrupted = true;
+            else runtime.started = 0;
+        }
+        held = true;
+        changed(state);
+    }
+
+    void clear_demand() noexcept {
+        if (!pending) return;
+        --pending->demand;
+        pending = nullptr;
+    }
+
+    void demand(OpenSource &source) noexcept {
+        if (pending == &source) return;
+        clear_demand();
+        pending = &source;
+        ++pending->demand;
+        changed(state);
+    }
+
+    ~CachedReader() {
+        if (!held) return;
+        Lock guard(state.lock);
+        clear_demand();
+        --state.active;
+        // Keep a stream of short reads foreground across caller buffer
+        // provisioning and submission of the next range.
+        if (!--state.cached_readers && state.options.workers)
+            state.cache_resume_ns = time_ns()+cached_read_gap_ns;
+        changed(state);
+    }
+};
+
 struct CachedRange {
     native::ManifestEntry entry{};
+    native::detail::Verification verified{};
     Range rows{};
     uint64_t sequence = 0;
 };
@@ -1828,7 +2034,12 @@ CachedRange cached_range(State &s, size_t index, uint64_t source_generation, Ran
         const auto cursor = range.first-part.rows.first;
         if (cursor >= part.rows.count) continue;
         const auto available = part.rows.count-cursor;
-        return {entry,{range.first,range.count < available ? range.count : available},j};
+        CachedRange result{entry,{}, {range.first,range.count < available ? range.count : available},j};
+        if (s.verification_capacity) {
+            const auto &slot = s.verification(j);
+            if (slot.sequence == j) result.verified = slot.receipt;
+        }
+        return result;
     }
     return {};
 }
@@ -1846,7 +2057,9 @@ Status prepare_cached(State &s, uint64_t source_generation, PreparedRead *p) noe
         char path[path_capacity];
         if (!format_path(path,s.path,piece.entry.path)) return Status::capacity;
         ReadPlan stored{};
-        const auto status = native::read_rows_requirements(path,info,piece.rows,&stored);
+        const auto status = piece.verified.expires_ns
+            ? native::detail::read_rows_requirements(path,info,piece.rows,&stored,piece.verified,time_ns())
+            : native::read_rows_requirements(path,info,piece.rows,&stored);
         if (status != Status::ok) return status;
         if (__builtin_add_overflow(entries,stored.entries,&entries)) return Status::capacity;
         remaining.first += piece.rows.count;
@@ -1864,15 +2077,22 @@ Status read_cached(State &s, uint64_t source_generation, const PreparedRead &p, 
     Range remaining = p.cells;
     Validation validation = Validation::source_verified;
     while (remaining.count) {
-        const auto piece = cached_range(s,p.source,source_generation,remaining,p.revision,p.require_source_verified);
+        auto piece = cached_range(s,p.source,source_generation,remaining,p.revision,p.require_source_verified);
         if (!piece.sequence || (!reads && p.part != piece.sequence) || piece.entry.part.bytes > capacity)
             return Status::stale;
         char path[path_capacity];
         if (!format_path(path,s.path,piece.entry.path)) return Status::capacity;
-        native::PartInfo info{};
-        auto status = native::read_part(path,&info,scratch,capacity);
+        const auto &info = piece.entry.part;
+        const auto expires = piece.verified.expires_ns;
+        auto status = native::detail::read_part(path,info,scratch,capacity,
+            s.verification_capacity ? &piece.verified : nullptr,time_ns());
         if (status != Status::ok) return status;
-        if (!native::detail::same_part(info,piece.entry.part)) return Status::stale;
+        if (s.verification_capacity && piece.verified.expires_ns > expires) {
+            Lock guard(s.lock);
+            auto &slot = s.verification(piece.sequence);
+            if (slot.sequence != piece.sequence || slot.receipt.expires_ns < piece.verified.expires_ns)
+                slot = {size_t(piece.sequence),piece.verified};
+        }
         ReadPlan exact{};
         status = native::read_rows_requirements(info,scratch,capacity,piece.rows,&exact);
         if (status != Status::ok) return status;
@@ -1900,20 +2120,107 @@ Status read_cached(State &s, uint64_t source_generation, const PreparedRead &p, 
 }
 #endif
 
+PreparedRead describe_read(const State &s, size_t index, Range rows, ReadOptions options) noexcept {
+    PreparedRead p{};
+    p.generation = s.generation; p.source = index; p.cells = rows;
+    p.require_source_verified = options.require_source_verified; p.source_precision = options.source_precision;
+    p.revision = options.snapshot.generation ? options.snapshot.revision : s.revision;
+    if (s.runtime.scheduled && s.runtime.started) {
+        p.schedule_epoch = s.runtime.epoch;
+        p.schedule_arm = s.runtime.arm;
+    }
+    return p;
+}
+
+#if CELLERATOR_AUTOLOAD_NATIVE
+Status cached_source_identity(const State &s, size_t index, uint64_t generation) noexcept {
+    if (s.cache_lock < 0) return Status::ok;
+    uint64_t current;
+    return stamp_source(s.sources[index],&current) && current == generation ? Status::ok : Status::stale;
+}
+
+Status prepare_cached_foreground(State &s, size_t index, Range rows, ReadOptions options,
+                                 const Wait &wait, PreparedRead *out) noexcept {
+    if (options.source_precision || !rows.count) return Status::unsupported;
+    CachedReader reader{s};
+    PreparedRead p{};
+    uint64_t generation;
+    {
+        Lock guard(s.lock);
+        for (;;) {
+            if (s.stopped) return Status::end;
+            if (!live(s,options.snapshot)) return Status::stale;
+            const auto selected = leader(s,index);
+            auto &item = s.sources[selected];
+            if (!range_fits(rows,item.next_row)) return Status::unsupported;
+            if (item.opened_revision && !item.advancing) refresh(s,item);
+            const auto status = usable(item,options.snapshot,options.require_source_verified);
+            if (status == Status::ok) {
+                if (!range_fits(rows,cells(item.source.info))) return Status::invalid_argument;
+                p = describe_read(s,selected,rows,options);
+                p.schedule_epoch = 0;
+                p.info = narrow_info(item.source.info);
+                generation = item.generation;
+                if (!reader.held) reader.hold();
+                reader.clear_demand();
+                break;
+            }
+            if (status != Status::not_ready) return status;
+            if (!wait.ms || !s.options.workers || (options.snapshot.generation && (!item.opened_revision ||
+                item.opened_revision > options.snapshot.revision))) return Status::not_ready;
+            if (!reader.held) reader.hold();
+            reader.demand(item);
+            if (!wait.tick(s)) return Status::not_ready;
+        }
+    }
+    auto status = cached_source_identity(s,p.source,generation);
+    if (status == Status::ok) status = prepare_cached(s,generation,&p);
+    if (status != Status::ok) return status;
+    Lock guard(s.lock);
+    if (s.stopped) return Status::end;
+    const auto usable_now = usable(s.sources[p.source],options.snapshot,options.require_source_verified);
+    if (usable_now == Status::ok) *out = p;
+    return usable_now;
+}
+
+Status read_cached_foreground(State &s, const PreparedRead &p, Destination dst, void *scratch,
+                              size_t capacity, MatrixView *out, ReadCounters *counts) noexcept {
+    CachedReader reader{s};
+    const Snapshot pin{p.generation,p.revision};
+    uint64_t generation;
+    {
+        Lock guard(s.lock);
+        if (s.stopped) return Status::end;
+        if (!live(s,pin)) return Status::stale;
+        auto &item = s.sources[leader(s,p.source)];
+        if (item.opened_revision && !item.advancing) refresh(s,item);
+        const auto status = usable(item,pin,p.require_source_verified);
+        if (status != Status::ok) return status;
+        if (item.source.info.generation != p.info.generation) return Status::stale;
+        if (p.source_precision || !range_fits(p.cells,cells(item.source.info))) return Status::invalid_argument;
+        generation = item.generation;
+        reader.hold();
+    }
+    MatrixView view{};
+    auto status = cached_source_identity(s,p.source,generation);
+    if (status == Status::ok) status = read_cached(s,generation,p,dst,scratch,capacity,&view,counts);
+    if (status != Status::ok) return status;
+    Lock guard(s.lock);
+    if (s.stopped) return Status::end;
+    const auto usable_now = usable(s.sources[leader(s,p.source)],pin,p.require_source_verified);
+    if (usable_now == Status::ok) *out = view;
+    return usable_now;
+}
+#endif
+
 Status prepare_ready(State *s, Reader &reader, Range rows, ReadOptions options, PreparedRead *out) noexcept {
     auto status = Status::ok;
     const auto &item = *reader.item;
     if (!range_fits(rows,cells(item.source.info))) return Status::invalid_argument;
-    PreparedRead p{};
-    p.generation = s->generation; p.source = reader.index; p.cells = rows;
-    p.require_source_verified = options.require_source_verified; p.source_precision = options.source_precision;
+    PreparedRead p;
     {
         Lock guard(s->lock);
-        p.revision = options.snapshot.generation ? options.snapshot.revision : s->revision;
-        if (s->runtime.scheduled && s->runtime.started) {
-            p.schedule_epoch = s->runtime.epoch;
-            p.schedule_arm = s->runtime.arm;
-        }
+        p = describe_read(*s,reader.index,rows,options);
     }
 #if CELLERATOR_AUTOLOAD_NATIVE
     if (!options.source_precision) {
@@ -1964,6 +2271,10 @@ Status Dataset::prepare(size_t index, Range rows, ReadOptions options, PreparedR
     Reader reader{s,index};
     const Wait wait(options.wait_ms);
     for (;;) {
+#if CELLERATOR_AUTOLOAD_NATIVE
+        const auto cached = prepare_cached_foreground(*s,index,rows,options,wait,out);
+        if (cached != Status::unsupported) return cached;
+#endif
         auto status = reader.acquire(options.snapshot,options.require_source_verified,wait);
         if (status != Status::ok) return status;
         status = prepare_ready(s,reader,rows,options,out);
@@ -1997,18 +2308,15 @@ Status Dataset::read(const PreparedRead &p, Destination dst, void *scratch, size
                 return Status::invalid_argument;
         }
     }
+#if CELLERATOR_AUTOLOAD_NATIVE
+    if (p.part) return read_cached_foreground(*s,p,dst,scratch,scratch_bytes,out,counts);
+#endif
     Reader reader{s,p.source};
     const Snapshot pin{p.generation,p.revision};
     status = reader.acquire(pin,p.require_source_verified,Wait{UINT64_MAX});
     if (status != Status::ok) return status;
     const Source source = reader.item->source;
     if (source.info.generation != p.info.generation) return Status::stale;
-#if CELLERATOR_AUTOLOAD_NATIVE
-    if (p.part) {
-        if (p.source_precision || !range_fits(p.cells,cells(source.info))) return Status::invalid_argument;
-        return read_cached(*s,reader.item->generation,p,dst,scratch,scratch_bytes,out,counts);
-    }
-#endif
     if (p.source_precision && !p.normalize) status = direct_read(source,p.plan,dst,out,counts);
     else {
         CellSparsePlan plan{};
@@ -2150,6 +2458,12 @@ Status Dataset::next_part(uint64_t after, uint64_t wait_ms, Part *out) noexcept 
         info.entries,info.bytes,info.layout == native::PartLayout::csr ? Packing::csr : Packing::sliced_ell,
         info.validation};
     if (!format_path(value.path,s->path,entry.path)) return Status::capacity;
+    value.column_base = info.column_base;
+    value.column_bits = info.compact_columns ? 16u : 32u;
+    value.row_map_window = info.row_window;
+    value.row_map_bits = info.layout == native::PartLayout::csr ? 0u : !info.compact_row_maps ? 32u
+        : !info.row_window ? 0u : info.row_window <= 256 ? 8u : 16u;
+    value.row_offset_bits = info.compact_row_offsets ? 16u : 64u;
     *out = value;
     return Status::ok;
 #else

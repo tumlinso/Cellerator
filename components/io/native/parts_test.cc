@@ -1,4 +1,5 @@
 #include "bundle.hh"
+#include "parts.hh"
 #include <Cellerator/io/autoload_catalog.hh>
 #include <Cellerator/io/native.hh>
 
@@ -7,7 +8,9 @@
 #include <cstring>
 #include <fcntl.h>
 #include <initializer_list>
+#include <sys/stat.h>
 #include <unistd.h>
+#include <vector>
 
 namespace {
 
@@ -18,7 +21,8 @@ void require(bool v, const char *why) {
     if (!v) { std::fprintf(stderr, "%s\n", why); std::exit(1); }
 }
 
-PartInfo write(const char *path, PartLayout model, uint64_t row_begin, uint64_t revision) {
+PartInfo write(const char *path, PartLayout model, uint64_t row_begin, uint64_t revision,
+               IndexPacking columns, RowPacking rows = {}) {
     constexpr uint64_t ptr[]{0, 1, 4};
     constexpr uint32_t cols[]{2, 1, 1, 2};
     constexpr uint16_t data[]{0x8000, 0x3c00, 0, 0x4030};
@@ -27,21 +31,26 @@ PartInfo write(const char *path, PartLayout model, uint64_t row_begin, uint64_t 
     PartInfo info{0,99,0,{row_begin,2},4,14,21,0,Validation::source_verified,model};
     PackRequirements requirements;
     const cellerator::layout::SlicedEllPackOptions options{1, 2, true, true};
-    require(pack_requirements(view, model, options, &requirements) == Status::ok, "size part");
+    require(pack_requirements(view, model, options, &requirements, columns, rows) == Status::ok, "size part");
     alignas(part_alignment) unsigned char packed[512], scratch[512];
     require(requirements.payload_bytes <= sizeof(packed) && requirements.workspace_bytes <= sizeof(scratch), "test size");
-    require(pack(view, &info, options, scratch, sizeof(scratch), packed, sizeof(packed)) == Status::ok, "pack");
+    require(pack(view, &info, options, scratch, sizeof(scratch), packed, sizeof(packed), columns, rows) == Status::ok, "pack");
+    require(info.compact_columns == (columns == IndexPacking::automatic) &&
+        info.column_base == (info.compact_columns ? 1u : 0u), "record the requested column encoding");
     if (model == PartLayout::sliced_ell) {
         cellerator::tensor::base::device::SlicedEllView sell;
         const uint32_t *order = nullptr;
-        require(bind_sell(info, packed, sizeof(packed), &sell, &order) == Status::ok &&
+        uint32_t wide[4]{}, restored_order[2]{};
+        require(bind_sell(info, packed, sizeof(packed), &sell, &order, wide, 4, restored_order, 2) == Status::ok &&
             order[0] == 1 && order[1] == 0 && sell.slice_slot_offsets[1] == 3, "bind original Cellerator slice layout");
     }
     require(seal_part(&info, packed, sizeof(packed), revision) == Status::ok, "seal private revision");
     require(write_part(path, info, packed, info.bytes) == Status::ok, "write native part");
     require(write_part(path, info, packed, info.bytes) == Status::stale, "immutable part");
     PartInfo loaded;
-    require(read_part_info(path, &loaded) == Status::ok && loaded.revision == revision && loaded.bytes == info.bytes,
+    require(read_part_info(path, &loaded) == Status::ok && loaded.revision == revision &&
+        loaded.bytes == info.bytes && loaded.column_base == info.column_base &&
+        loaded.compact_columns == info.compact_columns,
         "read cold part descriptor");
     require(read_part(path, &loaded, packed, sizeof(packed)) == Status::ok, "read native payload");
     ReadPlan small;
@@ -56,6 +65,407 @@ PartInfo write(const char *path, PartLayout model, uint64_t row_begin, uint64_t 
         !std::memcmp(data, values, sizeof(data)) && !std::memcmp(cols, indices, sizeof(cols)) &&
         !std::memcmp(ptr, offsets, sizeof(ptr)), "round trip exact values, row order, duplicate and explicit zeros");
     return info;
+}
+
+void damage_payload(const char *path, off_t offset) {
+    const int fd = ::open(path,O_RDWR);
+    struct stat identity{};
+    unsigned char byte = 0;
+    require(fd >= 0 && ::fstat(fd,&identity) == 0 && ::pread(fd,&byte,1,offset) == 1,
+        "read the payload byte and its file timestamps");
+    byte ^= 0x80;
+    const timespec timestamps[]{identity.st_atim,identity.st_mtim};
+    require(::pwrite(fd,&byte,1,offset) == 1 && ::futimens(fd,timestamps) == 0 && ::close(fd) == 0,
+        "damage the payload and restore modification time");
+}
+
+void check_verification(const char *source, const char *path, const char *replacement, const PartInfo &info) {
+    namespace disk = cellerator::io::native::detail;
+    alignas(part_alignment) unsigned char packed[512], restored[512];
+    PartInfo loaded;
+    require(read_part(source,&loaded,packed,sizeof(packed)) == Status::ok,"prepare exact persisted pack bytes");
+    constexpr uint64_t now = 10000000;
+    constexpr uint64_t expiry = now+disk::verification_lifetime_ns;
+    disk::Verification written{};
+    require(disk::write_part(path,info,packed,info.bytes,&written,now) == Status::ok &&
+        written.expires_ns == expiry,"newly written part carries its verification receipt");
+    disk::Verification observed{};
+    require(disk::read_part(path,info,restored,sizeof(restored),&observed,now) == Status::ok &&
+        observed.expires_ns == expiry && std::memcmp(packed,restored,info.bytes) == 0,
+        "a new reader verifies the exact part before issuing its first receipt");
+
+    ReadPlan plan;
+    const Range second{info.rows.first+1,1};
+    require(disk::read_rows_requirements(path,info,second,&plan,written,expiry-1) == Status::ok &&
+        plan.entries == 3 && plan.block.rows.first == second.first,
+        "size an interior row through a current receipt");
+    require(disk::read_part(path,info,restored,sizeof(restored),&written,expiry-1) == Status::ok &&
+        written.expires_ns == expiry && std::memcmp(packed,restored,info.bytes) == 0,
+        "a verification hit preserves the bytes and the original deadline");
+    require(disk::read_part(path,info,restored,sizeof(restored),&written,expiry) == Status::ok &&
+        written.expires_ns == expiry+disk::verification_lifetime_ns,
+        "a read at the deadline verifies the file again");
+
+    PartInfo wrong = info;
+    ++wrong.revision;
+    auto other = written;
+    require(disk::read_part(path,wrong,restored,sizeof(restored),&other,expiry+1) == Status::stale,
+        "a receipt does not bypass the expected part revision");
+
+    size_t value_byte = info.bytes-1;
+    if (info.layout == PartLayout::sliced_ell) {
+        cellerator::tensor::base::device::SlicedEllView view;
+        uint32_t columns[4];
+        require(bind_sell(info,packed,sizeof(packed),&view,nullptr,columns,4) == Status::ok,
+            "locate a stored Sliced-ELL value");
+        value_byte = reinterpret_cast<unsigned char *>(view.val)-packed;
+    }
+    restored[value_byte] ^= 0x80;
+    require(disk::payload_valid(info,restored,sizeof(restored)),
+        "the changed FP16 value leaves the pack structure valid");
+    require(copy_part(path,replacement) == Status::ok,"prepare a replacement inode with identical bytes");
+    damage_payload(path,written.payload_offset+off_t(value_byte));
+    observed = written;
+    require(disk::read_part(path,info,restored,sizeof(restored),&observed,expiry+1) == Status::invalid_data &&
+        read_part(path,&loaded,restored,sizeof(restored)) == Status::invalid_data,
+        "in-place damage invalidates a current receipt even with unchanged mtime");
+    observed = {};
+    require(disk::read_part(path,info,restored,sizeof(restored),&observed,expiry+1) == Status::invalid_data &&
+        !observed.expires_ns,"a first read of a damaged file cannot issue a receipt");
+
+    require(::rename(replacement,path) == 0,"swap a clean replacement into the original path");
+    observed = written;
+    require(disk::read_part(path,info,restored,sizeof(restored),&observed,expiry+2) == Status::ok &&
+        observed.expires_ns == expiry+2+disk::verification_lifetime_ns &&
+        std::memcmp(packed,restored,info.bytes) == 0,
+        "a new inode is always verified before serving its bytes");
+    restored[value_byte] ^= 0x80;
+    require(write_part(replacement,info,restored,info.bytes) == Status::ok &&
+        ::rename(replacement,path) == 0,"write a self-consistent replacement with changed numeric data");
+    require(disk::read_part(path,info,restored,sizeof(restored),&observed,expiry+3) == Status::stale,
+        "the live receipt identifies the previously verified content, even with an unchanged descriptor");
+    require(::unlink(path) == 0,"remove verification fixture");
+}
+
+void check_column_span(PartLayout model, const char *path, const char *wide_path) {
+    constexpr uint64_t offsets[]{0, 1, 18, 19, 35};
+    constexpr uint64_t rows = 4, columns = UINT32_MAX, start = 70000, entries = offsets[rows];
+    constexpr uint32_t maximum_gene = uint32_t(columns-1);
+    const uint32_t largest_delta = model == PartLayout::csr ? UINT16_MAX : UINT16_MAX-1u;
+    uint32_t indices[entries];
+    uint16_t values[entries];
+    MatrixView view{{{start,rows},{0,columns}}, Layout::csr, ScalarType::f16, ScalarType::u32,
+        ScalarType::u64, Validation::source_verified, values, indices, offsets, 0, 0, entries};
+    const cellerator::layout::SlicedEllPackOptions options{2,4,true,true};
+    alignas(part_alignment) unsigned char packed[1024], wide[1024], scratch[1024];
+
+    for (const uint32_t delta : {largest_delta, largest_delta+1}) {
+        const uint32_t base = maximum_gene-delta;
+        for (uint64_t i = 0; i < entries; ++i) {
+            indices[i] = i%3 ? base : maximum_gene;
+            values[i] = i%3 ? 0x3c00 : 0;
+        }
+        PartInfo info{0,99,1,{start,rows},columns,14,21,0,Validation::source_verified,model};
+        PartInfo wide_info = info;
+        PackRequirements required{};
+        require(pack_requirements(view,model,options,&required,IndexPacking::automatic) == Status::ok &&
+            required.payload_bytes <= sizeof(packed) && required.workspace_bytes <= sizeof(scratch),
+            "size the automatic column representation");
+        require(pack(view,&info,options,scratch,required.workspace_bytes,packed,required.payload_bytes,
+            IndexPacking::automatic) == Status::ok, "pack the upper index boundary");
+        require(pack(view,&wide_info,options,scratch,sizeof(scratch),wide,sizeof(wide),IndexPacking::u32) == Status::ok,
+            "pack the same rows in the wide representation");
+
+        const bool compact = delta == largest_delta;
+        require(info.compact_columns == compact && info.column_base == (compact ? base : 0),
+            "choose the expected encoding at the delta boundary");
+        require(!wide_info.compact_columns && !wide_info.column_base &&
+            (compact ? info.bytes < wide_info.bytes : info.bytes == wide_info.bytes),
+            "save bytes for compact columns and retain wide fallback size");
+        require(std::memcmp(wide,"CELPRT02",8) == 0, "wide writer retains the legacy payload header");
+
+        require(write_part(path,info,packed,info.bytes) == Status::ok &&
+            write_part(wide_path,wide_info,wide,wide_info.bytes) == Status::ok,
+            "persist both column encodings");
+        struct stat compact_file{}, wide_file{};
+        require(::stat(path,&compact_file) == 0 && ::stat(wide_path,&wide_file) == 0 &&
+            (compact ? compact_file.st_size < wide_file.st_size : compact_file.st_size == wide_file.st_size),
+            "persist the smaller payload inside the CellShard envelope");
+        PartInfo disk{}, wide_disk{};
+        require(read_part(path,&disk,packed,sizeof(packed)) == Status::ok &&
+            read_part(wide_path,&wide_disk,wide,sizeof(wide)) == Status::ok &&
+            disk.compact_columns == compact && disk.column_base == info.column_base &&
+            wide_disk.bytes == wide_info.bytes && !wide_disk.compact_columns, "reopen compact and legacy descriptors");
+
+        ReadPlan plan;
+        require(read_rows_requirements(path,disk,{start+1,2},&plan) == Status::ok &&
+            plan.entries == 18 && plan.index_bytes == 18*sizeof(uint32_t), "size a subrange without widening its data");
+        if (compact) {
+            PartInfo wrong = disk;
+            --wrong.column_base;
+            require(read_rows_requirements(path,wrong,{start+1,2},&plan) == Status::stale,
+                "reject an expected descriptor with a different gene base");
+        }
+        uint64_t result_offsets[rows+1]{};
+        uint32_t result_indices[entries]{};
+        uint16_t result_values[entries]{};
+        const Buffers out{result_values,result_indices,result_offsets,sizeof(result_values),
+            sizeof(result_indices),sizeof(result_offsets)};
+        MatrixView logical;
+        require(read_rows(disk,packed,sizeof(packed),{start+1,2},out,&logical) == Status::ok &&
+            logical.index == ScalarType::u32 && logical.entries == 18 && result_offsets[0] == 0 &&
+            result_offsets[1] == 17 && result_offsets[2] == 18 &&
+            std::memcmp(result_indices,indices+1,18*sizeof(uint32_t)) == 0, "widen a subrange in logical row order");
+        require(read_rows(disk,packed,sizeof(packed),disk.rows,out,&logical) == Status::ok &&
+            std::memcmp(result_offsets,offsets,sizeof(offsets)) == 0 &&
+            std::memcmp(result_indices,indices,sizeof(indices)) == 0 &&
+            std::memcmp(result_values,values,sizeof(values)) == 0,
+            "preserve large unsigned gene ordinals, repeated indices and explicit zeros");
+
+        if (model == PartLayout::sliced_ell) {
+            cellerator::tensor::base::device::SlicedEllView expanded, baseline;
+            const uint32_t *order = nullptr, *wide_order = nullptr;
+            uint32_t wide_columns[36]{};
+            require(disk.slots == 36 && wide_disk.slots == 36, "fixture creates one padding slot");
+            if (compact) {
+                require(bind_sell(disk,packed,sizeof(packed),&expanded,&order) == Status::capacity,
+                    "compact physical bind requires caller-owned widening storage");
+                require(bind_sell(disk,packed,sizeof(packed),&expanded,&order,wide_columns,disk.slots-1) == Status::capacity,
+                    "compact physical bind requires capacity for padding too");
+            }
+            require(bind_sell(wide_disk,wide,sizeof(wide),&baseline,&wide_order) == Status::ok &&
+                bind_sell(disk,packed,sizeof(packed),&expanded,&order,wide_columns,36) == Status::ok &&
+                (!compact || expanded.col_idx == wide_columns) && order[0] == 1 && order[1] == 3 &&
+                std::memcmp(order,wide_order,rows*sizeof(uint32_t)) == 0 &&
+                std::memcmp(expanded.col_idx,baseline.col_idx,36*sizeof(uint32_t)) == 0 &&
+                expanded.col_idx[33] == UINT32_MAX,
+                "restore physical ordering and translate compact padding to the execution sentinel");
+        }
+        require(::unlink(path) == 0 && ::unlink(wide_path) == 0, "clear encoded fixtures for the next boundary");
+    }
+}
+
+struct RowFixture {
+    uint64_t first = uint64_t(1)<<42;
+    std::vector<uint64_t> offsets{0};
+    std::vector<uint32_t> indices;
+    std::vector<uint16_t> values;
+
+    void add(uint64_t entries) {
+        const auto row = offsets.size()-1;
+        for (uint64_t j = 0; j < entries; ++j) {
+            indices.push_back(70000+uint32_t((17*row+3*j)%127));
+            values.push_back(j%3 ? uint16_t(0x3c00+(row%2048)) : uint16_t(0));
+        }
+        offsets.push_back(indices.size());
+    }
+
+    MatrixView view() const {
+        return {{{first,offsets.size()-1},{0,70200}},Layout::csr,ScalarType::f16,ScalarType::u32,
+            ScalarType::u64,Validation::source_verified,values.data(),indices.data(),offsets.data(),0,0,indices.size()};
+    }
+
+    PartInfo describe(PartLayout layout) const {
+        return {0,99,3,view().block.rows,view().block.columns.count,14,21,0,Validation::source_verified,layout};
+    }
+};
+
+struct TestStorage {
+    void *data = nullptr;
+    explicit TestStorage(size_t bytes) {
+        if (bytes) require(::posix_memalign(&data,part_alignment,bytes) == 0, "allocate test storage");
+    }
+    ~TestStorage() { std::free(data); }
+    TestStorage(const TestStorage &) = delete;
+    TestStorage &operator=(const TestStorage &) = delete;
+};
+
+void check_row_reads(const char *path, const RowFixture &fixture, const PartInfo &info, const void *payload,
+                     std::initializer_list<Range> ranges) {
+    for (const auto range : ranges) {
+        const auto first = fixture.offsets[range.first];
+        const auto entries = fixture.offsets[range.first+range.count]-first;
+        const Range logical{fixture.first+range.first,range.count};
+        ReadPlan disk, memory;
+        require(read_rows_requirements(path,info,logical,&disk) == Status::ok &&
+            read_rows_requirements(info,payload,info.bytes,logical,&memory) == Status::ok &&
+            disk.entries == entries && memory.entries == entries && disk.block.rows.first == logical.first &&
+            memory.block.rows.first == logical.first, "size the same partial row read from file and memory");
+        std::vector<uint16_t> values(entries);
+        std::vector<uint32_t> indices(entries);
+        std::vector<uint64_t> offsets(range.count+1);
+        const Buffers out{values.data(),indices.data(),offsets.data(),entries*sizeof(uint16_t),
+            entries*sizeof(uint32_t),offsets.size()*sizeof(uint64_t)};
+        MatrixView view;
+        require(read_rows(info,payload,info.bytes,logical,out,&view) == Status::ok &&
+            view.entries == entries && view.block.rows.first == logical.first &&
+            view.value == ScalarType::f16 && view.index == ScalarType::u32 && view.offset == ScalarType::u64,
+            "read canonical rows at a high global origin");
+        for (uint64_t r = 0; r <= range.count; ++r)
+            require(offsets[r] == fixture.offsets[range.first+r]-first, "recover each row boundary");
+        for (uint64_t j = 0; j < entries; ++j)
+            require(indices[j] == fixture.indices[first+j] && values[j] == fixture.values[first+j],
+                "recover shuffled rows, feature ordinals and value bits");
+    }
+}
+
+struct PackedRows {
+    PackRequirements requirements{};
+    PartInfo info;
+    TestStorage payload, scratch;
+
+    static PackRequirements size(MatrixView v, PartLayout model, cellerator::layout::SlicedEllPackOptions options,
+                                 IndexPacking columns, RowPacking rows) {
+        PackRequirements required{};
+        require(pack_requirements(v,model,options,&required,columns,rows) == Status::ok, "size the selected row encoding");
+        return required;
+    }
+
+    PackedRows(const RowFixture &fixture, PartLayout model, cellerator::layout::SlicedEllPackOptions options,
+               RowPacking rows, IndexPacking columns = IndexPacking::automatic)
+        : requirements(size(fixture.view(),model,options,columns,rows)), info(fixture.describe(model)),
+          payload(requirements.payload_bytes), scratch(requirements.workspace_bytes) {
+        require(pack(fixture.view(),&info,options,scratch.data,requirements.workspace_bytes,
+            payload.data,requirements.payload_bytes,columns,rows) == Status::ok, "pack the selected row encoding");
+    }
+};
+
+void check_row_disk(const char *path, const RowFixture &fixture, const PackedRows &pack,
+                    std::initializer_list<Range> ranges) {
+    require(write_part(path,pack.info,pack.payload.data,pack.info.bytes) == Status::ok, "persist the row encoding");
+    PartInfo info{};
+    TestStorage payload(pack.info.bytes);
+    require(read_part(path,&info,payload.data,pack.info.bytes) == Status::ok && info.rows.first == fixture.first &&
+        info.rows.count == fixture.offsets.size()-1 && info.row_window == pack.info.row_window &&
+        info.compact_row_maps == pack.info.compact_row_maps && info.compact_row_offsets == pack.info.compact_row_offsets,
+        "read the persisted row encoding and its global row range");
+    check_row_reads(path,fixture,info,payload.data,ranges);
+    require(::unlink(path) == 0, "clear fixture for the next encoding");
+}
+
+void check_physical_rows(const PackedRows &baseline, const PackedRows &encoded) {
+    using cellerator::tensor::base::device::SlicedEllView;
+    const auto &info = encoded.info;
+    const auto rows = info.rows.count;
+    std::vector<uint32_t> old_columns(baseline.info.slots), new_columns(info.slots), new_order(rows);
+    SlicedEllView wide, compact;
+    const uint32_t *wide_order = nullptr, *compact_order = nullptr;
+    require(bind_sell(baseline.info,baseline.payload.data,baseline.info.bytes,&wide,&wide_order,
+        old_columns.data(),old_columns.size()) == Status::ok, "bind the reference SELL rows");
+    if (info.compact_row_maps && rows) {
+        require(bind_sell(info,encoded.payload.data,info.bytes,&compact,nullptr,new_columns.data(),new_columns.size()) ==
+            Status::ok, "bind execution without requesting a physical-to-logical map");
+        require(bind_sell(info,encoded.payload.data,info.bytes,&compact,&compact_order,new_columns.data(),new_columns.size(),
+            new_order.data(),rows-1) == Status::capacity, "require enough caller storage to widen the physical map");
+    }
+    require(bind_sell(info,encoded.payload.data,info.bytes,&compact,&compact_order,new_columns.data(),new_columns.size(),
+        new_order.data(),rows) == Status::ok && wide.slice_count == compact.slice_count &&
+        baseline.info.slots == info.slots && (!info.compact_row_maps || compact_order == new_order.data()),
+        "bind the packed rows into the standard execution layout");
+    for (uint64_t row = 0; row < rows; ++row)
+        require(wide_order[row] == compact_order[row], "recover the wide reference physical ordering");
+    for (unsigned s = 0; s < wide.slice_count; ++s)
+        require(wide.slice_row_offsets[s] == compact.slice_row_offsets[s] &&
+            wide.slice_slot_offsets[s] == compact.slice_slot_offsets[s] && wide.slice_widths[s] == compact.slice_widths[s],
+            "preserve slice boundaries and geometry");
+    if (info.slots)
+        require(std::memcmp(wide.col_idx,compact.col_idx,info.slots*sizeof(uint32_t)) == 0 &&
+            std::memcmp(wide.val,compact.val,info.slots*sizeof(uint16_t)) == 0, "preserve physical padding and values");
+}
+
+void check_row_metadata(const char *path) {
+    RowFixture fixture;
+    constexpr uint64_t count = 263, anchors = (count-1)/32;
+    constexpr uint64_t prefix_saving = (count+1)*8-2*(count-anchors-1)-4*anchors;
+    for (uint64_t row = 0; row < count; ++row) fixture.add((row*17+2)%5);
+    for (const auto model : {PartLayout::csr,PartLayout::sliced_ell}) {
+        for (const unsigned window : {1u,256u,257u}) {
+            const bool sell = model == PartLayout::sliced_ell;
+            if (!sell && window != 1) continue;
+            const cellerator::layout::SlicedEllPackOptions options{8,window,window != 1,true};
+            const PackedRows baseline(fixture,model,options,{});
+            for (const auto rows : {RowPacking{true,false},RowPacking{false,true},RowPacking{true,true}}) {
+                const PackedRows encoded(fixture,model,options,rows);
+                const bool compact_maps = rows.compact_row_maps && sell;
+                const bool compact_offsets = rows.compact_row_offsets;
+                const auto &info = encoded.info;
+                require(info.compact_row_maps == compact_maps && info.compact_row_offsets == compact_offsets &&
+                    info.row_window == (compact_maps && window != 1 ? window : 0), "select each row codec independently");
+                const unsigned rank_width = window == 1 ? 0u : window <= 256 ? 1u : 2u;
+                const size_t map_saving = compact_maps ? (8-2*rank_width)*count : 0;
+                require(info.bytes+map_saving+(compact_offsets ? prefix_saving : 0) == baseline.info.bytes,
+                    "row metadata bytes match the encoded maps and anchored prefix");
+                require(std::memcmp(encoded.payload.data,compact_maps || compact_offsets ? "CELPRT04" : "CELPRT03",8) == 0,
+                    "tag current and earlier compact column formats");
+                check_row_disk(path,fixture,encoded,{{254,9},{31,3},{256,2},{4,1},{0,1},{63,4},{263,0}});
+                if (sell) check_physical_rows(baseline,encoded);
+            }
+        }
+    }
+}
+
+void check_corrupt_row_metadata(const char *path) {
+    RowFixture fixture;
+    constexpr uint64_t count = 263;
+    for (uint64_t row = 0; row < count; ++row) fixture.add((row+2)%5);
+    const PackedRows encoded(fixture,PartLayout::sliced_ell,{8,256,true,true},{true,true});
+    const auto &info = encoded.info;
+    size_t prefix = 0;
+    require(cellerator::io::native::detail::prefix_offset(info,&prefix) && prefix >= 2*count,
+        "locate the row metadata byte streams");
+    auto *bytes = static_cast<unsigned char *>(encoded.payload.data);
+    auto *forward = bytes+prefix-2*count;
+    const auto rank = forward[256];
+    forward[256] = 255;
+    require(write_part(path,info,bytes,info.bytes) == Status::invalid_argument,
+        "reject a rank outside the final short ordering window");
+    forward[256] = rank;
+    const auto a = bytes[prefix], b = bytes[prefix+1];
+    bytes[prefix] = bytes[prefix+1] = 255;
+    require(write_part(path,info,bytes,info.bytes) == Status::invalid_argument,
+        "reject an anchored delta beyond the part's total entries");
+    bytes[prefix] = a; bytes[prefix+1] = b;
+    check_row_disk(path,fixture,encoded,{{31,2},{256,2}});
+}
+
+void check_large_row_positions(const char *path) {
+    RowFixture fixture;
+    constexpr uint64_t rows = 65573;
+    for (uint64_t row = 0; row < rows; ++row) fixture.add((row*17+2)%5);
+    for (const unsigned window : {256u,65536u,65537u}) {
+        const cellerator::layout::SlicedEllPackOptions options{8,window,true,true};
+        const PackedRows baseline(fixture,PartLayout::sliced_ell,options,{},IndexPacking::u32);
+        const PackedRows encoded(fixture,PartLayout::sliced_ell,options,{true,true},IndexPacking::u32);
+        require(encoded.info.compact_row_maps == (window <= 65536) &&
+            encoded.info.row_window == (window <= 65536 ? window : 0) && encoded.info.compact_row_offsets,
+            "use window-local row ranks beyond 65535 cells and fall back only on an oversized sort window");
+        check_row_disk(path,fixture,encoded,{{65533,8},{65569,4},{255,3},{65535,1},{65536,1},{32767,5}});
+        check_physical_rows(baseline,encoded);
+    }
+}
+
+void check_anchored_prefix(const char *path) {
+    for (const auto model : {PartLayout::csr,PartLayout::sliced_ell}) {
+        for (const auto length : {0u,65535u,65536u}) {
+            RowFixture fixture;
+            for (unsigned row = 0; row < 66; ++row)
+                fixture.add(row == 0 ? length : row == 31 ? 5 : row == 40 ? 3 : row == 65 ? 65536 : 0);
+            const cellerator::layout::SlicedEllPackOptions options{1,32,true,true};
+            const PackedRows baseline(fixture,model,options,{},IndexPacking::u32);
+            const PackedRows encoded(fixture,model,options,{false,true},IndexPacking::u32);
+            const bool compact = length <= UINT16_MAX;
+            require(encoded.info.compact_row_offsets == compact &&
+                (compact ? encoded.info.bytes < baseline.info.bytes : encoded.info.bytes == baseline.info.bytes),
+                "fall back for an interior overflow while allowing larger anchors and final-row counts");
+            check_row_disk(path,fixture,encoded,{{1,1},{31,10},{63,3},{32,1},{0,1},{66,0}});
+        }
+        RowFixture empty;
+        const PackedRows no_rows(empty,model,{1,1,false,true},{true,true});
+        check_row_disk(path,empty,no_rows,{{0,0}});
+        for (unsigned row = 0; row < 35; ++row) empty.add(0);
+        const PackedRows no_entries(empty,model,{8,1,false,true},{true,true});
+        check_row_disk(path,empty,no_entries,{{31,4},{0,35}});
+    }
 }
 
 void check_empty_and_overflow() {
@@ -75,7 +485,8 @@ void check_empty_and_overflow() {
         auto empty = view;
         empty.block.rows = {0,0}; empty.entries = 0;
         part.rows = {0,0};
-        require(pack(empty,&part,opts,scratch,sizeof(scratch),packed,sizeof(packed)) == Status::ok,
+        require(pack(empty,&part,opts,scratch,sizeof(scratch),packed,sizeof(packed),IndexPacking::automatic) == Status::ok &&
+            part.column_base == 0,
             "empty source descriptor can still be packed");
         ReadPlan plan;
         require(read_rows_requirements(part,packed,part.bytes,{0,0},&plan) == Status::ok &&
@@ -114,14 +525,24 @@ int main() {
     check_empty_and_overflow();
     char dir[] = "/tmp/cell-native-parts-XXXXXX";
     require(::mkdtemp(dir), "test directory");
-    char a[192], b[192], m[192], c[192], catalog[192];
+    char a[192], b[192], m[192], c[192], catalog[192], verified[192], replacement[192];
     std::snprintf(a, sizeof(a), "%s/a.cspack", dir);
     std::snprintf(b, sizeof(b), "%s/b.cspack", dir);
     std::snprintf(c, sizeof(c), "%s/copied.cspack", dir);
     std::snprintf(m, sizeof(m), "%s/collection.csbundle", dir);
     std::snprintf(catalog, sizeof(catalog), "%s/catalog.ceio", dir);
-    const auto csr = write(a, PartLayout::csr, 0, 1);
-    const auto sell = write(b, PartLayout::sliced_ell, 2, 2);
+    std::snprintf(verified, sizeof(verified), "%s/verified.cspack", dir);
+    std::snprintf(replacement, sizeof(replacement), "%s/replacement.cspack", dir);
+    check_column_span(PartLayout::csr,a,b);
+    check_column_span(PartLayout::sliced_ell,a,b);
+    check_row_metadata(a);
+    check_corrupt_row_metadata(a);
+    check_large_row_positions(a);
+    check_anchored_prefix(a);
+    const auto csr = write(a, PartLayout::csr, 0, 1, IndexPacking::u32);
+    const auto sell = write(b, PartLayout::sliced_ell, 2, 2, IndexPacking::automatic, {true,true});
+    check_verification(a,verified,replacement,csr);
+    check_verification(b,verified,replacement,sell);
     require(copy_part(b, c) == Status::ok, "bounded portable copy");
     ManifestEntry entries[]{ {sell,"b.cspack"},{csr,"a.cspack"} };
     save_catalog(catalog);
@@ -171,7 +592,7 @@ int main() {
     const int fd = ::open(c, O_RDWR);
     require(fd >= 0, "capture copied part");
     const auto last = ::lseek(fd, -1, SEEK_END);
-    unsigned char bad;
+    unsigned char bad = 0;
     require(last > 0 && ::pread(fd, &bad, 1, last) == 1, "read byte to corrupt");
     bad ^= 0x80;
     require(::pwrite(fd, &bad, 1, last) == 1 && ::close(fd) == 0, "corrupt payload");

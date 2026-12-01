@@ -28,7 +28,7 @@ struct TuningOptions {
 struct TuningSchedule {
     size_t batch_bytes = 1u << 20, bundle_bytes = 4u << 20;
     unsigned workers = 1, lookahead = 1, coalesce_rows = 256;
-    TuningLayout layout = TuningLayout::sliced_ell;
+    TuningLayout layout = TuningLayout::csr;
     unsigned slice_rows = 16, sort_window = 0;
 };
 
@@ -69,13 +69,20 @@ struct TuningRecord {
 inline constexpr size_t maximum_layout_estimates = 10;
 size_t estimate_layouts(const unsigned *lengths, size_t rows, size_t cols, size_t capacity,
                         unsigned *order, size_t order_capacity, layout::SlicedEllSlice *slices,
-                        size_t slice_capacity, LayoutEstimate *out, size_t out_capacity) noexcept;
+                        size_t slice_capacity, LayoutEstimate *out, size_t out_capacity,
+                        bool compact_csr = false, bool compact_sell = false,
+                        bool compact_maps = false, bool compact_offsets = false) noexcept;
 
 // Serialize access with the session coordinator lock. A trial stays pending
 // across three paired measurements of distinct logical windows.
 class Tuner {
 public:
-    bool start(TuningContext, TuningOptions = {}, TuningSchedule = {}) noexcept;
+    bool start(TuningContext context, TuningOptions options = {}) noexcept {
+        TuningSchedule initial{};
+        if (!options.allow_csr) initial.layout = TuningLayout::sliced_ell;
+        return start(context, options, initial);
+    }
+    bool start(TuningContext, TuningOptions, TuningSchedule) noexcept;
     bool seed_sorted(unsigned sort_window) noexcept;
     bool next(TuningCandidate *out, const LayoutEstimate *layouts = nullptr,
               size_t layout_count = 0, unsigned knobs = tune_all) noexcept;

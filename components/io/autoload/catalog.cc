@@ -329,6 +329,23 @@ Status Catalog::align(size_t left, size_t right, AxisRole role, bool require_cor
     return withheld ? Status::not_ready : Status::ok;
 }
 
+uint64_t Catalog::serialized_bytes(uint64_t revision) const noexcept {
+    if (!entries_) return 0;
+    uint64_t bytes = 3*sizeof(uint64_t);
+    for (size_t i = 0; i < count_; ++i) {
+        const AxisTable *axes[]{table(i,AxisRole::cells,revision),table(i,AxisRole::features,revision)};
+        const size_t capture = axes[0] || axes[1] ? __builtin_strlen(entries_[i].capture) : 0;
+        if (__builtin_add_overflow(bytes,3*sizeof(uint64_t)+capture,&bytes)) return UINT64_MAX;
+        for (const auto *t : axes) {
+            if (!t) continue;
+            const size_t payload = t->bytes_-t->slot_count_*sizeof(uint64_t);
+            if (__builtin_add_overflow(bytes,4*sizeof(uint64_t),&bytes) ||
+                __builtin_add_overflow(bytes,payload,&bytes)) return UINT64_MAX;
+        }
+    }
+    return bytes;
+}
+
 Status Catalog::save(const char *path, uint64_t revision, uint64_t maximum_bytes) const noexcept {
     static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__);
     if (!entries_ || !path || !*path) return Status::invalid_argument;

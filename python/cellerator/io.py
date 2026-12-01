@@ -96,6 +96,8 @@ class Dataset:
 
         ``shape`` and ``layout`` describe the returned arrays. For sparse data,
         ``indices`` and ``offsets`` use the returned CSR or CSC orientation.
+        Set ``source_precision=False`` to read FP16 rows from committed parts
+        as soon as the cache covers the requested range.
         ``BlockingIOError`` means the requested range is not currently ready.
         """
         return self._session.read(source, first, count, source_precision, require_source_verified,
@@ -263,26 +265,33 @@ def open_collection(path, *, workers=4, workspace_bytes=512 << 20):
 
 def _start_autoload(inputs, directory, packing, workers, workspace_bytes, cache_bytes, tune,
                     allow_fp16_conversion, collection=None, slice_rows=16, sort_window=0,
-                    adaptive_seed=False):
+                    adaptive_seed=False, compact_columns=True, compact_row_maps=False,
+                    compact_row_offsets=False):
     if workers < 1:
         raise ValueError("workers must be at least one")
     session = _extension._AutoloadSession(inputs, workers, workspace_bytes, cache_bytes, directory,
                                           getattr(_extension._Packing, packing), tune, allow_fp16_conversion,
-                                          slice_rows, sort_window, adaptive_seed)
+                                          slice_rows, sort_window, adaptive_seed, compact_columns,
+                                          compact_row_maps, compact_row_offsets)
     return Dataset(session, tuple(os.fsdecode(item[0]) for item in inputs), collection)
 
 
 def autoload(paths, *, cache_directory=None, packing="auto", workers=4,
              workspace_bytes=512 << 20, cache_bytes=4 << 30, tune=True,
-             allow_fp16_conversion=True, slice_rows=None, sort_window=None):
+             allow_fp16_conversion=True, slice_rows=None, sort_window=None, compact_columns=True,
+             compact_row_maps=False, compact_row_offsets=False):
     """Start discovering and reading input files on native workers.
 
     Each input may also be a dictionary with ``path`` and optional ``array``,
     ``index_path``, ``capture``, ``grouped_axis``, and ``format`` hints. Automatic working
-    parts prefer Cellerator Sliced-ELL. Use ``packing='csr'`` to force FP16 CSR.
-    ``slice_rows`` and ``sort_window`` set the starting Sliced-ELL geometry, with
-    defaults of 16 and zero. With neither supplied, automatic tuning can choose
-    a compact sorted seed. Set ``tune=False`` to keep the specified geometry fixed.
+    parts start in FP16 CSR. The tuner can switch to Cellerator Sliced-ELL
+    after measuring a faster read schedule. Set ``packing='csr'`` or
+    ``packing='sliced_ell'`` to fix the format. For Sliced-ELL,
+    ``slice_rows`` and ``sort_window`` set the starting geometry.
+    Each new pack uses 16-bit offsets from a gene base when that span fits.
+    Set ``compact_columns=False`` to store 32-bit gene indices in every pack.
+    ``compact_row_maps`` and ``compact_row_offsets`` opt into narrower on-disk
+    Sliced-ELL row maps and logical row offsets, respectively, where they fit.
     The dataset retains its native work across notebook cells. The default cache
     is under ``XDG_CACHE_HOME`` or ``~/.cache``. Pass ``cache_directory=False``
     to use a private temporary directory.
@@ -309,13 +318,16 @@ def autoload(paths, *, cache_directory=None, packing="auto", workers=4,
             collection, selections = _collection_inputs(path, capture, workspace_bytes)
             resolved = tuple(_input_spec(item) for item in selections)
             return _start_autoload(resolved, None, packing, workers, workspace_bytes, 0, False,
-                                   allow_fp16_conversion, collection, slice_rows, sort_window)
+                                   allow_fp16_conversion, collection, slice_rows, sort_window,
+                                   compact_columns=compact_columns, compact_row_maps=compact_row_maps,
+                                   compact_row_offsets=compact_row_offsets)
     if cache_directory is None:
         cache_directory = _default_cache_directory()
     directory = None if cache_directory is None or cache_directory is False else os.fsencode(cache_directory)
     return _start_autoload(inputs, directory, packing, workers, workspace_bytes, cache_bytes, tune,
                            allow_fp16_conversion, slice_rows=slice_rows, sort_window=sort_window,
-                           adaptive_seed=adaptive_seed)
+                           adaptive_seed=adaptive_seed, compact_columns=compact_columns,
+                           compact_row_maps=compact_row_maps, compact_row_offsets=compact_row_offsets)
 
 
 def read_part(path):

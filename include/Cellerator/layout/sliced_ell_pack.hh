@@ -132,17 +132,16 @@ inline memory::status plan_sliced_ell(const unsigned *row_lengths, size_t rows, 
     return status::success;
 }
 
-// The compressed major axis lists cell occurrences and its offsets are rebased
-// to zero. logical_rows labels each occurrence in the compressed input order.
-// Source, plan, packet, and row-map storage must be host-accessible and disjoint.
-// Publish the packet and map only on success; a failed fill may leave partial bytes.
-template<class I, class V, class O>
-memory::status pack_sliced_ell(const SlicedEllPackPlan &plan, tensor::base::CompressedView<I, V, O> source,
-                               const SlicedEllRow *logical_rows, void *packet, size_t packet_bytes,
-                               SlicedEllRow *row_map, size_t row_map_capacity) noexcept {
+namespace detail {
+
+template<class Column, class I, class V, class O>
+memory::status pack_sliced_ell_columns(const SlicedEllPackPlan &plan,
+                                      const tensor::base::device::SlicedEllLayout &storage,
+                                      uint32_t column_base, tensor::base::CompressedView<I, V, O> source,
+                                      const SlicedEllRow *logical_rows, void *packet, size_t packet_bytes,
+                                      SlicedEllRow *row_map, size_t row_map_capacity) noexcept {
     using memory::status;
     using tensor::base::CompressedAxis;
-    using tensor::base::device::SlicedEllView;
     static_assert(sizeof(I) <= sizeof(uint64_t) && requires(I x) { x % 2; });
     static_assert(sizeof(O) <= sizeof(uint64_t) && requires(O x) { x % 2; });
     constexpr bool fp16 = __is_same(V, real::f16_t) || __is_same(V, const real::f16_t);
@@ -161,12 +160,15 @@ memory::status pack_sliced_ell(const SlicedEllPackPlan &plan, tensor::base::Comp
     if (s.major_ptr && (s.major_ptr[0] != 0 || uint64_t(s.major_ptr[rows]) != s.nnz))
         return status::invalid_argument;
 
-    SlicedEllView out{};
-    const auto result = plan.layout.bind(packet, packet_bytes, &out);
+    constexpr bool compact = __is_same(Column, uint16_t);
+    constexpr Column padding = Column(~Column(0));
+    if (!compact && column_base) return status::invalid_argument;
+    tensor::base::device::SlicedEllArrays<Column> out{};
+    const auto result = storage.bind_columns(packet, packet_bytes, &out);
     if (result != status::success) return result;
-    for (unsigned slice = 0; slice < out.slice_count; ++slice) {
+    for (unsigned slice = 0; slice < plan.shape.slice_count; ++slice) {
         const auto &part = plan.slices[slice];
-        const unsigned n = out.rows-part.row_offset < out.slice_rows ? out.rows-part.row_offset : out.slice_rows;
+        const unsigned n = plan.shape.rows-part.row_offset < plan.shape.slice_rows ? plan.shape.rows-part.row_offset : plan.shape.slice_rows;
         out.slice_row_offsets[slice] = part.row_offset;
         out.slice_slot_offsets[slice] = part.slot_offset;
         out.slice_widths[slice] = part.width;
@@ -179,7 +181,8 @@ memory::status pack_sliced_ell(const SlicedEllPackPlan &plan, tensor::base::Comp
             const size_t slot = size_t(part.slot_offset) + size_t(row)*part.width;
             for (uint64_t j = begin; j < end; ++j) {
                 const uint64_t col = uint64_t(s.minor_idx[j]);
-                if (col >= cols) return status::invalid_argument;
+                if (col >= cols || (compact && (col < column_base || col-column_base >= padding)))
+                    return status::invalid_argument;
                 const size_t k = slot + size_t(j-begin);
                 if constexpr (fp16) {
                     static_assert(sizeof(real::f16_t) == sizeof(real::f16_bits));
@@ -195,21 +198,21 @@ memory::status pack_sliced_ell(const SlicedEllPackPlan &plan, tensor::base::Comp
                         return status::arithmetic_overflow;
                     out.val[k] = __builtin_bit_cast(real::f16_t, bits);
                 }
-                out.col_idx[k] = unsigned(col);
+                out.col_idx[k] = Column(col-column_base);
             }
             for (size_t j = size_t(end-begin); j < part.width; ++j) {
-                out.col_idx[slot+j] = tensor::base::sliced_ell_invalid_col;
+                out.col_idx[slot+j] = padding;
                 out.val[slot+j] = __builtin_bit_cast(real::f16_t, uint16_t(0));
             }
             row_map[physical] = logical_rows[input];
         }
     }
-    out.slice_row_offsets[out.slice_count] = out.rows;
+    out.slice_row_offsets[plan.shape.slice_count] = plan.shape.rows;
 
     // Initialize just the alignment gaps in the byte span handed to the copy.
-    auto *meta_end = reinterpret_cast<unsigned char *>(out.slice_count ? out.slice_slot_offsets + out.slice_count
+    auto *meta_end = reinterpret_cast<unsigned char *>(plan.shape.slice_count ? out.slice_slot_offsets + plan.shape.slice_count
                                                                        : out.slice_row_offsets + 1);
-    auto *packet_end = static_cast<unsigned char *>(packet) + plan.layout.bytes();
+    auto *packet_end = static_cast<unsigned char *>(packet) + storage.bytes();
     if (plan.shape.slots) {
         auto *columns = reinterpret_cast<unsigned char *>(out.col_idx);
         auto *columns_end = reinterpret_cast<unsigned char *>(out.col_idx + plan.shape.slots);
@@ -221,6 +224,20 @@ memory::status pack_sliced_ell(const SlicedEllPackPlan &plan, tensor::base::Comp
     }
     __builtin_memset(meta_end, 0, uintptr_t(packet_end)-uintptr_t(meta_end));
     return status::success;
+}
+
+} // namespace detail
+
+// The compressed major axis lists cell occurrences and its offsets are rebased
+// to zero. logical_rows labels each occurrence in the compressed input order.
+// Source, plan, packet, and row-map storage must be host-accessible and disjoint.
+// Publish the packet and map only on success; a failed fill may leave partial bytes.
+template<class I, class V, class O>
+memory::status pack_sliced_ell(const SlicedEllPackPlan &plan, tensor::base::CompressedView<I, V, O> source,
+                               const SlicedEllRow *logical_rows, void *packet, size_t packet_bytes,
+                               SlicedEllRow *row_map, size_t row_map_capacity) noexcept {
+    return detail::pack_sliced_ell_columns<unsigned>(plan, plan.layout, 0, source, logical_rows,
+        packet, packet_bytes, row_map, row_map_capacity);
 }
 
 } // namespace cellerator::layout

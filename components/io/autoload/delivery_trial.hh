@@ -40,7 +40,7 @@ inline uint64_t now_ns() noexcept {
 
 inline Status pack_block(Source source, native::PartInfo &part,
                          TuningSchedule schedule, layout::SlicedEllPackOptions options,
-                         Workspace &workspace) noexcept {
+                         Workspace &workspace, native::IndexPacking indices, native::RowPacking rows) noexcept {
     CellSparsePlan plan;
     auto status = prepare_cell_sparse(source,part.rows,&plan);
     if (status != Status::ok) return status;
@@ -52,12 +52,12 @@ inline Status pack_block(Source source, native::PartInfo &part,
     status = read_cell_sparse(source,plan,{input},output,&view);
     if (status != Status::ok) return status;
     native::PackRequirements required;
-    status = native::pack_requirements(view,part.layout,options,&required);
+    status = native::pack_requirements(view,part.layout,options,&required,indices,rows);
     if (status != Status::ok) return status;
     auto *scratch = workspace.take(required.workspace_bytes,native::part_alignment);
     auto *bytes = workspace.take(required.payload_bytes,native::part_alignment);
     if (!workspace.fit) return Status::capacity;
-    status = native::pack(view,&part,options,scratch,required.workspace_bytes,bytes,required.payload_bytes);
+    status = native::pack(view,&part,options,scratch,required.workspace_bytes,bytes,required.payload_bytes,indices,rows);
     return status == Status::ok && part.rows.count > 1 && part.bytes > schedule.bundle_bytes
         ? Status::capacity : status;
 }
@@ -70,7 +70,8 @@ inline Status pack_block(Source source, native::PartInfo &part,
 // proxy weights each delivered row, independently of physical batch size.
 inline Status replay_delivery_window(Source source, native::PartInfo prototype, TuningSchedule schedule,
                                     bool allow_fp16_conversion, void *aligned_storage, size_t capacity,
-                                    TuningWindow *out) noexcept {
+                                    TuningWindow *out, native::IndexPacking indices = native::IndexPacking::u32,
+                                    native::RowPacking rows = {}) noexcept {
     using namespace delivery_trial;
     if (!out || !aligned_storage || uintptr_t(aligned_storage)%native::part_alignment
         || !prototype.rows.count || prototype.rows.first == UINT64_MAX
@@ -95,7 +96,7 @@ inline Status replay_delivery_window(Source source, native::PartInfo prototype, 
         Workspace workspace{};
         for (;;) {
             workspace = {static_cast<unsigned char *>(aligned_storage),capacity};
-            const auto status = pack_block(source,part,schedule,options,workspace);
+            const auto status = pack_block(source,part,schedule,options,workspace,indices,rows);
             if (status == Status::ok) break;
             if (status != Status::capacity || part.rows.count == 1) return status;
             part.rows.count /= 2;

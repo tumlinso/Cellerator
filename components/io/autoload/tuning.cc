@@ -1,4 +1,5 @@
 #include <Cellerator/io/autoload_tuning.hh>
+#include "../native/parts.hh"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -100,8 +101,19 @@ bool decode(const unsigned char *bytes, TuningRecord *out) noexcept {
 
 size_t estimate_layouts(const unsigned *lengths, size_t rows, size_t cols, size_t capacity,
                         unsigned *order, size_t order_capacity, layout::SlicedEllSlice *slices,
-                        size_t slice_capacity, LayoutEstimate *out, size_t out_capacity) noexcept {
+                        size_t slice_capacity, LayoutEstimate *out, size_t out_capacity,
+                        bool compact_csr, bool compact_sell, bool compact_maps, bool compact_offsets) noexcept {
     if (!out || !out_capacity || (rows && !lengths) || rows > UINT32_MAX || cols > UINT32_MAX) return 0;
+    using tensor::base::device::SlicedEllLayout;
+    constexpr size_t header = native::detail::header_bytes;
+    uint64_t entries = 0, delta = 0;
+    for (size_t i = 0; i < rows; ++i) {
+        entries += lengths[i]; delta += lengths[i];
+        if ((i+1)%native::detail::row_offset_group_size == 0) delta = 0;
+        if (i+1 < rows && delta > UINT16_MAX) compact_offsets = false;
+    }
+    size_t offsets;
+    if (!native::detail::prefix_bytes(rows,entries,compact_offsets,&offsets)) return 0;
     size_t n = 0;
     constexpr unsigned heights[] = {8, 16, 32}, windows[] = {0, 64, 256};
     for (unsigned height : heights) {
@@ -111,21 +123,28 @@ size_t estimate_layouts(const unsigned *lengths, size_t rows, size_t cols, size_
             const auto status = layout::plan_sliced_ell(lengths, rows, cols, options,
                 order, order_capacity, slices, slice_capacity, &plan);
             if (status != memory::status::success || plan.shape.slots > UINT32_MAX) continue;
+            auto storage = plan.layout;
+            if (compact_sell && SlicedEllLayout::prepare_columns<uint16_t>(plan.shape,&storage)
+                != memory::status::success) continue;
+            const uint32_t sort_rows = window < rows ? window : uint32_t(rows);
+            const size_t map_width = native::detail::row_map_width(compact_maps,sort_rows > 1 ? sort_rows : 0);
             size_t map, bytes;
-            if (__builtin_mul_overflow(rows, 2*sizeof(uint32_t), &map)
-                || __builtin_add_overflow(plan.layout.bytes(), map, &bytes) || bytes > capacity) continue;
+            if (__builtin_mul_overflow(rows,2*map_width,&map)
+                || __builtin_add_overflow(storage.bytes(),map,&bytes)
+                || __builtin_add_overflow(bytes,offsets,&bytes)
+                || __builtin_add_overflow(bytes,header,&bytes) || bytes > capacity) continue;
             out[n++] = {TuningLayout::sliced_ell, height, window, bytes};
             if (n == out_capacity) return n;
         }
     }
-    uint64_t entries = 0;
-    for (size_t i = 0; i < rows; ++i) entries += lengths[i];
-    size_t offsets, payload, bytes;
+    const size_t column_bytes = compact_csr ? sizeof(uint16_t) : sizeof(uint32_t);
+    if (__builtin_add_overflow(offsets,column_bytes-1,&offsets)) return n;
+    offsets &= ~(column_bytes-1);
+    size_t payload, bytes;
     if ((entries && !cols) || entries > SIZE_MAX
-        || __builtin_add_overflow(rows, size_t(1), &offsets)
-        || __builtin_mul_overflow(offsets, sizeof(uint64_t), &offsets)
-        || __builtin_mul_overflow(size_t(entries), sizeof(uint32_t) + sizeof(uint16_t), &payload)
-        || __builtin_add_overflow(offsets, payload, &bytes) || bytes > capacity) return n;
+        || __builtin_mul_overflow(size_t(entries),column_bytes+sizeof(uint16_t),&payload)
+        || __builtin_add_overflow(offsets,payload,&bytes)
+        || __builtin_add_overflow(bytes,header,&bytes) || bytes > capacity) return n;
     out[n++] = {TuningLayout::csr, 0, 0, bytes};
     return n;
 }
@@ -301,9 +320,7 @@ TuningDecision Tuner::observe(const TuningCandidate &candidate, TuningWindow bas
     const auto gain = median(improvements_[0], improvements_[1], improvements_[2]);
     const auto latency = median(latency_growth_[0], latency_growth_[1], latency_growth_[2]);
     const bool guarded = !missing_latency_ || (missing_latency_ == 3 && candidate.knob == tune_layout);
-    const bool prefer_sell = gain == 0. && stable_.layout == TuningLayout::csr
-        && candidate.schedule.layout == TuningLayout::sliced_ell;
-    const bool accepted = guarded && (gain >= options_.minimum_gain || prefer_sell)
+    const bool accepted = guarded && gain >= options_.minimum_gain
         && latency <= 1.+options_.maximum_latency_growth;
     return finish(accepted ? TuningDecision::promoted : TuningDecision::restored);
 }
