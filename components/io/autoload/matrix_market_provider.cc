@@ -499,7 +499,8 @@ void stop(void *owner) noexcept {
 
 const Provider &matrix_market_provider() noexcept {
     static constexpr Provider provider{.matches=matches, .open=open, .advance=advance, .refresh=refresh,
-        .close=close, .resolve=resolve, .stop=stop, .format=Format::matrix_market};
+        .close=close, .resolve=resolve, .stop=stop, .format=Format::matrix_market,
+        .cached_stamp_covers_refresh=true};
     return provider;
 }
 

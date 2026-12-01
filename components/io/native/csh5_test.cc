@@ -1,4 +1,5 @@
 #include "csh5.hh"
+#include "bundle.hh"
 
 #include <CellShard/io/csh5/archive_source.hh>
 #include <Cellerator/common/real/fp16.hh>
@@ -38,6 +39,20 @@ struct TempArchive {
 
 void test() {
     TempArchive archive;
+    {
+        const auto target = std::string(archive.root) + "/archive-data";
+        const auto link = std::string(archive.root) + "/archive.csh5";
+        require(rename(archive.file.c_str(), target.c_str()) == 0 && symlink(target.c_str(), link.c_str()) == 0,
+                "give extensionless archive a native symlink");
+        char canonical[4096];
+        detail::File opened;
+        require(detail::resolve_native(link.c_str(), canonical, sizeof(canonical)) == Status::ok &&
+            detail::open_native_file(canonical, detail::native_file(canonical), {}, 18, &opened) == Status::ok &&
+            opened.info.rows == fixture::serve_fixture_rows, "detect verified archive through its canonical path");
+        opened.ops->close_file(opened.state);
+        require(unlink(link.c_str()) == 0 && rename(target.c_str(), archive.file.c_str()) == 0,
+                "restore fixture filename for direct archive tests");
+    }
     {
         fixture::ArchiveSource legacy;
         require(legacy.open(archive.file.c_str()) && legacy.read_metadata(), "existing extent server catalog");

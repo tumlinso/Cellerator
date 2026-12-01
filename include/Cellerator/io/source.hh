@@ -9,7 +9,7 @@ namespace cellerator::io {
 
 enum class Status : uint8_t {
     ok, invalid_argument, unsupported, capacity, not_ready, end, stale,
-    invalid_data, io_error
+    invalid_data, io_error, value_out_of_range, cache_invalidated
 };
 enum class Layout : uint8_t { dense, csr, csc };
 enum class Axis : uint8_t { unspecified, row, column };

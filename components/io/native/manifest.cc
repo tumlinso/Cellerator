@@ -1,4 +1,5 @@
 #include "parts.hh"
+#include "collection.hh"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -148,6 +149,12 @@ Status append_manifest(const char *path, uint64_t revision, const ManifestEntry 
         return Status::io_error;
     if (published) *published = true;
     return ::fsync(file.fd) == 0 ? Status::ok : Status::io_error;
+}
+
+bool detail::has_manifest_magic(int fd) noexcept {
+    uint64_t word = 0;
+    return (read_exact(fd, &word, sizeof(word), 0) && word == magic) ||
+        (read_exact(fd, &word, sizeof(word), commit_stride) && word == magic);
 }
 
 Status read_manifest(const char *path, uint64_t *revision, ManifestEntry *entries, size_t capacity,

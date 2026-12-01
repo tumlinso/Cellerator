@@ -19,7 +19,7 @@ Status plan_bundle_repack(const native::ManifestEntry *entries, size_t count,
     uint64_t next_row = first.rows.first;
     for (size_t i = 0; i < count; ++i) {
         const auto &p = entries[i].part;
-        if (p.source != part.source || p.source_generation != part.source_generation ||
+        if (p.value != ScalarType::f16 || p.source != part.source || p.source_generation != part.source_generation ||
             p.row_axis != part.row_axis || p.column_axis != part.column_axis || p.columns != part.columns ||
             p.rows.first != next_row || !p.rows.count || !p.revision || p.revision >= revision ||
             p.bytes < native::detail::header_bytes || !native::detail::valid_name(entries[i].path) ||

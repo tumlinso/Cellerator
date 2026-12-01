@@ -130,7 +130,11 @@ def wait_complete(dataset, timeout):
     raise TimeoutError(f"background build exceeded {timeout} seconds: {dataset.status()}")
 
 
-def replay_manifest(io, manifest, sources, ranges, args):
+def part_dtype(workload, source):
+    return np.dtype("int64" if workload == "mixed" and source == 1 else "float16")
+
+
+def replay_manifest(io, manifest, sources, ranges, workload, args):
     inputs = [{"path": manifest, "array": str(source)} for source in range(sources)]
     started = time.monotonic_ns()
     batches = []
@@ -141,7 +145,7 @@ def replay_manifest(io, manifest, sources, ranges, args):
             batches.append((batch, source, first, count))
         elapsed = time.monotonic_ns() - started
     entries = sum(read_oracle(*item) for item in batches)
-    if any(item[0].values.dtype != np.float16 for item in batches):
+    if any(batch.values.dtype != part_dtype(workload, source) for batch, source, *_ in batches):
         raise AssertionError("manifest replay changed the stored precision")
     return {"elapsed_ns": elapsed, "entry_occurrences": entries}
 
@@ -199,7 +203,7 @@ def run_session(paths, cache, workload, mode, condition, args):
         io_after = process_io()
         peak_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
         parts = part_inventory(dataset)
-        manifest_replay = replay_manifest(io, status["manifest"], len(paths), repeated, args)
+        manifest_replay = replay_manifest(io, status["manifest"], len(paths), repeated, workload, args)
     oracle_start = time.monotonic_ns()
     entries = sum(read_oracle(*item) for item in batches)
     if args.consumer:
@@ -224,13 +228,16 @@ def run_session(paths, cache, workload, mode, condition, args):
             end = max(end, last)
         if end != args.cells:
             raise AssertionError(f"incomplete spool coverage for {source=}: {coverage}")
-    if mode != "adaptive" and any(part["packing"] != packing for part in parts):
-        raise AssertionError(f"static mode {packing} emitted a different layout")
     padding = []
     for part in parts:
+        dtype = part_dtype(workload, part["source"])
+        if dtype == np.int64 and part["packing"] != "csr":
+            raise AssertionError("integer part was not published as CSR")
+        if dtype == np.float16 and mode != "adaptive" and part["packing"] != packing:
+            raise AssertionError(f"static mode {packing} emitted a different layout for a floating-point source")
         stored = io.read_part(part["path"])
-        if np.asarray(stored.values).dtype != np.float16:
-            raise AssertionError("part did not preserve the published binary16 value encoding")
+        if stored.values.dtype != dtype:
+            raise AssertionError(f"part did not preserve the published {dtype} value encoding")
         if read_oracle(stored, part["source"], part["first"], part["count"]) != part["entries"]:
             raise AssertionError("part entries disagree with the published descriptor")
         slots = getattr(stored, "packed_slots", None)

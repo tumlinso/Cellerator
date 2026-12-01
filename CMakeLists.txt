@@ -229,7 +229,9 @@ macro(cellerator_append_component_validation)
             "foreach(_cellerator_component IN LISTS Cellerator_FIND_COMPONENTS)\n"
             "  if(Cellerator_FIND_REQUIRED_\${_cellerator_component} AND NOT Cellerator_\${_cellerator_component}_FOUND)\n"
             "    set(Cellerator_FOUND FALSE)\n"
-            "    set(Cellerator_NOT_FOUND_MESSAGE \"Required Cellerator component '\${_cellerator_component}' is unavailable\")\n"
+            "    if(NOT Cellerator_NOT_FOUND_MESSAGE)\n"
+            "      set(Cellerator_NOT_FOUND_MESSAGE \"Required Cellerator component '\${_cellerator_component}' is unavailable\")\n"
+            "    endif()\n"
             "  endif()\n"
             "endforeach()\n")
     endif()

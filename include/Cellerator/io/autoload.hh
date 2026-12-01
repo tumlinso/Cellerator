@@ -17,6 +17,9 @@ struct Provider {
     Status (*resolve)(const char *, char *, size_t) noexcept = nullptr;
     void (*stop)(void *) noexcept = nullptr;
     Format format = Format::automatic;
+    // The persistent cache's source stamp covers refresh checks after full
+    // verification and completion. Direct reads still refresh the provider.
+    bool cached_stamp_covers_refresh = false;
 };
 
 struct Input {
@@ -68,6 +71,7 @@ struct SourceInfo {
     // Live optimization state. Pinned snapshots describe committed data only.
     OptimizationInfo optimization{};
     Format format = Format::automatic;
+    Status packing_error = Status::ok;
 };
 
 struct Progress {
@@ -82,6 +86,7 @@ struct Progress {
     unsigned trial_workers = 0, trial_lookahead = 0;
     uint64_t runtime_trials = 0, runtime_pairs = 0, runtime_promotions = 0, runtime_rejected = 0;
     uint64_t matched_completion_pairs = 0;
+    Status cell_ids_status = Status::not_ready;
 };
 
 struct Snapshot {
@@ -102,17 +107,20 @@ struct Part {
     unsigned column_bits = 32;
     unsigned row_map_bits = 0, row_offset_bits = 64;
     uint32_t row_map_window = 0;
+    ScalarType value = ScalarType::f16;
 };
 
 struct ReadOptions {
     bool require_source_verified = false;
+    // False reads the configured working representation in cell-major CSR.
     bool source_precision = true;
     uint64_t wait_ms = 0;
     Snapshot snapshot{};
+    // Normalize to cell-major CSR, u32 feature indices and u64 offsets.
+    bool cell_csr = false;
 };
 
-// Prepared storage is owned by the caller. A narrowing read uses the final
-// buffers for values, indices and offsets and uses scratch for source values.
+// The caller owns the prepared buffers and any scratch for normalization.
 struct PreparedRead {
     uint64_t generation = 0, revision = 0;
     size_t source = 0;
@@ -128,6 +136,7 @@ struct PreparedRead {
     bool source_precision = true;
     uint64_t schedule_epoch = 0;
     uint8_t schedule_arm = 0;
+    bool cell_csr = false;
 };
 
 struct Completion {
@@ -147,6 +156,12 @@ struct Alignment {
     uint64_t generation = 0, revision = 0, matched = 0;
     uint64_t left_cells = 0, right_cells = 0;
     bool corroborated = false;
+};
+
+// A cell ID is the first source occurrence of the logical cell in the input
+// list, expressed in original cell order. Its scope is the ordered collection.
+struct CellId {
+    uint64_t source = 0, row = 0;
 };
 
 class Dataset {
@@ -185,6 +200,13 @@ public:
                                          Range left_rows, Alignment *, uint64_t *right_rows = nullptr,
                                          size_t capacity = 0, AxisRole = AxisRole::cells,
                                          Snapshot = {}) noexcept;
+    // IDs become available together after the observation axes are resolved.
+    [[nodiscard]] Status cell_ids(size_t source, Range cells, CellId *, size_t capacity,
+                                  Snapshot = {}) noexcept;
+    // Source positions are returned in input order. Null storage and zero
+    // capacity request the required count. The input must be a canonical ID.
+    [[nodiscard]] Status cell_sources(CellId, CellId *, size_t capacity, size_t *written,
+                                      Snapshot = {}) noexcept;
     [[nodiscard]] Status next_part(uint64_t after, uint64_t wait_ms, Part *) noexcept;
     [[nodiscard]] Status materialize(const char *destination) noexcept;
     [[nodiscard]] Status observe(Completion) noexcept;

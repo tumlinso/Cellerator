@@ -4,8 +4,6 @@
 
 namespace cellerator::io::native::detail {
 
-// A manifest without a portable source table uses its persisted selectors.
-Status collection_source(const char *manifest, uint64_t revision, uint64_t selection,
-                         uint64_t *canonical) noexcept;
+bool has_manifest_magic(int fd) noexcept;
 
 } // namespace cellerator::io::native::detail

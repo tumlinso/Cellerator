@@ -1,5 +1,6 @@
 #include <Cellerator/io/autoload.hh>
 #include <Cellerator/io/autoload_providers.hh>
+#include <Cellerator/io/collection_read.hh>
 #ifdef CELLERATOR_IO_PYTHON_NATIVE
 #include <Cellerator/io/native.hh>
 #endif
@@ -13,11 +14,18 @@ namespace py = pybind11;
 namespace io = cellerator::io;
 namespace autoload = io::autoload;
 
-py::dict read_collection_cells(autoload::Dataset &, py::sequence, size_t, bool, autoload::Snapshot);
+py::array autoload_cell_ids(autoload::Dataset &, const autoload::CellRun *, size_t, uint64_t,
+                            autoload::Snapshot, bool skip_empty = false);
+py::dict read_collection_cells(autoload::Dataset &, py::sequence, size_t, bool,
+                               const autoload::Snapshot *, bool, bool);
 py::list autoload_annotation_names(autoload::Dataset &, size_t, io::Axis, autoload::Snapshot);
 py::dict autoload_annotation(autoload::Dataset &, size_t, io::Axis, const char *, io::Range, autoload::Snapshot);
 
 namespace {
+
+struct CacheInvalidated {
+    const char *what() const noexcept { return "cached autoload part failed integrity verification"; }
+};
 
 const char *status_name(io::Status status) noexcept {
     switch (status) {
@@ -30,6 +38,8 @@ const char *status_name(io::Status status) noexcept {
     case io::Status::stale: return "stale";
     case io::Status::invalid_data: return "invalid_data";
     case io::Status::io_error: return "io_error";
+    case io::Status::value_out_of_range: return "value_out_of_range";
+    case io::Status::cache_invalidated: return "cache_invalidated";
     }
     return "unknown";
 }
@@ -45,9 +55,13 @@ void check(io::Status status, const char *action) {
     case io::Status::not_ready: type = PyExc_BlockingIOError; break;
     case io::Status::unsupported: type = PyExc_NotImplementedError; break;
     case io::Status::io_error: type = PyExc_OSError; break;
+    case io::Status::value_out_of_range: type = PyExc_OverflowError; break;
+    case io::Status::cache_invalidated: throw CacheInvalidated{};
     default: break;
     }
-    PyErr_Format(type, "%s: %s", action, status_name(status));
+    if (status == io::Status::value_out_of_range)
+        PyErr_Format(type, "%s: a finite value is outside the FP16 range", action);
+    else PyErr_Format(type, "%s: %s", action, status_name(status));
     throw py::error_already_set();
 }
 
@@ -353,7 +367,8 @@ public:
             "finished_sources"_a=p.finished_sources, "managed_bytes"_a=p.managed_bytes,
             "peak_managed_bytes"_a=p.peak_managed_bytes, "active_workers"_a=p.active_workers,
             "worker_limit"_a=p.worker_limit, "complete"_a=p.complete, "cancelled"_a=p.cancelled,
-            "manifest"_a=decoded_path(p.manifest_path), "runtime_workers"_a=p.runtime_workers,
+            "manifest"_a=decoded_path(p.manifest_path), "cell_ids_status"_a=status_name(p.cell_ids_status),
+            "runtime_workers"_a=p.runtime_workers,
             "runtime_lookahead"_a=p.runtime_lookahead, "trial_workers"_a=p.trial_workers,
             "trial_lookahead"_a=p.trial_lookahead, "runtime_trials"_a=p.runtime_trials,
             "runtime_pairs"_a=p.runtime_pairs, "runtime_promotions"_a=p.runtime_promotions,
@@ -372,6 +387,7 @@ public:
         check(result, "inspect source");
         const auto &m = info.matrix;
         return py::dict("stage"_a=stage_name(info.stage), "error"_a=status_name(info.error),
+            "packing_error"_a=status_name(info.packing_error),
             "format"_a=format_name(info.format),
             "generation"_a=m.generation, "shape"_a=py::make_tuple(m.rows, m.columns),
             "layout"_a=layout_name(m.layout), "row_axis"_a=m.row_axis.role == io::AxisRole::cells ? "cells" :
@@ -462,10 +478,10 @@ public:
     }
 
     py::dict read_cells(py::sequence runs, size_t feature_source, bool require_verified,
-                        const autoload::Snapshot *snapshot) {
+                        const autoload::Snapshot *snapshot, bool source_precision, bool include_cell_ids) {
         Call call(*this);
         return read_collection_cells(dataset_, runs, feature_source, require_verified,
-                                     snapshot ? *snapshot : dataset_.snapshot());
+                                     snapshot, source_precision, include_cell_ids);
     }
 
     py::object next_part(uint64_t after, uint64_t wait_ms) {
@@ -483,7 +499,7 @@ public:
             "source"_a=part.source, "source_generation"_a=part.source_generation,
             "first"_a=part.rows.first, "count"_a=part.rows.count, "entries"_a=part.entries,
             "bytes"_a=part.bytes, "layout"_a=packing_name(part.packing), "packing"_a=packing_name(part.packing),
-            "column_bits"_a=part.column_bits, "column_base"_a=part.column_base,
+            "dtype"_a=dtype(part.value), "column_bits"_a=part.column_bits, "column_base"_a=part.column_base,
             "row_map_bits"_a=part.row_map_bits, "row_offset_bits"_a=part.row_offset_bits,
             "row_map_window"_a=part.row_map_window,
             "validation"_a=validation_name(part.validation), "path"_a=decoded_path(part.path));
@@ -511,6 +527,35 @@ public:
             result = dataset_.observe(completion);
         }
         check(result, "report completed batch");
+    }
+
+    py::array cell_ids(size_t source, uint64_t first, uint64_t count, const autoload::Snapshot *snapshot) {
+        Call call(*this);
+        const autoload::CellRun run{source, {first, count}};
+        return autoload_cell_ids(dataset_, &run, 1, count, snapshot ? *snapshot : dataset_.snapshot());
+    }
+
+    py::tuple cell_sources(uint64_t source, uint64_t row, const autoload::Snapshot *snapshot) {
+        Call call(*this);
+        const auto pin = snapshot ? *snapshot : dataset_.snapshot();
+        const autoload::CellId id{source, row};
+        size_t count = 0;
+        io::Status status;
+        {
+            py::gil_scoped_release release;
+            status = dataset_.cell_sources(id, nullptr, 0, &count, pin);
+        }
+        check(status, "size cell provenance");
+        py::array_t<autoload::CellId> rows(extent(count));
+        auto *data = rows.mutable_data();
+        {
+            py::gil_scoped_release release;
+            status = dataset_.cell_sources(id, data, count, &count, pin);
+        }
+        check(status, "read cell provenance");
+        py::tuple result(count);
+        for (size_t i = 0; i < count; ++i) result[i] = py::make_tuple(data[i].source, data[i].row);
+        return result;
     }
 
     py::list read_axis(size_t source, io::Axis axis, uint64_t first, uint64_t count,
@@ -652,7 +697,7 @@ ReadBatch read_part(py::bytes path) {
             result = native::read_rows_requirements(info, payload.data, capacity, info.rows, &plan);
     }
     check(result, "prepare cached rows");
-    const io::MatrixInfo matrix{.layout = io::Layout::csr, .value = io::ScalarType::f16,
+    const io::MatrixInfo matrix{.layout = io::Layout::csr, .value = info.value,
         .index = io::ScalarType::u32, .offset = io::ScalarType::u64};
     ReadBatch batch(plan, matrix);
     auto destination = batch.destination();
@@ -683,11 +728,38 @@ void check_autoload_status(io::Status status, const char *action) {
     check(status, action);
 }
 
+py::array autoload_cell_ids(autoload::Dataset &ds, const autoload::CellRun *runs, size_t count,
+                            uint64_t rows, autoload::Snapshot snapshot, bool skip_empty) {
+    static_assert(sizeof(autoload::CellId) == 2*sizeof(uint64_t));
+    if (rows > PTRDIFF_MAX/sizeof(autoload::CellId)) check(io::Status::capacity, "cell IDs");
+    if (skip_empty && !rows) return py::array_t<uint64_t>(
+        py::array::ShapeContainer{py::ssize_t{0}, py::ssize_t{2}});
+    py::array_t<autoload::CellId> ids(extent(rows));
+    auto *data = ids.mutable_data();
+    io::Status status = io::Status::ok;
+    {
+        py::gil_scoped_release release;
+        uint64_t offset = 0;
+        for (size_t i = 0; i < count && status == io::Status::ok; ++i) {
+            const auto &run = runs[i];
+            if (skip_empty && !run.cells.count) continue;
+            if (run.cells.count > rows-offset) { status = io::Status::invalid_argument; break; }
+            status = ds.cell_ids(run.source, run.cells, data ? data+offset : nullptr, run.cells.count, snapshot);
+            offset += run.cells.count;
+        }
+        if (status == io::Status::ok && offset != rows) status = io::Status::invalid_argument;
+    }
+    check(status, "read dataset cell IDs");
+    return ids.attr("view")(py::dtype::of<uint64_t>()).attr("reshape")(extent(rows), 2);
+}
+
 py::dtype autoload_dtype(io::ScalarType scalar) {
     return dtype(scalar);
 }
 
 void bind_autoload(py::module_ &m) {
+    py::register_local_exception<CacheInvalidated>(m, "_CacheInvalidatedError", PyExc_OSError);
+    PYBIND11_NUMPY_DTYPE(autoload::CellId, source, row);
     py::enum_<autoload::Packing>(m, "_Packing")
         .value("auto", autoload::Packing::automatic).value("sliced_ell", autoload::Packing::sliced_ell)
         .value("csr", autoload::Packing::csr);
@@ -735,6 +807,7 @@ void bind_autoload(py::module_ &m) {
         .def("snapshot", &Session::snapshot).def("read", &Session::read).def("read_cells", &Session::read_cells)
         .def("read_next", &Session::read_next)
         .def("read_axis", &Session::read_axis).def("alignment", &Session::alignment)
+        .def("cell_ids", &Session::cell_ids).def("cell_sources", &Session::cell_sources)
         .def("alignment_range", &Session::alignment_range)
         .def("annotation_names", &Session::annotation_names).def("read_annotation", &Session::read_annotation)
         .def("next_part", &Session::next_part).def("materialize", &Session::materialize)

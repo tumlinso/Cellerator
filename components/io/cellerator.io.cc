@@ -2,6 +2,9 @@ module;
 
 #include "provider.hh"
 #include <Cellerator/io/buffers.hh>
+#if CELLERATOR_IO_NATIVE
+#include "native/bundle.hh"
+#endif
 
 module cellerator.io;
 
@@ -37,8 +40,9 @@ Format file_format(const char *path) noexcept {
     if (has_suffix(path, ".h5ad") || has_suffix(path, ".zarr")) return Format::anndata;
     if (has_suffix(path, ".rds")) return Format::rds;
     if (has_suffix(path, ".mtx") || has_suffix(path, ".mtx.gz")) return Format::matrix_market;
-    if (has_suffix(path, ".csh5") || has_suffix(path, ".cspack") || has_suffix(path, ".csbundle"))
-        return Format::native;
+#if CELLERATOR_IO_NATIVE
+    if (detail::matches_native(path)) return Format::native;
+#endif
     return Format::automatic;
 }
 
@@ -62,11 +66,13 @@ Status open_matrix(const char *path, OpenOptions options, Matrix *out) noexcept 
     case Format::matrix_market: status = detail::open_matrix_market(path, options, generation, &file); break;
 #endif
 #if CELLERATOR_IO_NATIVE
-    case Format::native:
-        if (has_suffix(path, ".csh5")) status = detail::open_csh5(path, options, generation, &file);
-        else if (has_suffix(path, ".cspack")) status = detail::open_part(path, options, generation, &file);
-        else if (has_suffix(path, ".csbundle")) status = detail::open_manifest(path, options, generation, &file);
+    case Format::native: {
+        char canonical[4096];
+        status = detail::resolve_native(path, canonical, sizeof(canonical));
+        if (status == Status::ok)
+            status = detail::open_native_file(canonical, detail::native_file(canonical), options, generation, &file);
         break;
+    }
 #endif
     default: break;
     }

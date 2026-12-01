@@ -50,10 +50,11 @@ seekable reads.
 [Matrix Market provider](../components/io/matrix_market/README.md)
 
 The host Python wheel also provides `io.autoload(paths)`. Its joinable
-native workers can publish a verified FP16 CellShard part while the notebook
-kernel executes another cell. A Dataset retains source precision for direct
-reads and records the evidence for matching cells across sources. Its
-installed C++ components include the progressive session, the native
+native workers can publish a verified matrix part while the notebook
+kernel executes another cell. Integer sources retain their dtype in cached
+CSR parts. Floating inputs can opt into source-exact packing. A dataset cell
+ID links the same observation across assays to its contributing source rows.
+The installed C++ components include the progressive session, the native
 CellShard adapter and individually selectable format providers. The
 [I/O guide](development/io.md#open-a-collection-while-it-is-being-prepared)
 describes coverage, precision, cache budgets and portable publication. The
@@ -61,7 +62,12 @@ describes coverage, precision, cache budgets and portable publication. The
 from an independent process during unrelated kernel execution. The
 [collection-read test](../tests/bindings/python/test_collection_read.py)
 checks feature permutations, repeated observations, duplicate entries and
-explicit zeros. The [CPU comparison](../bench/execution/streaming/autoload/qualification-2026-12-01.md)
+explicit zeros. The [identity and provenance test](../tests/bindings/python/test_autoload_cell_ids.py)
+covers IDs and exact counts across cache and portable reopen. A December 1
+check of 256 embryo 25 cells per exon and intron assay round-tripped 414,700
+integer entries in six CSR parts, including a portable read with the source
+extracts offline. The intron extract reversed the cell and gene orders.
+The [CPU comparison](../bench/execution/streaming/autoload/qualification-2026-12-01.md)
 records first-batch latency, complete cold work, warm replay and retained
 bytes for fixed and adaptive layouts.
 

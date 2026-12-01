@@ -199,11 +199,17 @@ int main(int argc, char **) {
     options.compact_row_maps = options.compact_row_offsets = true;
     al::Dataset dataset;
     require(dataset.open(inputs,source_count,options) == Status::ok,"open manual autoload dataset");
+    al::CellId cell;
+    const auto before_metadata = dataset.snapshot();
+    require(dataset.cell_ids(0,{0,1},&cell,1,before_metadata) == Status::not_ready,
+        "pending snapshot does not assign a provisional cell ID");
     for (unsigned i = 0; i < 32 && dataset.status().parts < original_count; ++i)
         require(dataset.step() == Status::ok,"build first-delivery parts");
 
     const al::Snapshot pin = dataset.snapshot();
     require(pin.parts == original_count && !pin.complete,"pin originals before postassembly");
+    require(dataset.status().cell_ids_status == Status::ok,
+        "cell identities are ready while matrix assembly continues");
     al::Part older[source_count][4];
     uint64_t after = 0;
     for (size_t i = 0; i < original_count; ++i) {
@@ -246,6 +252,15 @@ int main(int argc, char **) {
 
     native::PartInfo originals[source_count][4];
     const auto current = dataset.snapshot();
+    require(progress.cell_ids_status == Status::ok &&
+        dataset.cell_ids(1,{17,1},&cell,1,current) == Status::ok && cell.source == 1 && cell.row == 17,
+        "a source without barcodes still has stable cell IDs");
+    al::CellId origin;
+    size_t origins = 0;
+    require(dataset.cell_sources(cell,&origin,1,&origins,current) == Status::ok && origins == 1 &&
+        origin.source == 1 && origin.row == 17 &&
+        dataset.cell_ids(1,{17,1},&cell,1,before_metadata) == Status::not_ready,
+        "provenance uses original logical rows and respects snapshot readiness");
     for (size_t i = 0; i < source_count; ++i) {
         read_prepared(dataset,held[i]);
         for (size_t j = 0; j < total_rows(i)/part_rows; ++j) {

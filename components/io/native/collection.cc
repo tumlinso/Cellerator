@@ -1,4 +1,5 @@
 #include "collection.hh"
+#include "bundle.hh"
 #include "parts.hh"
 
 #include <errno.h>
@@ -30,12 +31,15 @@ bool source_table_path(const char *manifest, char *out, size_t capacity) noexcep
 
 Status manifest_path(const char *path, char *out) noexcept {
     if (!path || !*path) return Status::invalid_argument;
-    struct stat stats{};
-    if (stat(path, &stats)) return Status::io_error;
-    if (!S_ISREG(stats.st_mode) && !S_ISDIR(stats.st_mode)) return Status::unsupported;
-    const int n = snprintf(out, path_capacity, "%s%s", path,
-                           S_ISDIR(stats.st_mode) ? "/collection.csbundle" : "");
-    return n > 0 && size_t(n) < path_capacity ? Status::ok : Status::capacity;
+    struct stat value{};
+    if (::lstat(path, &value)) return Status::io_error;
+    if (S_ISDIR(value.st_mode) || S_ISLNK(value.st_mode))
+        return io::detail::resolve_native(path, out, path_capacity);
+    if (!S_ISREG(value.st_mode)) return Status::unsupported;
+    const size_t bytes = __builtin_strlen(path)+1;
+    if (bytes > path_capacity) return Status::capacity;
+    __builtin_memcpy(out, path, bytes);
+    return Status::ok;
 }
 
 Status open_aliases(const char *manifest, uint64_t revision, File &file, AliasHeader *header) noexcept {
@@ -78,22 +82,25 @@ bool before(const PartInfo &a, const PartInfo &b) noexcept {
 }
 
 void sort_parts(ManifestEntry *entries, size_t count) noexcept {
+    size_t sorted = 1;
+    while (sorted < count && !before(entries[sorted].part, entries[sorted-1].part)) ++sorted;
+    if (sorted >= count) return;
     const auto sift = [entries](size_t root, size_t n) noexcept {
-        const auto value = entries[root].part;
+        const auto value = entries[root];
         while (root < n/2) {
             size_t child = 2*root+1;
             if (child+1 < n && before(entries[child].part, entries[child+1].part)) ++child;
-            if (!before(value, entries[child].part)) break;
-            entries[root].part = entries[child].part;
+            if (!before(value.part, entries[child].part)) break;
+            entries[root] = entries[child];
             root = child;
         }
-        entries[root].part = value;
+        entries[root] = value;
     };
     for (size_t i = count/2; i; --i) sift(i-1, count);
     for (size_t i = count; i > 1;) {
-        const auto last = entries[--i].part;
-        entries[i].part = entries[0].part;
-        entries[0].part = last;
+        const auto last = entries[--i];
+        entries[i] = entries[0];
+        entries[0] = last;
         sift(0, i);
     }
 }
@@ -131,31 +138,6 @@ Status write_collection_sources(const char *manifest, uint64_t revision, const s
     (void)::unlink(temporary);
     return ok && detail::sync_parent(path) ? Status::ok : Status::io_error;
 }
-
-namespace detail {
-
-Status collection_source(const char *manifest, uint64_t revision, uint64_t selection,
-                         uint64_t *canonical) noexcept {
-    File aliases;
-    AliasHeader header{};
-    auto status = open_aliases(manifest, revision, aliases, &header);
-    if (status == Status::end) { *canonical = selection; return Status::ok; }
-    if (status != Status::ok) return status;
-    if (selection >= header.count) return Status::invalid_argument;
-    uint64_t mapped = 0;
-    status = read_aliases(aliases, header, [&](size_t i, uint64_t id) noexcept {
-        if (i == selection) mapped = id;
-    });
-    if (status != Status::ok) return status;
-    uint64_t leader = 0;
-    const auto at = off_t(sizeof(header) + mapped*sizeof(leader));
-    if (!read_exact(aliases.fd, &leader, sizeof(leader), at)) return Status::io_error;
-    if (leader != mapped) return Status::invalid_data;
-    *canonical = mapped;
-    return Status::ok;
-}
-
-} // namespace detail
 
 Status collection_requirements(const char *path, CollectionRequirements *out) noexcept {
     if (!out) return Status::invalid_argument;
@@ -211,11 +193,12 @@ Status read_collection(const char *path, CollectionRequirements shape,
     for (size_t i = 0; i < count;) {
         const auto &first = workspace[i].part;
         CollectionSource item{first.source, first.source, first.source_generation, 0, first.columns,
-                              first.row_axis, first.column_axis, 0, 0, true, true};
+                              first.row_axis, first.column_axis, 0, 0, true, true, first.value};
         do {
             const auto &part = workspace[i++].part;
             if (part.rows.first < item.rows || part.source_generation != item.source_generation ||
                 part.columns != item.columns || part.row_axis != item.row_axis || part.column_axis != item.column_axis ||
+                part.value != item.value ||
                 __builtin_add_overflow(item.entries, part.entries, &item.entries)) return Status::invalid_data;
             item.contiguous &= part.rows.first == item.rows;
             item.source_verified &= part.validation == Validation::source_verified;

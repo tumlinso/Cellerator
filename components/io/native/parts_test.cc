@@ -96,6 +96,8 @@ void check_verification(const char *source, const char *path, const char *replac
 
     ReadPlan plan;
     const Range second{info.rows.first+1,1};
+    require(!disk::csr_row_read_scratch(info,second,3),
+        "leave tiny packs on the whole-part route");
     require(disk::read_rows_requirements(path,info,second,&plan,written,expiry-1) == Status::ok &&
         plan.entries == 3 && plan.block.rows.first == second.first,
         "size an interior row through a current receipt");
@@ -109,7 +111,9 @@ void check_verification(const char *source, const char *path, const char *replac
     PartInfo wrong = info;
     ++wrong.revision;
     auto other = written;
-    require(disk::read_part(path,wrong,restored,sizeof(restored),&other,expiry+1) == Status::stale,
+    bool invalidated = false;
+    require(disk::read_part(path,wrong,restored,sizeof(restored),&other,expiry+1,&invalidated) == Status::stale &&
+        invalidated,
         "a receipt does not bypass the expected part revision");
 
     size_t value_byte = info.bytes-1;
@@ -478,7 +482,9 @@ void check_empty_and_overflow() {
     for (const auto model : {PartLayout::csr,PartLayout::sliced_ell}) {
         PartInfo part{0,1,1,{0,1},1,1,2,0,Validation::source_verified,model};
         const cellerator::layout::SlicedEllPackOptions opts{16,256,false,true};
-        require(pack(view,&part,opts,scratch,sizeof(scratch),packed,sizeof(packed)) == Status::capacity,
+        require(pack(view,&part,opts,scratch,sizeof(scratch),packed,0) == Status::capacity,
+            "insufficient pack output remains a capacity error");
+        require(pack(view,&part,opts,scratch,sizeof(scratch),packed,sizeof(packed)) == Status::value_out_of_range,
             "finite overflow rejects both FP16 layouts");
         require(part.entries == 0 && part.bytes == 0, "failed pack cannot publish");
 
@@ -491,6 +497,183 @@ void check_empty_and_overflow() {
         ReadPlan plan;
         require(read_rows_requirements(part,packed,part.bytes,{0,0},&plan) == Status::ok &&
             plan.entries == 0 && plan.offset_bytes == 8, "empty part requirements");
+    }
+}
+
+void check_short_csr(const char *path) {
+    namespace disk = cellerator::io::native::detail;
+    constexpr uint64_t row_begin = 20, rows = 113, per_row = 512;
+    constexpr uint64_t total = rows*per_row;
+    const cellerator::layout::SlicedEllPackOptions options{16,0,false,false};
+    for (const auto type : {ScalarType::f16,ScalarType::i64,ScalarType::f64}) {
+        const auto width = scalar_bytes(type);
+        std::vector<uint64_t> offsets(rows+1);
+        std::vector<uint32_t> indices(total);
+        std::vector<uint64_t> value_words((total*width+7)/8);
+        auto *values = reinterpret_cast<unsigned char *>(value_words.data());
+        for (uint64_t row = 0; row <= rows; ++row) offsets[row] = row*per_row;
+        // Leave an empty interior row and keep the original occurrences.
+        offsets[33] = offsets[32];
+        for (uint64_t i = 0; i < total; ++i) {
+            indices[i] = 70000+uint32_t((i/2)%19);
+            const uint64_t bits = i%7 ? 0xfedcba9876543210ull+i : 0;
+            std::memcpy(values+i*width,&bits,width);
+        }
+        MatrixView input{{{row_begin,rows},{0,71000}},Layout::csr,type,ScalarType::u32,ScalarType::u64,
+            Validation::source_verified,values,indices.data(),offsets.data(),0,0,total};
+        for (const bool compact : {false,true}) {
+            const auto encoding = compact ? IndexPacking::automatic : IndexPacking::u32;
+            const RowPacking row_packing{false,compact};
+            PackRequirements requirements;
+            require(pack_requirements(input,PartLayout::csr,options,&requirements,encoding,row_packing) == Status::ok,
+                "size CSR with short-read test data");
+            TestStorage payload(requirements.payload_bytes);
+            PartInfo part{0,99,1,{row_begin,rows},71000,14,21,0,Validation::source_verified,PartLayout::csr};
+            require(pack(input,&part,options,nullptr,0,payload.data,requirements.payload_bytes,
+                encoding,row_packing) == Status::ok && part.compact_columns == compact &&
+                part.compact_row_offsets == compact, "publish test CSR layout");
+            require(write_part(path,part,payload.data,part.bytes) == Status::ok,"seal test CSR file");
+            require(!disk::csr_row_read_scratch(part,part.rows,part.entries),"whole CSR uses whole-part path");
+            disk::Verification receipt;
+            for (const Range relative : {Range{31,3},Range{32,1},Range{rows-1,1},Range{17,32},Range{0,rows}}) {
+                const Range range{row_begin+relative.first,relative.count};
+                const uint64_t first = offsets[relative.first], entries = offsets[relative.first+relative.count]-first;
+                const size_t workspace = disk::csr_row_read_scratch(part,range,entries,relative.count == rows);
+                if (relative.count == rows && part.bytes < disk::csr_direct_part_minimum_bytes) {
+                    require(!workspace,"smaller whole CSR uses one staged transfer");
+                    continue;
+                }
+                require(workspace && workspace <= part.bytes && workspace <= 256u<<10,
+                    "size fixed bound for first use or receipt expiry");
+                TestStorage scratch(workspace);
+                std::vector<uint64_t> output_values((entries*width+7)/8);
+                std::vector<uint32_t> output_indices(entries);
+                uint64_t output_offsets[rows+1]{};
+                Buffers output{output_values.data(),output_indices.data(),output_offsets,entries*width,
+                    output_indices.size()*sizeof(uint32_t),sizeof(output_offsets)};
+                MatrixView result;
+                ReadCounters counters;
+                bool bad = true;
+                auto read = [&](uint64_t now, size_t cap) {
+                    return disk::read_csr_rows(path,part,range,entries,output,scratch.data,cap,
+                        &receipt,now,&result,&counters,&bad);
+                };
+                require(read(1,workspace-1) == Status::capacity && !bad,"short caller scratch does not invalidate a part");
+                receipt = {};
+                require(read(1,workspace) == Status::ok && !bad && result.entries == entries &&
+                    result.value == type && result.block.rows.first == range.first &&
+                    counters.backend_bytes == part.bytes && receipt.expires_ns > 1, "cold read checks the complete payload");
+                const auto deadline = receipt.expires_ns;
+                require(read(deadline-1,workspace) == Status::ok && !bad && receipt.expires_ns == deadline &&
+                    counters.backend_bytes <= entries*(width+(compact ? 2 : 4))+
+                        (compact ? (relative.count/disk::row_offset_group_size+2)*disk::max_prefix_group_bytes
+                                 : (relative.count+1)*8) &&
+                    counters.backend_reads <= 3,"warm receipt reads only selected CSR sections");
+                require(output_offsets[0] == 0 && result.validation == Validation::source_verified,
+                    "normalize row offsets and retain validation");
+                for (uint64_t i = 0; i <= relative.count; ++i)
+                    require(output_offsets[i] == offsets[relative.first+i]-first,"preserve all logical row lengths");
+                if (entries) require(!std::memcmp(output_values.data(),values+first*width,entries*width) &&
+                    !std::memcmp(output_indices.data(),indices.data()+first,entries*sizeof(uint32_t)),
+                    "copy typed values and duplicate columns exactly");
+                require(read(deadline,workspace) == Status::ok && !bad && counters.backend_bytes == part.bytes &&
+                    receipt.expires_ns > deadline,"an expired short-read receipt rechecks the payload");
+            }
+            const Range range{row_begin,1};
+            const auto workspace = disk::csr_row_read_scratch(part,range,per_row);
+            TestStorage scratch(workspace);
+            std::vector<uint64_t> output_values(per_row);
+            uint32_t output_indices[per_row];
+            uint64_t output_offsets[2];
+            Buffers output{output_values.data(),output_indices,output_offsets,per_row*width,
+                sizeof(output_indices),sizeof(output_offsets)};
+            require(receipt.expires_ns && receipt.payload_offset > 0,"obtain file extent for corruption fixture");
+            damage_payload(path,receipt.payload_offset+off_t(part.bytes)-1);
+            MatrixView untouched;
+            untouched.entries = UINT64_MAX;
+            bool bad = false;
+            require(disk::read_csr_rows(path,part,range,per_row,output,scratch.data,workspace,
+                    &receipt,receipt.expires_ns-1,&untouched,nullptr,&bad) == Status::invalid_data &&
+                    bad && untouched.entries == UINT64_MAX,
+                "damage outside the requested window invalidates a receipt without publishing a view");
+            require(::unlink(path) == 0,"remove checked short CSR part");
+            ReadPlan plan;
+            require(disk::read_rows_requirements(path,part,range,&plan,{},1,&bad) == Status::io_error && bad,
+                "size attempt distinguishes a missing part from caller errors");
+        }
+    }
+}
+
+void check_streamed_prefix(const char *path) {
+    namespace disk = cellerator::io::native::detail;
+    RowFixture fixture;
+    constexpr uint64_t count = 132497;
+    for (uint64_t row = 0; row < count; ++row) fixture.add(row%13 == 0 ? 2 : 0);
+    const PackedRows packed(fixture,PartLayout::csr,{8,0,false,false},{false,true});
+    const auto &info = packed.info;
+    disk::CsrSections sections;
+    require(disk::csr_sections(info,&sections) && sections.prefix_bytes > 256u<<10,
+        "compact prefix crosses the bounded input-buffer boundary");
+    require(write_part(path,info,packed.payload.data,info.bytes) == Status::ok,"write compact long prefix");
+    constexpr uint64_t row = 131022;
+    static_assert(row%13 == 8);
+    const Range range{fixture.first+row,8};
+    const uint64_t entries = fixture.offsets[row+range.count]-fixture.offsets[row];
+    const auto workspace = disk::csr_row_read_scratch(info,range,entries);
+    TestStorage scratch(workspace);
+    uint64_t offsets[9]{};
+    uint32_t indices[2]{};
+    uint16_t values[2]{};
+    MatrixView view;
+    require(entries == 2 && workspace < info.bytes &&
+        disk::read_csr_rows(path,info,range,entries,
+            {values,indices,offsets,sizeof(values),sizeof(indices),sizeof(offsets)},
+            scratch.data,workspace,nullptr,0,&view) == Status::ok &&
+        offsets[5] == 0 && offsets[6] == 2 && offsets[8] == 2 &&
+        !std::memcmp(values,fixture.values.data()+fixture.offsets[row],sizeof(values)),
+        "scan a partially buffered compact group and deliver exact tail offsets");
+    require(::unlink(path) == 0,"remove compact long prefix");
+}
+
+void check_typed_csr(const char *path) {
+    constexpr uint64_t offsets[]{0,2,3};
+    constexpr uint32_t indices[]{70000,70000,70009};
+    const cellerator::layout::SlicedEllPackOptions options{16,0,false,false};
+    for (const auto value : {ScalarType::boolean,ScalarType::i8,ScalarType::u8,ScalarType::i16,ScalarType::u16,
+                            ScalarType::i32,ScalarType::u32,ScalarType::i64,ScalarType::u64,
+                            ScalarType::f16,ScalarType::f32,ScalarType::f64}) {
+        const auto width = scalar_bytes(value);
+        alignas(8) unsigned char values[24]{}, decoded[24]{};
+        const uint64_t bits = value == ScalarType::boolean ? 1 : 0xfedcba9876543210ull;
+        std::memcpy(values, &bits, width);
+        std::memset(values+2*width, value == ScalarType::boolean ? 1 : 0xff, width);
+        MatrixView input{{{20,2},{0,71000}},Layout::csr,value,ScalarType::u32,ScalarType::u64,
+            Validation::source_verified,values,indices,offsets,0,0,3};
+        PartInfo part{0,99,1,{20,2},71000,14,21,0,Validation::source_verified,PartLayout::csr};
+        PackRequirements required;
+        alignas(part_alignment) unsigned char payload[512], reloaded[512];
+        require(pack_requirements(input,part.layout,options,&required,IndexPacking::automatic,{false,true}) == Status::ok &&
+            !required.workspace_bytes && required.payload_bytes < sizeof(payload), "size exact typed CSR");
+        require(pack(input,&part,options,nullptr,0,payload,sizeof(payload),IndexPacking::automatic,{false,true}) == Status::ok &&
+            part.bytes == required.payload_bytes && part.value == value && part.compact_columns && part.column_base == 70000,
+            "pack an exact value plane beside narrow column deltas");
+        require(write_part(path,part,payload,part.bytes) == Status::ok, "write typed part envelope");
+        PartInfo loaded;
+        require(read_part_info(path,&loaded) == Status::ok && cellerator::io::native::detail::same_part(part,loaded),
+            "inspect typed part envelope");
+        ReadPlan plan;
+        require(read_rows_requirements(path,loaded,{21,1},&plan) == Status::ok && plan.entries == 1 &&
+            plan.value_bytes == width, "size a typed file subrange");
+        require(read_part(path,&loaded,reloaded,sizeof(reloaded)) == Status::ok, "read exact typed payload");
+        uint32_t decoded_indices[3]{};
+        uint64_t decoded_offsets[3]{};
+        MatrixView view;
+        require(read_rows(loaded,reloaded,sizeof(reloaded),loaded.rows,
+                {decoded,decoded_indices,decoded_offsets,3*width,sizeof(decoded_indices),sizeof(decoded_offsets)},&view) == Status::ok &&
+            view.value == value && !std::memcmp(decoded,values,3*width) &&
+            !std::memcmp(decoded_indices,indices,sizeof(indices)) && !std::memcmp(decoded_offsets,offsets,sizeof(offsets)),
+            "read typed value bytes, duplicate entries and explicit zeros exactly");
+        require(::unlink(path) == 0, "remove checked typed pack");
     }
 }
 
@@ -539,6 +722,9 @@ int main() {
     check_corrupt_row_metadata(a);
     check_large_row_positions(a);
     check_anchored_prefix(a);
+    check_short_csr(a);
+    check_streamed_prefix(a);
+    check_typed_csr(a);
     const auto csr = write(a, PartLayout::csr, 0, 1, IndexPacking::u32);
     const auto sell = write(b, PartLayout::sliced_ell, 2, 2, IndexPacking::automatic, {true,true});
     check_verification(a,verified,replacement,csr);

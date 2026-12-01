@@ -18,6 +18,7 @@ using namespace std::chrono_literals;
 
 constexpr unsigned sources = 5, probe = sources-1;
 constexpr uint64_t cells = 2048, features = 8;
+constexpr float probe_value = 1.0001f;
 
 struct TestDirectory {
     char name[64] = "/tmp/cell-autoload-schedule-XXXXXX";
@@ -39,7 +40,8 @@ void require(bool valid, const char *why) {
 io::MatrixInfo source_info(const Fixture &item) noexcept {
     return {item.lane == probe ? 8u : cells,features,item.generation,
         {17,io::AxisRole::cells},{19,io::AxisRole::features},
-        io::Layout::csr,io::ScalarType::f16,io::ScalarType::u32,io::ScalarType::u64};
+        io::Layout::csr,item.lane == probe ? io::ScalarType::f32 : io::ScalarType::f16,
+        io::ScalarType::u32,io::ScalarType::u64};
 }
 
 Status prepare(void *context, io::Block block, io::ReadPlan *out, io::ReadCounters *) noexcept {
@@ -65,11 +67,11 @@ Status read(void *context, const io::ReadPlan &plan, io::Destination dst,
     }
     auto *offsets = static_cast<uint64_t *>(dst.buffers.offsets);
     auto *indices = static_cast<uint32_t *>(dst.buffers.indices);
-    auto *values = static_cast<uint16_t *>(dst.buffers.values);
     offsets[0] = 0;
     for (uint64_t row = 0; row < plan.block.rows.count; ++row) {
         indices[row] = uint32_t((plan.block.rows.first+row)%features);
-        values[row] = uint16_t(0x3c00+item.lane);
+        if (item.lane == probe) static_cast<float *>(dst.buffers.values)[row] = probe_value;
+        else static_cast<uint16_t *>(dst.buffers.values)[row] = uint16_t(0x3c00+item.lane);
         offsets[row+1] = row+1;
     }
     *out = io::make_view(info,plan,dst);
@@ -94,16 +96,18 @@ void report_foreground(al::Dataset &ds, uint64_t *epoch, uint8_t *arm) {
     al::PreparedRead prep;
     const auto status = ds.prepare(probe,{0,1},{},&prep);
     if (status == Status::not_ready) return;
-    require(status == Status::ok,"prepare foreground source");
+    // The FP16 spool cannot serve this original-precision probe.
+    require(status == Status::ok && !prep.part && prep.info.value == io::ScalarType::f32,
+        "prepare uncached foreground source precision");
     if (!prep.schedule_epoch || (*epoch == prep.schedule_epoch && *arm == prep.schedule_arm)) return;
     *epoch = prep.schedule_epoch;
     *arm = prep.schedule_arm;
-    uint16_t value = 0;
+    float value = 0;
     uint32_t index = 0;
     uint64_t offsets[2]{};
     const io::Destination d{{&value,&index,offsets,sizeof(value),sizeof(index),sizeof(offsets)}};
     io::MatrixView view;
-    require(ds.read(prep,d,nullptr,0,&view) == Status::ok && value == uint16_t(0x3c00+probe) &&
+    require(ds.read(prep,d,nullptr,0,&view) == Status::ok && view.value == io::ScalarType::f32 && value == probe_value &&
         index == 0 && offsets[1] == 1,"verified foreground result during replay");
     // A caller whose completion regresses under the candidate makes a
     // matched observation across the two actual scheduler variants.

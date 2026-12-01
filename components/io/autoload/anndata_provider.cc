@@ -1,5 +1,4 @@
 #include "providers.hh"
-#include <stdio.h>
 
 namespace cellerator::io::detail {
 Status open_anndata_autoload(const char *, OpenOptions, uint64_t, size_t, File *) noexcept;
@@ -8,20 +7,11 @@ Status open_anndata_autoload(const char *, OpenOptions, uint64_t, size_t, File *
 namespace cellerator::io::autoload {
 namespace {
 
-bool ann_metadata(const char *path, const char *key) noexcept {
-    char name[4096];
-    const int n = snprintf(name, sizeof(name), "%s/%s", path, key);
-    struct stat st{};
-    return n >= 0 && size_t(n) < sizeof(name) && stat(name, &st) == 0 && S_ISREG(st.st_mode);
-}
-
 bool matches(const char *path, OpenOptions options) noexcept {
     if (options.format == Format::anndata) return true;
     if (options.format != Format::automatic || !path) return false;
     if (path_suffix(path, ".h5ad") || path_suffix(path, ".zarr")) return true;
-    struct stat st{};
-    return stat(path, &st) == 0 && S_ISDIR(st.st_mode) &&
-        (ann_metadata(path, ".zgroup") || ann_metadata(path, "zarr.json"));
+    return zarr_directory(path);
 }
 
 Status open(const char *path, OpenOptions options, const char *, size_t scratch_bytes,

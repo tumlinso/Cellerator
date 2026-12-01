@@ -4,32 +4,77 @@ set(Cellerator_IO_HAS_MATRIX_MARKET @CELLERATOR_IO_ENABLE_MATRIX_MARKET@)
 set(Cellerator_IO_HAS_NATIVE @CELLERATOR_IO_ENABLE_NATIVE@)
 set(Cellerator_IO_HAS_AUTOLOAD @CELLERATOR_IO_ENABLE_AUTOLOAD@)
 
-set(_cellerator_io_prebuilt OFF)
-if("@CELLERATOR_IO_INSTALL_BMI@" AND NOT Cellerator_IO_REBUILD_MODULES
-        AND CMAKE_CXX_COMPILER_ID STREQUAL "@CMAKE_CXX_COMPILER_ID@"
-        AND CMAKE_CXX_COMPILER_VERSION STREQUAL "@CMAKE_CXX_COMPILER_VERSION@"
-        AND "${CMAKE_CXX_COMPILER_TARGET}" STREQUAL "@CMAKE_CXX_COMPILER_TARGET@"
-        AND CMAKE_SYSTEM_NAME STREQUAL "@CMAKE_SYSTEM_NAME@"
-        AND CMAKE_SYSTEM_PROCESSOR STREQUAL "@CMAKE_SYSTEM_PROCESSOR@"
-        AND "${CMAKE_SYSROOT}" STREQUAL "@CMAKE_SYSROOT@"
-        AND (NOT CMAKE_CXX_STANDARD OR CMAKE_CXX_STANDARD EQUAL 20)
-        AND ((DEFINED CMAKE_CXX_EXTENSIONS AND NOT CMAKE_CXX_EXTENSIONS)
-             OR (NOT DEFINED CMAKE_CXX_EXTENSIONS AND Cellerator_IO_REQUIRE_PREBUILT_MODULES)))
-    set(_cellerator_io_prebuilt ON)
-endif()
 include("${CMAKE_CURRENT_LIST_DIR}/CelleratorModuleInterfaces.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/IoPrebuiltModules.cmake")
 
-foreach(_cellerator_io_component IN LISTS Cellerator_FIND_COMPONENTS)
-    if(_cellerator_io_component MATCHES "^io($|_)")
-        _cellerator_io_import("${_cellerator_io_component}")
-        if(NOT Cellerator_${_cellerator_io_component}_FOUND
-                AND Cellerator_FIND_REQUIRED_${_cellerator_io_component})
-            set(Cellerator_FOUND FALSE)
-            set(Cellerator_NOT_FOUND_MESSAGE
-                "I/O component '${_cellerator_io_component}' or a required dependency is unavailable.")
-        endif()
+function(_cellerator_io_find_components)
+    set(standard_explicit ON)
+    if(DEFINED Cellerator_IO_CXX_STANDARD)
+        set(standard "${Cellerator_IO_CXX_STANDARD}")
+    elseif(NOT CMAKE_CXX_STANDARD STREQUAL "98" AND CMAKE_CXX_STANDARD GREATER_EQUAL 20)
+        set(standard "${CMAKE_CXX_STANDARD}")
+    else()
+        set(standard 20)
+        set(standard_explicit OFF)
     endif()
-endforeach()
-unset(_cellerator_io_component)
-unset(_cellerator_io_prebuilt)
+    if(NOT standard MATCHES "^(20|23)$")
+        set(Cellerator_FOUND FALSE PARENT_SCOPE)
+        set(Cellerator_NOT_FOUND_MESSAGE
+            "Cellerator I/O supports C++20 and C++23 module consumers. Set Cellerator_IO_CXX_STANDARD before find_package."
+            PARENT_SCOPE)
+        return()
+    endif()
+    if(Cellerator_IO_REQUIRE_PREBUILT_MODULES AND
+            (NOT standard EQUAL 20 OR Cellerator_IO_REBUILD_MODULES))
+        set(Cellerator_FOUND FALSE PARENT_SCOPE)
+        set(Cellerator_NOT_FOUND_MESSAGE
+            "Cellerator_IO_REQUIRE_PREBUILT_MODULES requires C++20 and is incompatible with Cellerator_IO_REBUILD_MODULES."
+            PARENT_SCOPE)
+        return()
+    endif()
+    get_property(imported_standard GLOBAL PROPERTY CELLERATOR_IO_IMPORTED_STANDARD)
+    if(imported_standard AND NOT standard EQUAL imported_standard)
+        set(Cellerator_FOUND FALSE PARENT_SCOPE)
+        set(Cellerator_NOT_FOUND_MESSAGE
+            "Cellerator I/O was already imported as C++${imported_standard} and cannot also be imported as C++${standard}."
+            PARENT_SCOPE)
+        return()
+    endif()
+
+    set(_cellerator_io_prebuilt OFF)
+    if("@CELLERATOR_IO_INSTALL_BMI@" AND NOT Cellerator_IO_REBUILD_MODULES
+            AND CMAKE_CXX_COMPILER_ID STREQUAL "@CMAKE_CXX_COMPILER_ID@"
+            AND CMAKE_CXX_COMPILER_VERSION STREQUAL "@CMAKE_CXX_COMPILER_VERSION@"
+            AND "${CMAKE_CXX_COMPILER_TARGET}" STREQUAL "@CMAKE_CXX_COMPILER_TARGET@"
+            AND CMAKE_SYSTEM_NAME STREQUAL "@CMAKE_SYSTEM_NAME@"
+            AND CMAKE_SYSTEM_PROCESSOR STREQUAL "@CMAKE_SYSTEM_PROCESSOR@"
+            AND "${CMAKE_SYSROOT}" STREQUAL "@CMAKE_SYSROOT@"
+            AND standard EQUAL 20
+            AND (standard_explicit OR Cellerator_IO_REQUIRE_PREBUILT_MODULES)
+            AND ((DEFINED CMAKE_CXX_EXTENSIONS AND NOT CMAKE_CXX_EXTENSIONS)
+                 OR (NOT DEFINED CMAKE_CXX_EXTENSIONS AND Cellerator_IO_REQUIRE_PREBUILT_MODULES)))
+        set(_cellerator_io_prebuilt ON)
+    endif()
+    # The installed interface wrappers and their dependency wrappers inherit
+    # this context when they are created. The caller's targets keep theirs.
+    set(CMAKE_CXX_STANDARD "${standard}")
+    set(CMAKE_CXX_STANDARD_REQUIRED ON)
+    set(CMAKE_CXX_EXTENSIONS OFF)
+
+    foreach(component IN LISTS Cellerator_FIND_COMPONENTS)
+        if(NOT component MATCHES "^io($|_)")
+            continue()
+        endif()
+        _cellerator_io_import("${component}")
+        set(Cellerator_${component}_FOUND "${Cellerator_${component}_FOUND}" PARENT_SCOPE)
+        if(Cellerator_${component}_FOUND)
+            set_property(GLOBAL PROPERTY CELLERATOR_IO_IMPORTED_STANDARD "${standard}")
+        elseif(Cellerator_FIND_REQUIRED_${component})
+            set(Cellerator_FOUND FALSE PARENT_SCOPE)
+            set(Cellerator_NOT_FOUND_MESSAGE
+                "I/O component '${component}' or a required dependency is unavailable." PARENT_SCOPE)
+        endif()
+    endforeach()
+endfunction()
+
+_cellerator_io_find_components()

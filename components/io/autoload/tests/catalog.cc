@@ -120,6 +120,158 @@ void check_range_alignment() {
     assert(evidence.pairing == Pairing::partial && rows[0] == n-9);
 }
 
+void check_cell_ids(const char *path) {
+    constexpr size_t n = 12;
+    const char *a[]{"AA", "AT", "GA"};
+    const char *reordered[]{"GA", "AA", "AT"};
+    const char *partial[]{"GA", "AA", "TA", nullptr};
+    const char *duplicate[]{"AA", "AA", "GA"};
+    const char *different[]{"CC", "CT"};
+    const char *different_reordered[]{"CT", "CC"};
+    const char *unconfirmed[]{"CC", "CG"};
+    Catalog catalog;
+    assert(catalog.reserve(n, 32*1024) == Status::ok);
+    add(catalog, 1, partial, 4, AxisRole::cells, "capture_X", 2);
+    add(catalog, 2, a, 3, AxisRole::cells, "capture_Y", 3);
+    add(catalog, 3, reordered, 3, AxisRole::cells, nullptr, 4);
+    add(catalog, 4, a, 3, AxisRole::cells, nullptr, 5);
+    add(catalog, 5, duplicate, 3, AxisRole::cells, "capture_X", 6);
+    add(catalog, 6, a, 3, AxisRole::cells, "capture_X", 7);
+    add(catalog, 9, different, 2, AxisRole::cells, "capture_Z", 8);
+    add(catalog, 10, different_reordered, 2, AxisRole::cells, nullptr, 9);
+    add(catalog, 11, unconfirmed, 2, AxisRole::cells, nullptr, 10);
+    assert(catalog.save(path) == Status::ok);
+    Catalog restored;
+    assert(restored.load(path, 32*1024) == Status::ok);
+    Catalog *copies[]{&catalog,&restored};
+    for (auto *table : copies) {
+        const uint64_t extents[]{3,4,3,3,3,3,3,1,1,2,2,2};
+        const size_t leaders[]{6,1,2,3,4,5,6,7,7,9,10,11};
+        CellId ids[4];
+        assert(table->cell_ids(1,{0,4},ids,4) == Status::not_ready);
+        for (size_t i = 0; i < n; ++i)
+            assert(table->bind_cell_source(i,leaders[i],extents[i]) == Status::ok);
+        assert(table->prepare_cell_ids() == Status::ok);
+        assert(table->cell_ids(1,{0,4},ids,4) == Status::ok);
+        assert(ids[0].source == 0 && ids[0].row == 2 && ids[1].source == 0 && ids[1].row == 0);
+        assert(ids[2].source == 1 && ids[2].row == 2 && ids[3].source == 1 && ids[3].row == 3);
+        size_t count = 0;
+        assert(table->cell_sources(ids[0],nullptr,0,&count) == Status::ok && count == 3);
+        assert(table->cell_sources(ids[0],ids,2,&count) == Status::capacity && count == 3);
+        assert(table->cell_sources(ids[0],ids,4,&count) == Status::ok && count == 3);
+        assert(ids[0].source == 0 && ids[0].row == 2 && ids[1].source == 1 && ids[1].row == 0);
+        assert(ids[2].source == 6 && ids[2].row == 2);
+        assert(table->cell_sources({1,0},nullptr,0,&count) == Status::invalid_argument);
+        assert(table->cell_ids(2,{0,1},ids,4) == Status::ok && ids[0].source == 2);
+        assert(table->cell_ids(4,{0,1},ids,4) == Status::ok && ids[0].source == 3 && ids[0].row == 1);
+        assert(table->cell_ids(5,{0,1},ids,4) == Status::ok && ids[0].source == 5);
+        assert(table->cell_ids(8,{0,1},ids,4) == Status::ok && ids[0].source == 7);
+        assert(table->cell_ids(10,{0,1},ids,4) == Status::ok && ids[0].source == 9 && ids[0].row == 1);
+        assert(table->cell_ids(11,{0,1},ids,4) == Status::ok && ids[0].source == 11);
+    }
+    assert(unlink(path) == 0);
+}
+
+void check_numeric_cell_axes() {
+    const char *a[]{"0", "17", "04"};
+    const char *permuted[]{"04", "0", "17"};
+    const char *partial[]{"17", "95"};
+    const char *mixed[]{"17", "named"};
+    Catalog table;
+    assert(table.reserve(9, 32*1024) == Status::ok);
+    add(table, 0, a, 3, AxisRole::cells, nullptr, 1);
+    add(table, 1, permuted, 3, AxisRole::cells, nullptr, 2);
+    add(table, 2, partial, 2, AxisRole::cells, nullptr, 3);
+    add(table, 3, a, 3, AxisRole::cells, "capture_A", 4);
+    add(table, 4, permuted, 3, AxisRole::cells, "capture_A", 5);
+    add(table, 5, partial, 2, AxisRole::cells, "capture_A", 6);
+    add(table, 6, a, 3, AxisRole::cells, "capture_B", 7);
+    add(table, 7, mixed, 2, AxisRole::cells, nullptr, 8);
+    add(table, 0, a, 3, AxisRole::features, nullptr, 9);
+    add(table, 1, permuted, 3, AxisRole::features, nullptr, 10);
+
+    Alignment evidence;
+    uint64_t rows[3];
+    const size_t unrelated[]{1,2,3,7};
+    for (size_t right : unrelated) {
+        assert(table.alignment(0,right,AxisRole::cells,false,&evidence,rows,3) == Status::ok);
+        assert(evidence.pairing == Pairing::unrelated && !evidence.corroborated && !evidence.matched);
+        assert(rows[0] == UINT64_MAX && rows[1] == UINT64_MAX && rows[2] == UINT64_MAX);
+    }
+    assert(table.alignment(0,0,AxisRole::cells,true,&evidence,rows,3) == Status::ok);
+    assert(evidence.pairing == Pairing::ordered && evidence.corroborated && rows[1] == 1);
+    assert(table.alignment(0,1,AxisRole::features,false,&evidence,rows,3) == Status::ok);
+    assert(evidence.pairing == Pairing::permuted && rows[0] == 1 && rows[1] == 2 && rows[2] == 0);
+    assert(table.alignment(3,4,AxisRole::cells,true,&evidence,rows,3) == Status::ok);
+    assert(evidence.pairing == Pairing::permuted && evidence.corroborated && evidence.matched == 3);
+    assert(table.alignment(3,5,AxisRole::cells,true,&evidence,rows,3) == Status::ok);
+    assert(evidence.pairing == Pairing::partial && evidence.corroborated && evidence.matched == 1);
+    assert(rows[0] == UINT64_MAX && rows[1] == 0 && rows[2] == UINT64_MAX);
+    assert(table.alignment(3,6,AxisRole::cells,false,&evidence,rows,3) == Status::ok);
+    assert(evidence.pairing == Pairing::conflict);
+
+    const uint64_t extents[]{3,3,2,3,3,2,3,2,3};
+    for (size_t i = 0; i < 9; ++i)
+        assert(table.bind_cell_source(i,i == 8 ? 0 : i,extents[i]) == Status::ok);
+    assert(table.prepare_cell_ids() == Status::ok);
+    CellId id;
+    assert(table.cell_ids(1,{1,1},&id,1) == Status::ok && id.source == 1 && id.row == 1);
+    assert(table.cell_ids(2,{0,1},&id,1) == Status::ok && id.source == 2 && id.row == 0);
+    assert(table.cell_ids(4,{1,1},&id,1) == Status::ok && id.source == 3 && id.row == 0);
+    assert(table.cell_ids(5,{0,1},&id,1) == Status::ok && id.source == 3 && id.row == 1);
+    assert(table.cell_ids(6,{0,1},&id,1) == Status::ok && id.source == 6 && id.row == 0);
+    assert(table.cell_ids(8,{1,1},&id,1) == Status::ok && id.source == 0 && id.row == 1);
+}
+
+void check_borrowed_axes(const char *path) {
+    const char *a[]{"0", "17", "04"}, *b[]{"04", "0", "17"};
+    Catalog archive;
+    assert(archive.reserve(2, 4096) == Status::ok);
+    add(archive,0,a,3,AxisRole::cells,"capture",2);
+    add(archive,1,b,3,AxisRole::cells,"capture",4);
+    const auto *first = archive.axis_table(0,AxisRole::cells,2);
+    const auto *second = archive.axis_table(1,AxisRole::cells,4);
+    assert(first && second && first->rows() == 3 && second->rows() == 3);
+    {
+        Catalog session;
+        assert(session.reserve(2, 4096) == Status::ok);
+        const auto initial_bytes = session.bytes();
+        assert(session.borrow_axis(0,AxisRole::cells,"capture",*first,11,101) == Status::ok);
+        assert(session.borrow_axis(1,AxisRole::cells,"capture",*second,12,102) == Status::ok);
+        assert(session.bytes() == initial_bytes);
+        assert(!session.axis_table(0,AxisRole::cells,100));
+        assert(session.source_generation(0,AxisRole::cells,101) == 11);
+        assert(!session.source_generation(1,AxisRole::cells,101));
+        assert(session.bind_cell_source(0,0,3) == Status::ok);
+        assert(session.bind_cell_source(1,1,3) == Status::ok);
+        assert(session.prepare_cell_ids() == Status::ok);
+        CellId id;
+        assert(session.cell_ids(1,{1,1},&id,1) == Status::ok && id.source == 0 && id.row == 0);
+        assert(session.save(path,102,session.serialized_bytes(102)) == Status::ok);
+    }
+    assert(archive.source_generation(0,AxisRole::cells,2) == 1);
+    assert(archive.source_generation(1,AxisRole::cells,4) == 2);
+    Catalog restored;
+    const uint64_t generations[]{11,12};
+    assert(restored.load(path,4096,generations,2) == Status::ok);
+    Alignment evidence;
+    uint64_t rows[3];
+    assert(restored.alignment(0,1,AxisRole::cells,true,&evidence,rows,3,101) == Status::not_ready);
+    assert(restored.alignment(0,1,AxisRole::cells,true,&evidence,rows,3,102) == Status::ok);
+    assert(evidence.pairing == Pairing::permuted && evidence.revision == 102 && evidence.generation == 11);
+    assert(rows[0] == 1 && rows[1] == 2 && rows[2] == 0);
+    const uint64_t stable_generations[]{21,22};
+    const auto storage_generation = [](const void *context, size_t i) noexcept {
+        return static_cast<const uint64_t *>(context)[i];
+    };
+    assert(restored.save(path,102,restored.serialized_bytes(102),storage_generation,stable_generations) == Status::ok);
+    assert(restored.source_generation(0,AxisRole::cells) == 11);
+    Catalog stable;
+    assert(stable.load(path,4096,stable_generations,2) == Status::ok);
+    assert(stable.source_generation(0,AxisRole::cells) == 21);
+    assert(unlink(path) == 0);
+}
+
 Status annotation_schema(void *, Axis, AxisBuffers b, AxisRequirements *out) noexcept {
     *out = {1, 1, 5};
     if (b.text) {
@@ -253,4 +405,7 @@ int main(int argc, char **argv) {
     assert(unlink(path) == 0);
     check_annotation_store(path);
     check_range_alignment();
+    check_cell_ids(path);
+    check_numeric_cell_axes();
+    check_borrowed_axes(path);
 }

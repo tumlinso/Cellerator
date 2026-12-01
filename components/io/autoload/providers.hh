@@ -2,6 +2,7 @@
 
 #include "../provider.hh"
 #include <Cellerator/io/autoload_providers.hh>
+#include <stdio.h>
 #include <sys/stat.h>
 
 namespace cellerator::io::autoload {
@@ -20,8 +21,20 @@ inline bool path_suffix(const char *path, const char *suffix) noexcept {
     return true;
 }
 
+inline bool zarr_directory(const char *path) noexcept {
+    struct stat value{};
+    if (stat(path,&value) || !S_ISDIR(value.st_mode)) return false;
+    const char *markers[]{".zgroup","zarr.json"};
+    for (const char *marker : markers) {
+        char name[4096];
+        const int n = snprintf(name,sizeof(name),"%s/%s",path,marker);
+        if (n >= 0 && size_t(n) < sizeof(name) && !stat(name,&value) && S_ISREG(value.st_mode)) return true;
+    }
+    return false;
+}
+
 struct FileWorker {
-    detail::File file{};
+    io::detail::File file{};
     void *worker = nullptr;
 
     ~FileWorker() noexcept {

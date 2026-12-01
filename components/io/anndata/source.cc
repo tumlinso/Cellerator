@@ -133,6 +133,15 @@ bool same_generation(const AnnFile &file) noexcept {
     return stat(file.path, &now) == 0 && same_stamp(file.stamp, now) && check_store(file, nullptr);
 }
 
+bool chunk_fits(const ad::PhysicalArrayGeometry &geometry, ad::DType type, size_t available) noexcept {
+    const auto &chunk = geometry.inner_chunks.empty() ? geometry.chunks : geometry.inner_chunks;
+    if (chunk.empty()) return true;
+    size_t bytes = scalar_bytes(scalar(type));
+    for (size_t i = 0; i < chunk.size(); ++i)
+        if (__builtin_mul_overflow(bytes,chunk[i],&bytes)) return false;
+    return bytes <= available;
+}
+
 bool needs_selection(const AnnWorker &worker, Block block) noexcept {
     const auto &info = worker.info;
     return (info.layout == Layout::csr && (block.columns.first || block.columns.count != info.columns)) ||
@@ -478,6 +487,15 @@ Status open_anndata_autoload(const char *path, OpenOptions options, uint64_t gen
         const auto layout = dense ? Layout::dense : g.layout == ad::Layout::csr ? Layout::csr : Layout::csc;
         const auto i = dense ? ad::DType::int32 : array.index_dtype();
         const auto o = dense ? ad::DType::int32 : array.offset_dtype();
+        if (scratch_bytes && S_ISDIR(st.st_mode)) {
+            // The pinned Zarr backend reserves one quarter of its scratch
+            // budget for a decoded numeric chunk. The other half of the
+            // provider allowance belongs to its prepared transfer context.
+            const size_t decoded = backed.scratch_bytes/4;
+            if (!chunk_fits(g.data,g.dtype,decoded) ||
+                (!dense && (!chunk_fits(g.indices,i,decoded) || !chunk_fits(g.offsets,o,decoded))))
+                return Status::capacity;
+        }
         auto row = options.row_axis, column = options.column_axis;
         if (row.role == AxisRole::unspecified) row.role = AxisRole::cells;
         if (column.role == AxisRole::unspecified) column.role = AxisRole::features;

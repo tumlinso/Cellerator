@@ -10,7 +10,7 @@ publish CellShard storage. Each provider has its own link target.
 | AnnData++ | `CELLERATOR_IO_ENABLE_ANNDATA` | Backed H5AD or Zarr, using `X` or a named layer |
 | RDS | `CELLERATOR_IO_ENABLE_RDS` | Indexed gzip `Matrix::dgCMatrix`, with an explicit sidecar |
 | Matrix Market | `CELLERATOR_IO_ENABLE_MATRIX_MARKET` | Ordered general coordinate files and MEX directories |
-| CellShard | `CELLERATOR_IO_ENABLE_NATIVE` | A published FP16 part, a selected source in a collection, or an optimized bucketed Sliced-ELL `.csh5` |
+| CellShard | `CELLERATOR_IO_ENABLE_NATIVE` | A published CSR or FP16 Sliced-ELL part, a selected source in a collection, or an optimized bucketed Sliced-ELL `.csh5` |
 
 Installed consumers request `find_package(Cellerator CONFIG REQUIRED COMPONENTS io)`
 and link `Cellerator::io` with C++20 modules and compiler extensions disabled.
@@ -55,22 +55,46 @@ a request for pending data raises `BlockingIOError`. Reading ready data
 still takes the time required to transfer it.
 Keep source files and directory-backed arrays immutable for the session.
 
-Use `ds.read(source, first, count, source_precision=False)` for FP16 rows.
+Use `ds.read(source, first, count, source_precision=False)` for cell-major
+CSR rows at the cache's working precision. Integer and Boolean inputs keep
+their source dtype. Floating inputs use FP16 by default. To cache floating
+values exactly, including counts held in a double-valued R matrix, open the
+dataset with `allow_fp16_conversion=False`.
+If a finite value is outside the working FP16 range, packing stops at that
+row and reports `"value_out_of_range"` in the input's `packing_error`.
+A working read that includes the value and a portable export raise
+`OverflowError`. The original precision and the valid cached prefix remain
+available.
+
 Once the source is ready and the whole requested range is published, the
 live handle reads its committed parts directly, including while a worker
 is preparing a later range or saving metadata. A handle reopened on the
 original paths also checks that the cached parts belong to those inputs.
-For each immutable local pack, the live handle can reuse a successful
-checksum for up to 60 seconds. Reads still fetch the payload and check its
-structure. Reuse requires matching file identity, size and timestamps.
-Publication or a full checksum starts the interval. Repeated reads do
-not extend it. A new handle starts without these records, and an
-independent `io.read_part(path)` checks the checksum every time.
+For local Zarr, background work validates the store tree before attaching
+a reusable cache. Direct reads can start while this check runs.
+For each immutable local pack, the live handle can reuse checksum and
+structure verification for up to 60 seconds. Requests of up to 32 rows
+can read just their encoded offsets, indices, and values during this interval,
+including across pack boundaries. Each selected CSR section must fit within
+512 KiB and half of its part's payload. Reads covering an entire CSR part of
+at least 512 KiB can transfer its columns and values directly into the output.
+Other large ranges retain the whole-part staging buffer. Reuse requires
+matching file identity, size, and timestamps. Each
+cached transfer checks the selected rows. Publication or complete verification
+starts the interval. Repeated reads do not extend it. A new handle starts
+without these records, and an independent `io.read_part(path)` checks the
+whole pack every time.
 If stored bytes change without any visible filesystem change, the next
 full checksum is the point at which the digest will detect it.
 Successive cached reads take priority over speculative work.
 Background building and tuning resume automatically between bursts. Use
 `source_precision=True` (the default) for values at their original precision.
+
+If a cached part fails verification, a fresh read can use the unchanged
+original source. A read pinned to the damaged part reports an integrity
+error. The next exclusive cache reopen keeps healthy prefixes and can
+rebuild affected ranges. Standalone parts and portable collections report
+the integrity error when the original source is unavailable.
 
 ```python
 progress = ds.wait(timeout=30)
@@ -85,12 +109,43 @@ The catalog compares complete identifiers, checks uniqueness and retains
 ordinal maps. An ordered match across distinct sources is inferred unless
 capture evidence corroborates it. Specify `{"path": path, "capture": id}`
 when the capture is known. A partial match carries `-1` for missing partners.
+Observation axes whose identifiers are all decimal digits require a shared
+capture to pair across distinct sources. This covers positional labels,
+including subsets and permutations. Exact aliases pair by source row.
 Conflicting capture IDs or duplicate keys prevent automatic pairing. Assays
 keep their own values and feature axes.
 
+Once the cell axes are resolved, `ds.cell_id(source, row)` names a cell
+by its earliest occurrence in the ordered inputs. `ds.cell_sources(id)`
+returns every corresponding source and zero-based cell position. A complete
+match of unique barcode sets can establish identity across files in different
+orders. A shared capture ID also permits matching the common barcodes of
+partially overlapping assays. Ambiguous capture evidence keeps groups
+separate. Duplicate identifiers prevent automatic matching across those axes.
+The IDs survive reopening the same ordered collection, including a materialized
+export. Reordering the inputs can change the IDs. A request made before
+identity discovery finishes raises `BlockingIOError`. Check
+`ds.status()["cell_ids_status"]` for `"ok"` independently of pack progress.
+If the barcode catalog exceeds the workspace budget, this status reports
+`"capacity"`. A portable export keeps the original source ordinals and cell
+positions. Keep the ordered input list if you also need the original filenames.
+
+```python
+cell = ds.cell_id(0, 42)
+observations = ds.cell_sources(cell)  # e.g. ((0, 42), (1, 17))
+```
+
 For row stacking across sources, `ds.read_cells([(source, first, count), ...],
-feature_source=0, snapshot=pin)` returns FP16 CSR in source 0's feature
+feature_source=0, snapshot=pin)` returns CSR in source 0's feature
 order. It retains requested occurrences, duplicate entries and stored zeros.
+An empty run contributes no rows or dtype to the result. A stack containing
+only empty runs uses the feature source's dtype.
+Use `include_cell_ids=True` to receive one ID per output row. Uniform integer
+inputs retain their dtype. Mixed integer inputs widen to a common integer
+type when their ranges fit. Mixed floating and integer inputs require exact
+representation of each count in the common output dtype. Incompatible
+combinations raise an error. For floating inputs, `source_precision=True`
+requests their original precision from the available sources.
 Each other input needs the same uniquely identified features. A permutation
 is applied to its indices. Read dissimilar feature sets separately or use
 `read_paired` for matched observations across assays.
@@ -99,7 +154,8 @@ is applied to its indices. Read dissimilar feature sets separately or use
 and row range. Another process can call `io.read_part(path)` immediately.
 Sliced-ELL stores its physical ordering with the part, so a logical read
 recovers the original cell order. The default `packing="auto"` starts new
-caches in FP16 CSR. The tuner can select Sliced-ELL for later parts using
+caches in CSR. Integer and other source-exact non-FP16 parts use CSR even
+when Sliced-ELL is requested. For FP16 parts the tuner can select Sliced-ELL using
 measured reads. Set `packing="csr"` to keep CSR throughout. Reopening an
 existing cache reuses its parts and can restore its saved schedule.
 `tune=False` fixes the starting schedule. For a fixed, length-sorted
@@ -116,11 +172,10 @@ number above 65,535 can still fit if the other features in the part are
 nearby. The feature axis and cell order are preserved throughout.
 
 `ds.next_part()` and `io.read_part(path)` expose `column_bits` and
-`column_base`. Logical FP16 reads return the original 32-bit feature
+`column_base`. Logical pack reads return the original 32-bit feature
 indices. Pass `compact_columns=False` to autoload to use 32-bit indices
 throughout a newly built cache. Existing 32-bit parts and manifests remain
-readable. Use that same switch to reuse a cache directory created by the
-previous writer. The two build policies use separate cache identities.
+readable. Cache identities distinguish packing and precision policies.
 For a physical Sliced-ELL view of a compact part, native callers pass
 `bind_sell` a buffer of `part.slots` 32-bit indices. The view borrows
 that buffer and the other arrays in the part for its lifetime.
@@ -145,8 +200,11 @@ A cache can cover only part of a source. To hand off every source, call
 `ds.materialize("atlas-export")` with a new destination directory. Reopen
 all of its selections with `io.open_collection("atlas-export")`. Source
 ordinals, aliases, empty sources and the committed manifest revision are
-available to the new process. A portable working matrix has FP16 values.
-Keep the original input for subsequent reads at its higher precision. Call
+available to the new process. A portable selection retains the dtype of its
+parts. Selection readers share the pinned manifest and metadata catalog
+within the session workspace. Previously published FP16 parts still read as
+FP16. Recovering higher precision from an older lossy cache requires the
+original input. Call
 `ds.close()` to join the workers. A `with` block provides the same cleanup.
 
 On AnnData sources, `ds.annotation_names(i, "row")` lists observation
@@ -196,6 +254,11 @@ interface. The `io` umbrella links the configured providers for format
 dispatch. Matching Clang consumers can import installed prebuilt modules.
 Set `Cellerator_IO_REQUIRE_PREBUILT_MODULES=ON` to require them, or
 `Cellerator_IO_REBUILD_MODULES=ON` to compile the installed interfaces locally.
+Declare strict C++20 with `CMAKE_CXX_STANDARD` or `Cellerator_IO_CXX_STANDARD`
+to select matching prebuilt modules. For a target-local C++23 consumer, set
+`Cellerator_IO_CXX_STANDARD=23` before `find_package` and set the target
+standard to C++23. The installed I/O and AnnData++ interfaces are then
+compiled in that mode.
 
 ## Open, provision, and read
 

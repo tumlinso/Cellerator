@@ -11,7 +11,7 @@ keep using. If a reader can already deliver the first requested cells, the
 user should be able to take that batch while discovery continues. Moving on
 to another notebook cell should leave the background work running.
 
-If the user returns to cells already in the FP16 cache, the same dataset
+If the user returns to cells already in the cache, the same dataset
 handle should serve those cells while a worker is preparing a later range.
 During a burst of reads, foreground delivery takes priority. When the burst
 ends, building and tuning should resume without a call from the notebook.
@@ -28,6 +28,14 @@ order calls for a mapping. Partial overlap leaves some cells unmatched.
 Conflicting capture information matters even when the barcode strings agree.
 Each assay keeps its own values, features and source identity.
 
+A user following one cell across assays should be able to keep one ID and
+recover every contributing source row. The ID is the earliest occurrence
+in the ordered input list, expressed as a source number and a cell position.
+It survives cache rebuilds, physical row sorting and materializing that
+collection. The catalog resolves the participating cell axes before exposing
+IDs. Matrix reads can start earlier. Stacking the same cell twice retains
+both observations, which can carry the same ID.
+
 As more becomes available, the user should be able to see which sources and
 ranges are readable, which checks have finished, and what the loader is
 working on. A completed CellShard part can be handed to another process
@@ -37,10 +45,13 @@ better physical arrangement is published.
 
 Automatic preparation should actively look for cheaper ways to serve the
 observed reads within the declared worker, memory and disk budgets.
-New automatic caches start with FP16 CSR. The tuner can compare it with
-Cellerator's Sliced-ELL on observed reads and switch future parts when
-measurements justify the change. Existing caches retain their published
-parts and can resume a saved tuning schedule. The practical test is
+New automatic caches start with CSR. Integer counts keep their original
+type and value in the working parts and in compatible row stacks. Floating
+inputs can also retain their source type when conversion is disabled,
+including counts stored as doubles in an R matrix. For FP16 parts the
+tuner can compare CSR with Cellerator's Sliced-ELL on observed reads and
+switch future parts when measurements justify the change. Compatible caches
+retain their published parts and can resume a saved tuning schedule. The practical test is
 how soon a user gets useful data and what subsequent reads cost, including
 the time and space spent discovering, converting and writing it.
 

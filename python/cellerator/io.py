@@ -1,9 +1,12 @@
 """Backed matrices for native Cellerator operations."""
 
 import os
+from time import monotonic_ns
 
 from . import _io as _extension
 from ._io import Matrix, _open_matrix
+
+_CacheInvalidatedError = getattr(_extension, "_CacheInvalidatedError", ())
 
 __all__ = ["Dataset", "Matrix", "autoload", "open_collection", "open_matrix", "read_part"]
 if hasattr(_extension, "Snapshot"):
@@ -31,6 +34,10 @@ def _milliseconds(timeout):
     if not math.isfinite(timeout) or timeout < 0:
         raise ValueError("timeout must be a finite nonnegative number of seconds")
     return math.ceil(1000 * timeout)
+
+
+def _remaining_ms(deadline):
+    return 0 if deadline is None else (deadline - monotonic_ns()) // 1_000_000
 
 
 def _input_spec(item):
@@ -77,7 +84,7 @@ class Dataset:
         return result
 
     def source_info(self, source, *, snapshot=None):
-        """Describe one source by its position in the input list."""
+        """Describe one input, including a separate error for background packing."""
         info = self._session.source_info(source, snapshot)
         info["path"] = self._paths[source]
         if self._collection is not None:
@@ -96,12 +103,22 @@ class Dataset:
 
         ``shape`` and ``layout`` describe the returned arrays. For sparse data,
         ``indices`` and ``offsets`` use the returned CSR or CSC orientation.
-        Set ``source_precision=False`` to read FP16 rows from committed parts
-        as soon as the cache covers the requested range.
+        Set ``source_precision=False`` to request cell-major CSR in the working
+        pack's value type. Integer counts keep their source dtype.
         ``BlockingIOError`` means the requested range is not currently ready.
+        An explicit snapshot reports a damaged cached part as ``OSError``.
+        An unpinned read can retry once through the original source.
         """
-        return self._session.read(source, first, count, source_precision, require_source_verified,
-                                  _milliseconds(timeout), snapshot)
+        wait_ms = _milliseconds(timeout)
+        deadline = monotonic_ns() + wait_ms * 1_000_000 if wait_ms and snapshot is None else None
+        read = self._session.read
+        try:
+            return read(source, first, count, source_precision, require_source_verified, wait_ms, snapshot)
+        except _CacheInvalidatedError:
+            remaining = _remaining_ms(deadline)
+            if snapshot is not None or remaining < 0:
+                raise
+        return read(source, first, count, source_precision, require_source_verified, remaining, snapshot)
 
     def read_next(self, source, max_cells, *, max_entries, timeout=0):
         """Consume whole cells from a forward-only source at stored precision.
@@ -111,9 +128,36 @@ class Dataset:
         """
         return self._session.read_next(source, max_cells, max_entries, _milliseconds(timeout))
 
-    def read_cells(self, runs, *, feature_source=0, require_verified=False, snapshot=None):
-        """Read (source, first, count) runs as FP16 CSR in a common feature order."""
-        return self._session.read_cells(runs, feature_source, require_verified, snapshot)
+    def read_cells(self, runs, *, feature_source=0, require_verified=False, snapshot=None,
+                   source_precision=None, include_cell_ids=False):
+        """Stack (source, first, count) runs in the selected source's gene order.
+
+        Integral counts stay exact. Floating inputs use working precision by
+        default. Pass source_precision=True to request their original precision.
+        include_cell_ids adds a two-column uint64 array in output row order.
+        Zero-length runs contribute neither observations nor a value type.
+        """
+        return self._session.read_cells(runs, feature_source, require_verified, snapshot,
+                                        bool(source_precision), include_cell_ids)
+
+    def cell_ids(self, source, first, count, *, snapshot=None):
+        """Return dataset cell IDs as (source, cell position) pairs in a uint64 array.
+
+        Each ID names the earliest input representing that cell. IDs become
+        available once the catalog resolves cell identity across the ordered
+        inputs. Earlier requests raise BlockingIOError.
+        """
+        return self._session.cell_ids(source, first, count, snapshot)
+
+    def cell_id(self, source, row, *, snapshot=None):
+        """Return one hashable dataset cell ID."""
+        origin, position = self.cell_ids(source, row, 1, snapshot=snapshot)[0]
+        return int(origin), int(position)
+
+    def cell_sources(self, cell_id, *, snapshot=None):
+        """Return all (source, cell position) pairs represented by a dataset cell ID."""
+        source, row = cell_id
+        return self._session.cell_sources(source, row, snapshot)
 
     def axis(self, source, axis, first, count, *, snapshot=None):
         """Read the available fields of a physical row or column axis as text."""
@@ -148,10 +192,24 @@ class Dataset:
         ``right_runs``. Each run is a pair of its left batch offset and a batch
         from the right source. The alignment reports dataset-wide evidence and
         maps only the requested left range.
+        ``timeout`` is shared by the reads and any unpinned recovery retry.
         """
         if first < 0 or count < 0:
             raise ValueError("paired read bounds must be nonnegative")
-        snapshot = self.snapshot() if snapshot is None else snapshot
+        wait_ms = _milliseconds(timeout)
+        deadline = monotonic_ns() + wait_ms * 1_000_000 if wait_ms else None
+        pin = self.snapshot() if snapshot is None else snapshot
+        try:
+            return self._read_paired(left, right, first, count, require_corroborated, source_precision,
+                                     require_source_verified, deadline, pin)
+        except _CacheInvalidatedError:
+            if snapshot is not None or _remaining_ms(deadline) < 0:
+                raise
+        return self._read_paired(left, right, first, count, require_corroborated, source_precision,
+                                 require_source_verified, deadline, self.snapshot())
+
+    def _read_paired(self, left, right, first, count, require_corroborated, source_precision,
+                     require_source_verified, deadline, snapshot):
         mapping = self._session.alignment_range(left, right, require_corroborated, first, count, snapshot)
         if mapping["pairing"] == "pending":
             raise BlockingIOError("barcode pairing is pending")
@@ -161,9 +219,9 @@ class Dataset:
             raise ValueError("paired read exceeds the left cell axis")
         if require_corroborated and not mapping["corroborated"]:
             raise ValueError("paired read requires a corroborated capture")
-        options = dict(source_precision=source_precision, require_source_verified=require_source_verified,
-                       timeout=timeout, snapshot=snapshot)
-        left_batch = self.read(left, first, count, **options)
+        read = self._session.read
+        left_batch = read(left, first, count, source_precision, require_source_verified,
+                          max(0, _remaining_ms(deadline)), snapshot)
         right_rows = mapping["right_rows"].view("int64")
         mapping["right_rows"] = right_rows
         right_runs = []
@@ -176,7 +234,9 @@ class Dataset:
             end = i + 1
             while end < count and int(right_rows[end]) == row + end - i:
                 end += 1
-            right_runs.append((i, self.read(right, row, end - i, **options)))
+            batch = read(right, row, end - i, source_precision, require_source_verified,
+                         max(0, _remaining_ms(deadline)), snapshot)
+            right_runs.append((i, batch))
             i = end
         return dict(left=left_batch, right_runs=tuple(right_runs), right_rows=right_rows, alignment=mapping)
 
@@ -284,9 +344,11 @@ def autoload(paths, *, cache_directory=None, packing="auto", workers=4,
 
     Each input may also be a dictionary with ``path`` and optional ``array``,
     ``index_path``, ``capture``, ``grouped_axis``, and ``format`` hints. Automatic working
-    parts start in FP16 CSR. The tuner can switch to Cellerator Sliced-ELL
-    after measuring a faster read schedule. Set ``packing='csr'`` or
-    ``packing='sliced_ell'`` to fix the format. For Sliced-ELL,
+    parts start in CSR. Integer sources retain their dtype in every pack.
+    Pass ``allow_fp16_conversion=False`` to cache floating values exactly too.
+    For FP16 parts the tuner can switch to Cellerator Sliced-ELL after
+    measuring a faster read schedule. Set ``packing='csr'`` to keep CSR.
+    For Sliced-ELL,
     ``slice_rows`` and ``sort_window`` set the starting geometry.
     Each new pack uses 16-bit offsets from a gene base when that span fits.
     Set ``compact_columns=False`` to store 32-bit gene indices in every pack.
@@ -331,7 +393,7 @@ def autoload(paths, *, cache_directory=None, packing="auto", workers=4,
 
 
 def read_part(path):
-    """Read one published FP16 part as logical CSR without a live session."""
+    """Read one published part as logical CSR with its stored value dtype."""
     if not hasattr(_extension, "_read_part"):
         raise NotImplementedError("this Cellerator build does not include CellShard I/O")
     return _extension._read_part(os.fsencode(path))

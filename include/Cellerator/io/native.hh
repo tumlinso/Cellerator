@@ -24,6 +24,7 @@ struct PartInfo {
     bool compact_columns = false;
     uint32_t row_window = 0;
     bool compact_row_maps = false, compact_row_offsets = false;
+    ScalarType value = ScalarType::f16;
 };
 
 inline constexpr size_t part_alignment = 32;
@@ -47,6 +48,8 @@ struct ManifestEntry {
 // Sizing reads the supplied view synchronously and never retains it.
 // Automatic packing measures the span of stored column ordinals and uses
 // u16 deltas where possible. Empty packs use base zero.
+// CSR preserves the source value type when allow_fp16_conversion is false.
+// Sliced-ELL requires FP16 storage.
 [[nodiscard]] Status pack_requirements(const MatrixView &, PartLayout,
     layout::SlicedEllPackOptions, PackRequirements *, IndexPacking = IndexPacking::u32, RowPacking = {}) noexcept;
 [[nodiscard]] Status measure_columns(const MatrixView &, uint32_t *base, uint32_t *span) noexcept;
@@ -115,6 +118,7 @@ struct CollectionSource {
     uint64_t rows = 0, columns = 0, row_axis = 0, column_axis = 0, entries = 0;
     size_t maximum_payload_bytes = 0;
     bool contiguous = false, source_verified = false;
+    ScalarType value = ScalarType::f16;
 };
 
 // Metadata only, with no payload reads. A directory selects collection.csbundle.

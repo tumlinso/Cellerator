@@ -48,8 +48,8 @@ python -m pip install .
 ```
 
 For notebook work, `ds = io.autoload(paths)` returns a live session. You
-can read a source immediately, follow independently readable FP16 parts,
-inspect observed barcode alignment and export the complete collection.
+can read a source immediately, follow independently readable parts, trace a
+cell ID back to its source rows and export a collection with exact counts.
 See the [progressive collection example](io.md#open-a-collection-while-it-is-being-prepared).
 
 ```python

@@ -175,7 +175,7 @@ class AutoloadTest(unittest.TestCase):
         (mex / "features.tsv").write_text("".join(f"g{i}\tg{i}\n" for i in range(128)))
         (mex / "barcodes.tsv").write_text("".join(f"cell{i}\n" for i in range(256)))
         counts = tuple(128 if i % 16 == 0 else 2 for i in range(256))
-        lines = [f"%%MatrixMarket matrix coordinate integer general\n128 256 {sum(counts)}\n"]
+        lines = [f"%%MatrixMarket matrix coordinate real general\n128 256 {sum(counts)}\n"]
         lines += [f"{feature + 1} {cell + 1} 1\n" for cell, count in enumerate(counts)
                   for feature in range(count)]
         (mex / "matrix.mtx").write_text("".join(lines))
@@ -240,7 +240,8 @@ saveRDS(x[, c(4L, 2L, 1L), drop = FALSE], path, version = 3L, compress = 'gzip')
             result = ds.read_cells([(1, 0, 2), (0, 0, 1)], feature_source=0)
             self.assertEqual(result["shape"], (3, 3))
             self.assertEqual(result["runs"], ((1, 0, 2), (0, 0, 1)))
-            logical = np.zeros(result["shape"], np.float16)
+            self.assertEqual(result["values"].dtype, np.dtype("float64"))
+            logical = np.zeros(result["shape"], result["values"].dtype)
             for i, (start, end) in enumerate(zip(result["offsets"][:-1], result["offsets"][1:])):
                 logical[i, result["indices"][start:end]] = result["values"][start:end]
             np.testing.assert_array_equal(logical, [[13, 11, 0], [0, 0, 12], [1, 3, -2]])
@@ -277,7 +278,10 @@ saveRDS(x[, c(4L, 2L, 1L), drop = FALSE], path, version = 3L, compress = 'gzip')
 
     def test_forward_read_with_no_index_budget(self):
         path = self.root / "ordered.mtx"
-        path.write_text("%%MatrixMarket matrix coordinate integer general\n4 3 4\n1 1 11\n1 3 0\n3 2 22\n4 1 33\n")
+        path.write_text(
+            "%%MatrixMarket matrix coordinate integer general\n"
+            "4 3 4\n1 1 9007199254740993\n1 3 0\n3 2 22\n4 1 33\n"
+        )
         inputs = [{"path": path, "grouped_axis": "row"}]
         with self.io.autoload(inputs, cache_directory=self.root / "cache", cache_bytes=0) as ds:
             with self.assertRaises(MemoryError):
@@ -285,13 +289,13 @@ saveRDS(x[, c(4L, 2L, 1L), drop = FALSE], path, version = 3L, compress = 'gzip')
             first = ds.read_next(0, 2, max_entries=8, timeout=30)
             self.assertEqual((first.first_cell, first.cell_count), (0, 2))
             self.assertEqual(first.values.dtype, np.dtype("int64"))
-            np.testing.assert_array_equal(first.values, [11, 0])
+            np.testing.assert_array_equal(first.values, [2**53 + 1, 0])
             np.testing.assert_array_equal(first.offsets, [0, 2, 2])
             last = ds.read_next(0, 2, max_entries=8, timeout=30)
             self.assertEqual((last.first_cell, last.cell_count), (2, 2))
             np.testing.assert_array_equal(last.values, [22, 33])
             self.assertIsNone(ds.read_next(0, 2, max_entries=8, timeout=30))
-        np.testing.assert_array_equal(first.values, [11, 0])
+        np.testing.assert_array_equal(first.values, [2**53 + 1, 0])
 
 
 @unittest.skipUnless(importlib.util.find_spec("anndata"), "requires AnnData for independent fixtures")
