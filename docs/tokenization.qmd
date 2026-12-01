@@ -105,11 +105,11 @@ Include `<Cellerator/compute/tokenization/gene_tokenizer.hh>`.
 
 A vocabulary records stable gene identifiers, aliases, internal identities,
 model token IDs and optional source, organism, assembly and release metadata.
-`GeneVocabulary::from_catalog` accepts an annotation loaded with the annotation
-component's plain GTF/GFF3 reader or an optional compiled catalog. The reader
+`GeneVocabulary::from_catalog` accepts an annotation loaded with the
+knowledge component's plain GTF/GFF3 reader or an optional compiled catalog. The reader
 defaults to feature type `gene`, reads `gene_id` and `gene_name` in GTF, and
 `ID`, `Name` and `Alias` in GFF3. `from_records` accepts caller-supplied records.
-[Annotation reader](../components/annotation/include/Cellerator/biology/gene_annotation.hh)
+[Annotation reader](../components/knowledge/annotation/include/Cellerator/knowledge/annotation/gene_annotation.hh)
 
 ### Building and preserving a gene vocabulary
 

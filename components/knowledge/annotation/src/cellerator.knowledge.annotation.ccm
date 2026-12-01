@@ -1,0 +1,32 @@
+module;
+
+#include <Cellerator/knowledge/annotation/axis.hh>
+#include <Cellerator/knowledge/annotation/gene_catalog.hh>
+
+export module cellerator.knowledge.annotation;
+
+export namespace cellerator::knowledge::annotation {
+using ::cellerator::knowledge::annotation::AnnotationText;
+using ::cellerator::knowledge::annotation::BuiltinGeneCatalog;
+using ::cellerator::knowledge::annotation::GeneAnnotation;
+using ::cellerator::knowledge::annotation::GeneAnnotationError;
+using ::cellerator::knowledge::annotation::GeneAnnotationFormat;
+using ::cellerator::knowledge::annotation::GeneAnnotationRecord;
+using ::cellerator::knowledge::annotation::GeneCatalog;
+using ::cellerator::knowledge::annotation::GeneSubset;
+using ::cellerator::knowledge::annotation::builtin_gene_catalog;
+using ::cellerator::knowledge::annotation::read_gene_annotation;
+using ::cellerator::knowledge::annotation::IdentifierKind;
+using ::cellerator::knowledge::annotation::AnnotationMatch;
+using ::cellerator::knowledge::annotation::AnnotationBindStatus;
+using ::cellerator::knowledge::annotation::ReferenceIdentity;
+using ::cellerator::knowledge::annotation::ReferenceView;
+using ::cellerator::knowledge::annotation::AnnotationKey;
+using ::cellerator::knowledge::annotation::AxisMatch;
+using ::cellerator::knowledge::annotation::AnnotationAxis;
+using ::cellerator::knowledge::annotation::SubsetMatch;
+using ::cellerator::knowledge::annotation::missing_position;
+using ::cellerator::knowledge::annotation::same_reference;
+using ::cellerator::knowledge::annotation::bind_axis;
+using ::cellerator::knowledge::annotation::bind_subset;
+}

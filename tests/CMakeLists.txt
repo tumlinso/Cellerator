@@ -219,17 +219,17 @@ cellerator_enable_perf(quantizedMatrixTest)
 
 
 add_executable(trajectoryCompileTest
-    tests/trajectory_compile_test.cu
+    tests/workloads/trajectory/trajectory_compile_test.cu
 )
-target_include_directories(trajectoryCompileTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/examples)
+target_include_directories(trajectoryCompileTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(trajectoryCompileTest PRIVATE CUDA::cudart)
 set_target_properties(trajectoryCompileTest PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED YES)
 cellerator_enable_perf(trajectoryCompileTest)
 
 add_executable(trajectoryRuntimeTest
-    tests/trajectory_runtime_test.cu
+    tests/workloads/trajectory/trajectory_runtime_test.cu
 )
-target_include_directories(trajectoryRuntimeTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/examples)
+target_include_directories(trajectoryRuntimeTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(trajectoryRuntimeTest PRIVATE CUDA::cudart)
 set_target_properties(trajectoryRuntimeTest PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED YES)
 cellerator_enable_perf(trajectoryRuntimeTest)
@@ -351,10 +351,18 @@ if(CELLERATOR_BUILD_TESTS)
     set_tests_properties(sequence_regulatory PROPERTIES LABELS "sequence;cuda" TIMEOUT 60)
 endif()
 
-add_executable(stateReduceRuntimeTest
-    tests/state_reduce_runtime_test.cu
+add_library(cellerator_state_reduce_cuda STATIC
+    tests/workloads/state_reduce/state_reduce.cu
 )
-target_include_directories(stateReduceRuntimeTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/examples)
+target_include_directories(cellerator_state_reduce_cuda PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(cellerator_state_reduce_cuda PRIVATE cellerator_compute_sparse_project cellerator_compute_sparse_ops Cellerator::runtime_fleet Cellerator::memory_cuda CUDA::cudart CUDA::cusparse CUDA::cublas)
+set_target_properties(cellerator_state_reduce_cuda PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED YES)
+cellerator_enable_perf(cellerator_state_reduce_cuda)
+
+add_executable(stateReduceRuntimeTest
+    tests/workloads/state_reduce/state_reduce_runtime_test.cu
+)
+target_include_directories(stateReduceRuntimeTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/tests)
 target_link_libraries(stateReduceRuntimeTest PRIVATE cellerator_state_reduce_cuda cellerator_compute_sparse_project cellerator_compute_sparse_ops Cellerator::runtime_fleet Cellerator::memory_cuda CUDA::cudart CUDA::cusparse CUDA::cublas)
 set_target_properties(stateReduceRuntimeTest PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED YES)
 cellerator_enable_perf(stateReduceRuntimeTest)

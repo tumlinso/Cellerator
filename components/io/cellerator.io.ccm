@@ -1,0 +1,95 @@
+module;
+
+#include <Cellerator/io/buffers.hh>
+
+namespace cellerator::io::detail {
+struct File;
+struct Provider;
+}
+
+export module cellerator.io;
+
+export namespace cellerator::io {
+
+using ::cellerator::io::AnnotationBuffers;
+using ::cellerator::io::AnnotationKind;
+using ::cellerator::io::AnnotationRequirements;
+using ::cellerator::io::Axis;
+using ::cellerator::io::AxisBuffers;
+using ::cellerator::io::AxisInfo;
+using ::cellerator::io::AxisRequirements;
+using ::cellerator::io::AxisRole;
+using ::cellerator::io::Block;
+using ::cellerator::io::Buffers;
+using ::cellerator::io::Counter;
+using ::cellerator::io::Destination;
+using ::cellerator::io::Format;
+using ::cellerator::io::IndexOptions;
+using ::cellerator::io::Layout;
+using ::cellerator::io::MatrixInfo;
+using ::cellerator::io::MatrixView;
+using ::cellerator::io::OpenOptions;
+using ::cellerator::io::Range;
+using ::cellerator::io::ReadCapabilities;
+using ::cellerator::io::ReadCounters;
+using ::cellerator::io::ReadPlan;
+using ::cellerator::io::ScalarType;
+using ::cellerator::io::Source;
+using ::cellerator::io::Status;
+using ::cellerator::io::Validation;
+using ::cellerator::io::WorkerOptions;
+using ::cellerator::io::bind_compressed;
+using ::cellerator::io::bind_dense;
+using ::cellerator::io::major_axis;
+using ::cellerator::io::scalar_bytes;
+
+// Drain readers before closing, replacing, or destroying the open selection.
+class Matrix {
+public:
+    Matrix() noexcept = default;
+    ~Matrix() noexcept;
+    Matrix(const Matrix &) = delete;
+    Matrix &operator=(const Matrix &) = delete;
+
+    MatrixInfo info() const noexcept { return info_; }
+    void close() noexcept;
+
+private:
+    void replace(detail::File) noexcept;
+
+    void *file_ = nullptr;
+    const detail::Provider *ops_ = nullptr;
+    MatrixInfo info_{};
+    friend class ReadContext;
+    friend Status open_matrix(const char *, OpenOptions, Matrix *) noexcept;
+    friend Status open_mex(const char *, OpenOptions, Matrix *) noexcept;
+};
+
+[[nodiscard]] Status open_matrix(const char *path, OpenOptions, Matrix *) noexcept;
+[[nodiscard]] Status open_mex(const char *directory, OpenOptions, Matrix *) noexcept;
+[[nodiscard]] Status build_matrix_market_index(const char *path, const char *index_path,
+                                                IndexOptions, ReadCounters * = nullptr) noexcept;
+
+// A worker borrows the open selection. Drain callbacks before replacing or
+// releasing the worker or its selection. Within capacity a repeated prepare
+// on the same selection preserves the context, including forward progress.
+class ReadContext {
+public:
+    ReadContext() noexcept = default;
+    ~ReadContext() noexcept;
+    ReadContext(const ReadContext &) = delete;
+    ReadContext &operator=(const ReadContext &) = delete;
+
+    [[nodiscard]] Status prepare(const Matrix &, WorkerOptions = {}) noexcept;
+    void close() noexcept;
+    Source source() const noexcept { return source_; }
+
+private:
+    const Matrix *matrix_ = nullptr;
+    const detail::Provider *ops_ = nullptr;
+    void *worker_ = nullptr;
+    WorkerOptions capacity_{};
+    Source source_{};
+};
+
+} // namespace cellerator::io

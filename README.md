@@ -27,8 +27,10 @@ static RNA-to-ATAC readout. [Biological modeling](docs/biological_framework.qmd)
 
 The optional [single-cell methods](docs/development/single-cell-methods.md)
 provide native preprocessing and RNA velocity over caller-owned arrays.
-The [AnnData component](docs/development/anndata.md) reads selected H5AD and
-Zarr arrays into Cellerator buffers.
+The [scientific examples](examples/) use prepared cell-neighbor graphs for
+RNA velocity and sparse expression models for developmental time.
+The [native I/O component](docs/development/io.md) reads selected H5AD, Zarr,
+RDS, and Matrix Market data into Cellerator buffers.
 C++ and CUDA builds require C++20 or newer; the normal CMake/Ninja package build
 exports named modules. See the [developer reference](docs/developer_reference.qmd)
 for build commands and the [implementation record](docs/current_implementation.qmd)
@@ -42,8 +44,8 @@ cellular geometry planning, layout, and execution preparation/runtime.
 
 For an executable example of a persistent cell, changing inputs, observations,
 and an emitted event stream, see
-[`trajectory_experiment.py`](examples/framework/trajectory_experiment.py).
-The [framework examples index](examples/framework/README.md) links additional
+[`trajectory_experiment.py`](tests/framework/scenarios/trajectory_experiment.py).
+The [framework examples index](tests/framework/scenarios/README.md) links additional
 state, interaction, stochastic, Torch, population, and inference examples.
 
 The library is early and not near complete. Native operations, Python/Torch
@@ -75,6 +77,10 @@ boundaries and evidence.
   routing, layout, preparation, and runtime boundaries.
 - [Native sequence](docs/development/sequence.md) covers packed sequence,
   predicate operations, and regulatory execution.
+- [Biological knowledge](components/knowledge/) covers reference annotation
+  and source-backed structure for model construction.
+- [Scientific examples](examples/README.md) include preprocessing and RNA
+  velocity reference workflows.
 - [Experiments and history](docs/experiments_and_history.qmd): execution-field,
   tokenization, and source-bound records.
 - [Python bindings](docs/development/python-bindings.md): import surfaces and

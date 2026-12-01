@@ -1,0 +1,2390 @@
+#include <Cellerator/io/autoload.hh>
+#include <Cellerator/io/autoload_annotation_store.hh>
+#include <Cellerator/io/autoload_catalog.hh>
+#include <Cellerator/io/autoload_providers.hh>
+#include <Cellerator/io/autoload_tuning.hh>
+#include <Cellerator/io/buffers.hh>
+#include <Cellerator/common/real/fp16.hh>
+#include "cell_sparse.hh"
+#include "runtime_schedule.hh"
+
+#include <errno.h>
+#include <dirent.h>
+#include <fcntl.h>
+#include <linux/fs.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+
+#if CELLERATOR_AUTOLOAD_NATIVE
+#include <Cellerator/io/native.hh>
+#include "../native/parts.hh"
+#include "bundle_repack.hh"
+#include "delivery_trial.hh"
+#include "repack.hh"
+#endif
+
+namespace cellerator::io::autoload {
+namespace {
+
+constexpr size_t mib = size_t(1) << 20;
+constexpr size_t path_capacity = sizeof(Part::path);
+constexpr unsigned max_workers = 32;
+
+#if CELLERATOR_AUTOLOAD_NATIVE
+struct Assembly {
+    size_t *order = nullptr;
+    size_t original = 0, cursor = 0, pending = 0, failed_source = SIZE_MAX;
+    unsigned failures = 0;
+    bool busy = false, ordered = false;
+};
+#endif
+
+struct OpenSource {
+    char *path = nullptr, *array = nullptr, *index = nullptr, *capture = nullptr;
+    Provider ops{};
+    OpenOptions options{};
+    void *owner = nullptr;
+    Source source{};
+    SourceInfo info{};
+    char resolved[path_capacity]{};
+    uint64_t generation = 0, opened_revision = 0, metadata_revision = 0, next_row = 0;
+    uint64_t completion_ns = 0, completion_cells = 0, completion_entries = 0, completion_revision = 0;
+    size_t alias = SIZE_MAX;
+    unsigned demand = 0;
+    bool reading = false, advancing = false, advanced = false, verified = false, catalogued = false;
+    bool blocked_spool = false;
+    unsigned seed_sort_window = 0;
+    double spool_write_ns_per_byte = 0.;
+    Tuner tuner{};
+};
+
+struct State {
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
+    Options options{};
+    Provider *providers = nullptr;
+    OpenSource *sources = nullptr;
+    unsigned char *manual_storage = nullptr;
+    size_t count = 0, cursor = 0, finished = 0, active = 0, loops = 0;
+    unsigned background = 0;
+    pthread_t threads[max_workers]{};
+    unsigned threads_count = 0;
+    size_t read_scratch = 0, batch_budget = 0, base_bytes = 0, peak = 0, working = 0;
+    uint64_t generation = 0, revision = 1, bytes = 0;
+    uint64_t part_budget = 0;
+    uint64_t trials = 0, promotions = 0, rejected = 0;
+    size_t part_count = 0, part_capacity = 0, restored_parts = 0;
+    Catalog catalog{};
+    detail::RuntimeSchedule runtime{};
+#if CELLERATOR_AUTOLOAD_NATIVE
+    native::ManifestEntry *entries = nullptr, *directory = nullptr;
+    uint64_t *commits = nullptr;
+    Assembly assembly{};
+#endif
+    bool stopped = false, published = false, assembly_complete = false, materializing = false;
+    int cache_lock = -1;
+    char path[path_capacity]{}, manifest[path_capacity]{}, metadata[path_capacity]{};
+};
+
+struct Lock {
+    pthread_mutex_t &mutex;
+    explicit Lock(pthread_mutex_t &m) noexcept : mutex(m) { pthread_mutex_lock(&mutex); }
+    ~Lock() { pthread_mutex_unlock(&mutex); }
+};
+
+uint64_t time_ns() noexcept {
+    timespec stamp{};
+    clock_gettime(CLOCK_MONOTONIC, &stamp);
+    return uint64_t(stamp.tv_sec)*1000000000 + uint64_t(stamp.tv_nsec);
+}
+
+uint64_t next_session() noexcept {
+    static uint64_t sequence = 0;
+    const uint64_t stamp = time_ns();
+    const uint64_t serial = __atomic_add_fetch(&sequence, 1, __ATOMIC_RELAXED);
+    const uint64_t id = (stamp ^ (uint64_t(getpid()) << 32)) + serial;
+    return id ? id : serial;
+}
+
+struct Wait {
+    timespec until{};
+    uint64_t ms;
+    explicit Wait(uint64_t ms) noexcept : ms(ms) {
+        if (!ms || ms == UINT64_MAX) return;
+        clock_gettime(CLOCK_REALTIME, &until);
+        const uint64_t seconds = ms/1000;
+        const uint64_t limit = uint64_t(INT64_MAX)-uint64_t(until.tv_sec)-1;
+        until.tv_sec += seconds > limit ? time_t(limit) : time_t(seconds);
+        until.tv_nsec += long(ms%1000)*1000000;
+        if (until.tv_nsec >= 1000000000) { ++until.tv_sec; until.tv_nsec -= 1000000000; }
+    }
+    bool once(State &s) const noexcept {
+        if (!ms) return false;
+        return ms == UINT64_MAX ? pthread_cond_wait(&s.changed, &s.lock) == 0
+            : pthread_cond_timedwait(&s.changed, &s.lock, &until) == 0;
+    }
+    bool tick(State &s) const noexcept {
+        if (!ms) return false;
+        timespec now{};
+        clock_gettime(CLOCK_REALTIME,&now);
+        const auto before = [](timespec a, timespec b) noexcept {
+            return a.tv_sec < b.tv_sec || (a.tv_sec == b.tv_sec && a.tv_nsec < b.tv_nsec);
+        };
+        if (ms != UINT64_MAX && !before(now,until)) return false;
+        auto next = now;
+        next.tv_nsec += 10000000;
+        if (next.tv_nsec >= 1000000000) { ++next.tv_sec; next.tv_nsec -= 1000000000; }
+        if (ms != UINT64_MAX && before(until,next)) next = until;
+        const int error = pthread_cond_timedwait(&s.changed,&s.lock,&next);
+        return error == 0 || (error == ETIMEDOUT && (ms == UINT64_MAX || before(next,until)));
+    }
+};
+
+bool format_path(char *out, const char *directory, const char *name) noexcept {
+    const int n = snprintf(out, path_capacity, "%s/%s", directory, name);
+    return n >= 0 && size_t(n) < path_capacity;
+}
+
+bool tuning_record_path(const State &s, uint64_t generation, char *out) noexcept {
+    char name[64];
+    const auto n = snprintf(name,sizeof(name),"tuning.%016llx.bin",
+        static_cast<unsigned long long>(generation));
+    return s.cache_lock >= 0 && n > 0 && size_t(n) < sizeof(name) && format_path(out,s.path,name);
+}
+
+bool runtime_record_path(const State &s, char *out) noexcept {
+    return s.cache_lock >= 0 && format_path(out,s.path,"schedule.bin");
+}
+
+uint64_t file_bytes(const char *path, uint64_t fallback = 0) noexcept {
+    struct stat value{};
+    return stat(path,&value) == 0 && value.st_size >= 0 ? uint64_t(value.st_size) : fallback;
+}
+
+bool cache_room(const State &s, uint64_t bytes) noexcept {
+    return s.bytes <= s.part_budget && bytes <= s.part_budget-s.bytes;
+}
+
+void account_file_change(State &s, uint64_t previous, uint64_t current) noexcept {
+    if (current >= previous) s.bytes += current-previous;
+    else s.bytes -= previous-current;
+}
+
+const char *cache_parent() noexcept {
+    const char *path = getenv("TMPDIR");
+    return path && path[0] == '/' ? path : "/tmp";
+}
+
+uint64_t fingerprint(uint64_t hash, const void *data, size_t count) noexcept {
+    const auto *bytes = static_cast<const unsigned char *>(data);
+    for (size_t i = 0; i < count; ++i) { hash ^= bytes[i]; hash *= 1099511628211ull; }
+    return hash;
+}
+
+bool stamp_file(const char *path, uint64_t *hash) noexcept {
+    struct stat value{};
+    if (stat(path,&value) != 0 || !S_ISREG(value.st_mode)) return false;
+    const uint64_t stamp[]{uint64_t(value.st_dev),uint64_t(value.st_ino),uint64_t(value.st_size),
+        uint64_t(value.st_mtim.tv_sec),uint64_t(value.st_mtim.tv_nsec),
+        uint64_t(value.st_ctim.tv_sec),uint64_t(value.st_ctim.tv_nsec)};
+    *hash = fingerprint(*hash,stamp,sizeof(stamp));
+    return true;
+}
+
+bool stamp_mex(const char *directory, uint64_t *hash) noexcept {
+    const char *members[]{"matrix.mtx","matrix.mtx.gz","features.tsv","features.tsv.gz",
+        "genes.tsv","genes.tsv.gz","barcodes.tsv","barcodes.tsv.gz"};
+    bool matrix = false, features = false, cells = false;
+    for (size_t j = 0; j < sizeof(members)/sizeof(members[0]); ++j) {
+        char member[path_capacity];
+        if (!format_path(member,directory,members[j])) return false;
+        if (!stamp_file(member,hash)) continue;
+        *hash = fingerprint(*hash,members[j],__builtin_strlen(members[j])+1);
+        if (j < 2) matrix = true;
+        else if (j < 6) features = true;
+        else cells = true;
+    }
+    return matrix && features && cells;
+}
+
+bool stamp_source(const OpenSource &s, uint64_t *generation) noexcept {
+    constexpr uint64_t seed = 14695981039346656037ull;
+    uint64_t current = seed;
+    const char *names[]{s.path,s.index,s.array,s.capture};
+    for (const char *name : names) {
+        const char separator = 0;
+        if (name) current = fingerprint(current,name,__builtin_strlen(name));
+        current = fingerprint(current,&separator,1);
+    }
+    char absolute[path_capacity];
+    if (!realpath(s.path,absolute)) return false;
+    current = fingerprint(current,absolute,__builtin_strlen(absolute)+1);
+    if (stamp_file(absolute,&current)) {
+        char *base = absolute;
+        for (char *p = absolute; *p; ++p) if (*p == '/') base = p+1;
+        const char *names[]{"matrix.mtx","matrix.mtx.gz","features.tsv","features.tsv.gz",
+            "genes.tsv","genes.tsv.gz","barcodes.tsv","barcodes.tsv.gz"};
+        for (const char *name : names) {
+            if (__builtin_strcmp(name,base)) continue;
+            if (base > absolute+1) {
+                base[-1] = 0;
+                uint64_t companions = current;
+                if (stamp_mex(absolute,&companions)) current = companions;
+            }
+            break;
+        }
+    } else if (!stamp_mex(absolute,&current)) return false;
+    if (s.index && !stamp_file(s.index,&current)) return false;
+    const uint64_t selection[]{uint64_t(s.options.format),uint64_t(s.options.grouped_axis),
+        s.options.row_axis.id,s.options.column_axis.id,uint64_t(s.options.row_axis.role),
+        uint64_t(s.options.column_axis.role)};
+    current = fingerprint(current,selection,sizeof(selection));
+    *generation = current ? current : seed;
+    return true;
+}
+
+Status make_directory(State &s) noexcept {
+    const char *parent = s.options.cache_directory;
+    char absolute[path_capacity];
+    if (parent) {
+        if (mkdir(parent, 0700) && errno != EEXIST) return Status::io_error;
+        if (!realpath(parent, absolute)) return Status::io_error;
+        // Different precision, layout, and disk limits build independently.
+        // Previously built indexes can consume more than a smaller limit.
+        const uint64_t policy[]{2,uint64_t(s.options.packing),s.options.allow_fp16_conversion,s.options.tune,
+            s.options.slice_rows,s.options.sort_window,s.options.cache_bytes,s.options.adaptive_seed};
+        uint64_t key = fingerprint(14695981039346656037ull,policy,sizeof(policy));
+        bool reusable = true;
+        for (size_t i = 0; reusable && i < s.count; ++i) {
+            reusable = stamp_source(s.sources[i],&s.sources[i].generation);
+            if (reusable) {
+                const uint64_t selection[]{s.sources[i].generation,s.sources[i].options.index_budget_bytes};
+                key = fingerprint(key,selection,sizeof(selection));
+            }
+        }
+        if (reusable) {
+            char name[64], lock_path[path_capacity];
+            snprintf(name,sizeof(name),"autoload.%016llx",static_cast<unsigned long long>(key));
+            if (!format_path(s.path,absolute,name)) return Status::capacity;
+            if (mkdir(s.path,0700) && errno != EEXIST) return Status::io_error;
+            if (!format_path(lock_path,s.path,".writer")) return Status::capacity;
+            s.cache_lock = open(lock_path,O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW,0600);
+            if (s.cache_lock < 0) return Status::io_error;
+            if (flock(s.cache_lock,LOCK_EX|LOCK_NB) == 0) {
+                return format_path(s.manifest,s.path,"collection.csbundle") && format_path(s.metadata,s.path,"catalog.ceio")
+                    ? Status::ok : Status::capacity;
+            }
+            close(s.cache_lock); s.cache_lock = -1;
+        }
+    }
+    if (!format_path(s.path, parent ? absolute : cache_parent(), "cellerator-autoload.XXXXXX"))
+        return Status::capacity;
+    if (!mkdtemp(s.path)) return Status::io_error;
+    return format_path(s.manifest, s.path, "collection.csbundle") && format_path(s.metadata, s.path, "catalog.ceio")
+        ? Status::ok : Status::capacity;
+}
+
+size_t string_bytes(const char *text) noexcept { return text ? __builtin_strlen(text)+1 : 0; }
+
+bool equal(const char *a, const char *b) noexcept {
+    return a == b || (a && b && __builtin_strcmp(a,b) == 0);
+}
+
+bool native_input(const OpenSource &s) noexcept {
+    if (s.options.format == Format::native) return true;
+    const size_t n = __builtin_strlen(s.resolved);
+    if (n < 5) return false;
+    const char *suffix = s.resolved+n-5;
+    return suffix[0] == '.' && (suffix[1] == 'c' || suffix[1] == 'C') &&
+        (suffix[2] == 's' || suffix[2] == 'S') && (suffix[3] == 'h' || suffix[3] == 'H') &&
+        suffix[4] == '5';
+}
+
+bool same_selection(const OpenSource &a, const OpenSource &b) noexcept {
+    return a.ops.open == b.ops.open &&
+        equal(a.resolved, b.resolved) && equal(a.capture,b.capture) &&
+        equal(a.array,b.array) && equal(a.index,b.index) &&
+        a.options.grouped_axis == b.options.grouped_axis && a.options.format == b.options.format &&
+        a.options.row_axis.id == b.options.row_axis.id && a.options.column_axis.id == b.options.column_axis.id &&
+        a.options.row_axis.role == b.options.row_axis.role && a.options.column_axis.role == b.options.column_axis.role;
+}
+
+uint64_t extent(MatrixInfo info, Axis axis) noexcept { return axis == Axis::row ? info.rows : info.columns; }
+AxisRole role(MatrixInfo info, Axis axis) noexcept { return axis == Axis::row ? info.row_axis.role : info.column_axis.role; }
+Axis cell_axis(MatrixInfo info) noexcept { return info.column_axis.role == AxisRole::cells ? Axis::column : Axis::row; }
+uint64_t cells(MatrixInfo info) noexcept { return extent(info, cell_axis(info)); }
+[[maybe_unused]] uint64_t features(MatrixInfo info) noexcept { return cell_axis(info) == Axis::row ? info.columns : info.rows; }
+
+bool live(const State &s, Snapshot pin) noexcept {
+    return !pin.generation || (pin.generation == s.generation && pin.revision && pin.revision <= s.revision);
+}
+
+size_t leader(const State &s, size_t i) noexcept {
+    return s.sources[i].alias == SIZE_MAX ? i : s.sources[i].alias;
+}
+
+Status usable(const OpenSource &item, Snapshot pin, bool verified) noexcept {
+    if (item.info.stage == Stage::failed) return item.info.error;
+    if (verified && item.info.stage == Stage::complete && item.info.validation != Validation::source_verified)
+        return Status::unsupported;
+    if (!item.opened_revision || (pin.revision && item.opened_revision > pin.revision) ||
+        (verified && item.info.validation != Validation::source_verified)) return Status::not_ready;
+    return Status::ok;
+}
+
+void changed(State &s) noexcept { pthread_cond_broadcast(&s.changed); }
+
+void finish(State &s, OpenSource &item, Status status) noexcept {
+    if (item.info.stage == Stage::failed || (item.info.stage == Stage::complete && status == Status::ok)) return;
+    if (item.info.stage != Stage::complete) ++s.finished;
+    item.info.stage = status == Status::ok ? Stage::complete : Stage::failed;
+    item.info.error = status;
+    ++s.revision;
+    changed(s);
+}
+
+void refresh(State &s, OpenSource &item) noexcept {
+    if (item.reading || !item.owner || item.info.stage == Stage::failed) return;
+    Source source = item.source;
+    if (item.ops.refresh) {
+        const auto status = item.ops.refresh(item.owner, &source);
+        if (status == Status::not_ready) return;
+        if (status != Status::ok) { finish(s, item, status); return; }
+    }
+    if (!source.info.generation) return;
+    if (!source.prepare && !source.read_next_into && !item.advanced) return;
+    if (item.opened_revision && source.info.generation != item.source.info.generation) {
+        finish(s, item, Status::stale);
+        return;
+    }
+    item.source = source;
+    item.info.matrix = source.info;
+    if (!item.opened_revision) {
+        item.opened_revision = ++s.revision;
+        item.info.stage = Stage::ready;
+        item.info.validation = item.verified ? Validation::source_verified : Validation::slice_verified;
+        changed(s);
+    }
+    if (item.verified) item.info.validation = Validation::source_verified;
+}
+
+bool sum_bytes(size_t a, size_t b, size_t *out) noexcept { return !__builtin_add_overflow(a,b,out); }
+
+struct Storage {
+    unsigned char *base = nullptr;
+    size_t extent = 0;
+    ~Storage() { free(base); }
+    bool provision(size_t n) noexcept {
+        if (!n) return true;
+        void *out = nullptr;
+        if (posix_memalign(&out, 32, n) != 0) return false;
+        base = static_cast<unsigned char *>(out);
+        extent = n;
+        return true;
+    }
+};
+
+struct Arena {
+    unsigned char *base;
+    size_t size, cursor = 0;
+    bool fit = true;
+    void *take(size_t bytes, size_t alignment = alignof(uint64_t)) noexcept {
+        if (!bytes) return nullptr;
+        const size_t gap = (alignment-cursor%alignment)%alignment;
+        if (!fit || cursor > size || gap > size-cursor || bytes > size-cursor-gap) {
+            fit = false;
+            return nullptr;
+        }
+        cursor += gap+bytes;
+        return base ? base+cursor-bytes : nullptr;
+    }
+    Buffers buffers(const ReadPlan &p) noexcept {
+        return {take(p.value_bytes),take(p.index_bytes),take(p.offset_bytes),
+            p.value_bytes,p.index_bytes,p.offset_bytes};
+    }
+};
+
+Block source_block(MatrixInfo info, Range rows) noexcept {
+    return cell_axis(info) == Axis::row ? Block{rows,{0,info.columns}} : Block{{0,info.rows},rows};
+}
+
+Status direct_prepare(Source source, Range rows, ReadPlan *plan) noexcept {
+    if (!source.prepare) return source.read_next_into ? Status::not_ready : Status::unsupported;
+    return source.prepare(source.context, source_block(source.info, rows), plan, nullptr);
+}
+
+Status direct_read(Source source, const ReadPlan &plan, Destination dst, MatrixView *view,
+                   ReadCounters *counts = nullptr) noexcept {
+    if (!source.read_into) return Status::not_ready;
+    return source.read_into(source.context, plan, dst, view, counts);
+}
+
+enum class Job : uint8_t { none, probe, advance, catalog, bundle, assemble, replay };
+struct Work {
+    Job job = Job::none;
+    size_t index = 0;
+    unsigned lane = 0, first = 0, count = 0;
+};
+
+#if CELLERATOR_AUTOLOAD_NATIVE
+bool needs_assembly(const State &s) noexcept {
+    return s.options.tune && s.part_count > s.restored_parts && !s.assembly_complete;
+}
+#endif
+
+bool complete(const State &s) noexcept {
+    if (s.runtime.scheduled) return false;
+#if CELLERATOR_AUTOLOAD_NATIVE
+    return s.finished == s.count && !needs_assembly(s);
+#else
+    return s.finished == s.count;
+#endif
+}
+
+bool foreground_waiting(const State &s) noexcept {
+    for (size_t i = 0; i < s.count; ++i)
+        if (s.sources[i].demand) return true;
+    return false;
+}
+
+#if CELLERATOR_AUTOLOAD_NATIVE
+bool assembly_foreground(const State &s) noexcept {
+    for (size_t i = 0; i < s.count; ++i)
+        if (s.sources[i].demand || s.sources[i].reading) return true;
+    return false;
+}
+#endif
+
+bool select_runtime_lanes(State &s) noexcept {
+    auto &r = s.runtime;
+    r.count = 0;
+    bool unfinished = false;
+    for (size_t j = 0; j < s.count; ++j) {
+        const size_t i = (r.next_source+j)%s.count;
+        const auto &item = s.sources[i];
+        if (item.alias != SIZE_MAX || item.info.stage == Stage::failed) continue;
+        if (!item.opened_revision || (!item.next_row && !item.blocked_spool && cells(item.info.matrix))) return false;
+        if (!item.source.prepare || !item.source.read_into) continue;
+        const auto rows = cells(item.info.matrix);
+        unfinished |= !item.blocked_spool && item.next_row < rows;
+        const uint64_t minimum = 3*detail::runtime_window_rows;
+        if (rows < minimum) continue;
+        if (!item.blocked_spool && item.next_row < minimum) return false;
+        if (item.verified && item.next_row >= minimum && r.count < detail::runtime_lanes)
+            r.lanes[r.count++].source = i;
+    }
+    return unfinished && r.count;
+}
+
+void consider_runtime_trial(State &s) noexcept {
+    auto &r = s.runtime;
+    if (r.scheduled || !s.options.tune || !s.options.workers || s.finished == s.count ||
+        s.part_count < r.next_part || foreground_waiting(s) || !select_runtime_lanes(s)) return;
+    const unsigned knobs = tune_lookahead | (r.count >= 2 ? tune_workers : 0u);
+    do {
+        if (!r.tuner.next(&r.candidate,nullptr,0,knobs)) return;
+        if (r.candidate.knob != tune_workers || r.tuner.schedule().workers < r.count ||
+            r.candidate.schedule.workers < r.count) break;
+        r.tuner.discard(r.candidate);
+    } while (true);
+    r.next_source = (r.lanes[r.count-1].source+1)%s.count;
+    r.scheduled = true;
+    r.started = 0;
+    r.wave = 0;
+    ++r.trials;
+}
+
+Work assign_runtime(State &s, bool foreground) noexcept {
+    auto &r = s.runtime;
+    if (foreground || (r.started && r.failed)) return {};
+    if (!r.started) {
+        if (s.background) return {};
+        r.start_wave(time_ns());
+        r.window[r.arm] = {uint64_t(r.tuner.pairs())+1,0,0,0,0,0,0,0,TuningCache::cached_source};
+    }
+    const auto schedule = r.schedule();
+    if (s.background >= schedule.workers) return {};
+    for (unsigned j = 0; j < r.count; ++j) {
+        const unsigned lane = (r.cursor+j)%r.count;
+        auto &range = r.lanes[lane];
+        auto &item = s.sources[range.source];
+        if (range.busy || item.reading || range.next == detail::runtime_chunks) continue;
+        const unsigned remaining = detail::runtime_chunks-range.next;
+        const unsigned count = remaining < schedule.lookahead ? remaining : schedule.lookahead;
+        const Work work{Job::replay,range.source,lane,range.next,count};
+        item.reading = range.busy = true;
+        range.next += count;
+        r.cursor = (lane+1)%r.count;
+        ++r.running;
+        return work;
+    }
+    return {};
+}
+
+Work assign(State &s) noexcept {
+    if (s.stopped) return {};
+    consider_runtime_trial(s);
+    const bool foreground = foreground_waiting(s);
+    if (s.runtime.scheduled) {
+        auto work = assign_runtime(s,foreground);
+        if (work.job != Job::none || !foreground) return work;
+    }
+    if (s.background >= s.runtime.schedule().workers) return {};
+    // Prioritize discovery, giving a requested source the next available worker.
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        for (size_t j = 0; j < s.count; ++j) {
+            const size_t i = (s.cursor+j)%s.count;
+            auto &item = s.sources[i];
+            if (item.info.stage == Stage::pending && (!pass ? item.demand != 0 : true)) {
+                item.info.stage = Stage::opening; s.cursor = (i+1)%s.count;
+                return {Job::probe,i};
+            }
+        }
+    }
+    for (size_t j = 0; j < s.count; ++j) {
+        const size_t i = (s.cursor+j)%s.count;
+        auto &item = s.sources[i];
+        if (item.info.stage == Stage::failed || item.info.stage == Stage::complete || !item.owner) continue;
+        if (!item.advanced && !item.advancing && item.ops.advance) {
+            item.advancing = true; s.cursor = (i+1)%s.count;
+            return {Job::advance,i};
+        }
+        refresh(s,item);
+        if (s.runtime.scheduled && foreground) continue;
+        if (item.info.stage == Stage::failed || !item.opened_revision || item.reading || item.demand) continue;
+        if (item.alias != SIZE_MAX) { finish(s,item,Status::ok); continue; }
+        if (item.advanced && (item.blocked_spool || item.next_row == cells(item.info.matrix)) && item.catalogued) {
+            finish(s,item,Status::ok); continue;
+        }
+        if (item.advanced && !item.blocked_spool && item.next_row < cells(item.info.matrix) && item.source.prepare &&
+            (item.next_row == 0 || item.catalogued)) {
+            item.reading = true; s.cursor = (i+1)%s.count;
+            return {Job::bundle,i,0,0,s.runtime.tuner.schedule().lookahead};
+        }
+        if (!item.catalogued && item.advanced) {
+            item.reading = true; s.cursor = (i+1)%s.count;
+            return {Job::catalog,i};
+        }
+    }
+#if CELLERATOR_AUTOLOAD_NATIVE
+    if (s.finished == s.count && needs_assembly(s) &&
+        !s.assembly.busy && !s.runtime.scheduled && !assembly_foreground(s)) {
+        s.assembly.busy = true;
+        return {Job::assemble,0};
+    }
+#endif
+    return {};
+}
+
+void probe(State &s, size_t i) noexcept {
+    auto &item = s.sources[i];
+    const Provider *provider = nullptr;
+    for (size_t p = 0; p < s.options.provider_count && !provider; ++p) {
+        auto &candidate = s.providers[p];
+        if (candidate.matches(item.path,item.options)) provider = &candidate;
+    }
+    Status result = provider ? Status::ok : Status::unsupported;
+    char resolved[path_capacity]{};
+    if (provider) {
+        if (provider->resolve) result = provider->resolve(item.path,resolved,sizeof(resolved));
+        else if (!realpath(item.path,resolved)) {
+            const auto bytes = string_bytes(item.path);
+            if (bytes > sizeof(resolved)) result = Status::capacity;
+            else __builtin_memcpy(resolved,item.path,bytes);
+        }
+    }
+    void *owner = nullptr;
+    Source source{};
+    if (result == Status::ok) {
+        // Finish matching before opening a second copy of the same assembly.
+        Lock guard(s.lock);
+        item.ops = *provider;
+        item.info.format = provider->format;
+        __builtin_memcpy(item.resolved,resolved,sizeof(resolved));
+        for (size_t p = 0; p < s.count; ++p) {
+            if (p == i || !s.sources[p].resolved[0] || s.sources[p].alias != SIZE_MAX) continue;
+            if (same_selection(item,s.sources[p])) {
+                item.alias = p;
+                item.info = s.sources[p].info;
+                item.info.stage = Stage::ready;
+                item.opened_revision = ++s.revision;
+                finish(s,item,Status::ok);
+                return;
+            }
+        }
+    }
+    if (result == Status::ok) {
+        const size_t scratch = native_input(item) || s.read_scratch <= 8*mib ? s.read_scratch : 8*mib;
+        result = item.ops.open(item.resolved,item.options,s.path,scratch,item.generation,&owner,&source);
+        if (result == Status::ok && !owner) result = Status::io_error;
+        if (result == Status::ok && s.cache_lock >= 0) {
+            uint64_t current = 0;
+            if (!stamp_source(item,&current) || current != item.generation) result = Status::stale;
+        }
+    }
+    Lock guard(s.lock);
+    if (s.stopped || result != Status::ok) {
+        if (owner) item.ops.close(owner);
+        if (!s.stopped) finish(s,item,result);
+        return;
+    }
+    item.owner = owner; item.source = source; item.advanced = !item.ops.advance;
+    item.verified = item.advanced;
+    item.blocked_spool = !s.part_capacity ||
+        (!s.options.allow_fp16_conversion && source.info.value != ScalarType::f16);
+    const auto schedule = TuningSchedule{mib,4*mib,1,1,256,
+        s.options.packing == Packing::csr ? TuningLayout::csr : TuningLayout::sliced_ell,
+        s.options.slice_rows,s.options.sort_window};
+    (void)item.tuner.start({item.generation,1,tuning_hardware_id(),s.batch_budget,size_t(s.options.cache_bytes),
+        s.options.workers ? s.options.workers : 1,2},
+        {s.options.tune,s.options.packing != Packing::sliced_ell,0.05,0.10,
+         tune_batch | tune_bundle | tune_coalesce | (s.options.packing == Packing::automatic ? tune_layout : 0u)},schedule);
+    if (s.options.tune) {
+        char path[path_capacity];
+        TuningRecord record;
+        if (tuning_record_path(s,item.generation,path) && load_tuning_record(path,&record) == Status::ok)
+            (void)item.tuner.restore(record);
+    }
+    refresh(s,item);
+    changed(s);
+}
+
+void advance(State &s, OpenSource &item) noexcept {
+    const auto status = item.ops.advance(item.owner);
+    Lock guard(s.lock);
+    item.advancing = false;
+    item.advanced = status == Status::ok || status == Status::end;
+    item.verified = status == Status::ok;
+    if (status == Status::end) item.blocked_spool = true;
+    if (!item.advanced && !s.stopped) finish(s,item,status);
+    refresh(s,item);
+    changed(s);
+}
+
+void inspect_metadata(State &s, size_t index) noexcept {
+    auto &item = s.sources[index];
+    AxisTable rows, columns;
+    const AxisRole row = role(item.source.info,Axis::row), column = role(item.source.info,Axis::column);
+    bool row_cached, column_cached;
+    {
+        Lock guard(s.lock);
+        row_cached = s.catalog.source_generation(index,row) == item.generation;
+        column_cached = s.catalog.source_generation(index,column) == item.generation;
+    }
+    const auto left = row_cached ? Status::ok : rows.load(item.source,Axis::row,item.generation,s.batch_budget/4);
+    const auto right = column_cached ? Status::ok : columns.load(item.source,Axis::column,item.generation,s.batch_budget/4);
+    Lock guard(s.lock);
+    if (!s.stopped) {
+        uint64_t revision = ++s.revision;
+        auto row_status = left;
+        auto col_status = right;
+        const char *capture = item.capture ? item.capture : item.source.capture_id;
+        if (!row_cached && left == Status::ok && row != AxisRole::unspecified)
+            row_status = s.catalog.publish(index,row,capture,&rows,revision);
+        if (!column_cached && right == Status::ok && column != AxisRole::unspecified)
+            col_status = s.catalog.publish(index,column,capture,&columns,revision);
+        item.info.catalog_complete = row_status == Status::ok && col_status == Status::ok;
+        item.metadata_revision = revision;
+        if (s.part_capacity && cache_room(s,0)) {
+            const auto previous = file_bytes(s.metadata);
+            (void)s.catalog.save(s.metadata,0,s.part_budget-s.bytes);
+            account_file_change(s,previous,file_bytes(s.metadata));
+        }
+    }
+    item.catalogued = true;
+    item.reading = false;
+    changed(s);
+}
+
+#if CELLERATOR_AUTOLOAD_NATIVE
+Status restore_parts(State &s) noexcept {
+    if (s.cache_lock < 0 || !s.part_capacity) return Status::ok;
+    size_t count = 0;
+    uint64_t revision = s.revision;
+    const bool present = access(s.manifest,F_OK) == 0;
+    if (present) {
+        const auto status = native::read_manifest(s.manifest,&revision,s.entries,s.part_capacity,&count);
+        if (status != Status::ok) return status;
+    }
+    uint64_t total = 0;
+    for (size_t j = 0; j < count; ++j) {
+        const auto &entry = s.entries[j];
+        const auto &part = entry.part;
+        if (part.source >= s.count || part.source_generation != s.sources[part.source].generation ||
+            part.validation != Validation::source_verified) return Status::stale;
+        char path[path_capacity];
+        if (!format_path(path,s.path,entry.path)) return Status::capacity;
+        native::PartInfo stored{};
+        if (native::read_part_info(path,&stored) != Status::ok || !native::detail::same_part(part,stored))
+            return Status::stale;
+        if (part.revision > revision) revision = part.revision;
+    }
+    // Superseded parts still belong to previous readers. Charge those bytes
+    // and reserve their revisions as well as the current manifest entries.
+    DIR *dir = opendir(s.path);
+    if (!dir) return Status::io_error;
+    Status capacity = Status::ok;
+    while (const auto *entry = readdir(dir)) {
+        const char *name = entry->d_name;
+        const bool part = !__builtin_strncmp(name,"part.",5);
+        if (!part && __builtin_strncmp(name,"catalog.ceio",12) &&
+            __builtin_strncmp(name,"collection.csbundle",19) && __builtin_strncmp(name,"tuning.",7)) continue;
+        uint64_t part_revision = 0;
+        for (size_t j = 5; part && j < 21 && name[j]; ++j) {
+            const char ch = name[j];
+            const unsigned digit = '0' <= ch && ch <= '9' ? unsigned(ch-'0')
+                : 'a' <= ch && ch <= 'f' ? unsigned(ch-'a'+10) : 16;
+            if (digit > 15) { part_revision = 0; break; }
+            part_revision = (part_revision<<4)+digit;
+        }
+        struct stat info{};
+        if (fstatat(dirfd(dir),name,&info,AT_SYMLINK_NOFOLLOW) != 0 ||
+            !S_ISREG(info.st_mode) || info.st_size < 0 || uint64_t(info.st_size) > s.part_budget-total) {
+            capacity = Status::capacity;
+            break;
+        }
+        total += uint64_t(info.st_size);
+        if (part_revision > revision) revision = part_revision;
+    }
+    closedir(dir);
+    if (capacity != Status::ok) return capacity;
+    // The manifest ensures disjoint ranges. Sum and endpoint agreement proves
+    // coverage of the available prefix regardless of the physical order.
+    for (size_t i = 0; i < s.count; ++i) {
+        uint64_t extent = 0, rows = 0;
+        for (size_t j = 0; j < count; ++j) {
+            const auto &part = s.entries[j].part;
+            if (part.source != i) continue;
+            if (__builtin_add_overflow(rows,part.rows.count,&rows)) return Status::capacity;
+            const uint64_t end = part.rows.first+part.rows.count;
+            if (end > extent) extent = end;
+        }
+        if (rows != extent) return Status::invalid_data;
+    }
+    for (size_t j = 0; j < count; ++j) {
+        const auto &part = s.entries[j].part;
+        auto &source = s.sources[part.source];
+        source.next_row += part.rows.count;
+        source.info.published_rows = source.next_row;
+        s.commits[j] = revision;
+    }
+    s.part_count = s.restored_parts = count; s.revision = revision; s.bytes = total; s.published = present;
+    return Status::ok;
+}
+
+layout::SlicedEllPackOptions pack_options(const State &s, TuningSchedule schedule) noexcept {
+    return {schedule.slice_rows,schedule.sort_window,schedule.sort_window != 0,s.options.allow_fp16_conversion};
+}
+
+native::PartLayout native_layout(TuningSchedule schedule) noexcept {
+    return schedule.layout == TuningLayout::csr ? native::PartLayout::csr : native::PartLayout::sliced_ell;
+}
+
+Status build_payload(const State &s, MatrixView view, native::PartInfo &part, TuningSchedule schedule,
+                     Arena arena, void **payload, size_t *used) noexcept {
+    part.layout = native_layout(schedule);
+    const auto options = pack_options(s,schedule);
+    native::PackRequirements required;
+    auto status = native::pack_requirements(view,part.layout,options,&required);
+    if (status != Status::ok) return status;
+    auto *workspace = arena.take(required.workspace_bytes,32);
+    auto *output = arena.take(required.payload_bytes,32);
+    if (!arena.fit) return Status::capacity;
+    status = native::pack(view,&part,options,workspace,required.workspace_bytes,output,required.payload_bytes);
+    if (status == Status::ok) { *payload = output; *used = arena.cursor; }
+    return status;
+}
+
+Status publish(State &s, size_t index, native::PartInfo info, void *payload, size_t memory) noexcept {
+    native::ManifestEntry entry{};
+    const size_t reservation = native::part_file_budget(info.bytes);
+    if (!reservation || memory > s.batch_budget || info.bytes > s.batch_budget-memory ||
+        s.batch_budget-memory-info.bytes < 4096)
+        return Status::capacity;
+    char path[path_capacity];
+    {
+        Lock guard(s.lock);
+        if (s.stopped) return Status::end;
+        if (s.part_count == s.part_capacity || !cache_room(s,reservation)) return Status::capacity;
+        const auto before = file_bytes(s.manifest);
+        const auto after = uint64_t(native::manifest_file_budget(s.part_count+1));
+        if (after > before && after-before > s.part_budget-s.bytes-reservation) return Status::capacity;
+        const auto sealed = native::seal_part(&info,payload,info.bytes,++s.revision);
+        if (sealed != Status::ok) return sealed;
+        const int n = snprintf(entry.path,sizeof(entry.path),"part.%016llx.cspack",
+                               static_cast<unsigned long long>(info.revision));
+        if (n <= 0 || size_t(n) >= sizeof(entry.path) || !format_path(path,s.path,entry.path)) return Status::capacity;
+        s.bytes += reservation;
+    }
+    const uint64_t write_start = time_ns();
+    const auto status = native::write_part(path,info,payload,info.bytes);
+    const uint64_t write_elapsed = time_ns()-write_start;
+    Lock guard(s.lock);
+    s.bytes -= reservation;
+    if (status != Status::ok) return Status::capacity;
+    const auto actual = file_bytes(path,reservation);
+    s.bytes += actual;
+    const auto discard = [&]() noexcept {
+        if (unlink(path) == 0) s.bytes -= actual;
+    };
+    if (s.stopped || s.part_count == s.part_capacity) {
+        discard();
+        return s.stopped ? Status::end : Status::capacity;
+    }
+    const auto before = file_bytes(s.manifest);
+    const auto after = uint64_t(native::manifest_file_budget(s.part_count+1));
+    if (after > before && !cache_room(s,after-before)) { discard(); return Status::capacity; }
+    entry.part = info;
+    const auto revision = s.revision+1;
+    s.entries[s.part_count] = entry;
+    s.commits[s.part_count] = revision;
+    bool visible = false;
+    (void)native::append_manifest(s.manifest,revision,entry,s.part_count,&visible);
+    account_file_change(s,before,file_bytes(s.manifest));
+    if (!visible) { discard(); return Status::capacity; }
+    s.revision = revision;
+    s.published = true;
+    ++s.part_count;
+    auto &source = s.sources[index];
+    if (write_elapsed && info.bytes) {
+        const double rate = double(write_elapsed)/double(info.bytes);
+        source.spool_write_ns_per_byte = source.spool_write_ns_per_byte
+            ? 0.75*source.spool_write_ns_per_byte+0.25*rate : rate;
+    }
+    source.next_row += info.rows.count;
+    source.info.published_rows = source.next_row;
+    changed(s);
+    return Status::ok;
+}
+
+size_t layout_sizes(MatrixView view, native::PartInfo part, Arena sample, size_t byte_limit,
+                    LayoutEstimate (&estimate)[maximum_layout_estimates]) noexcept {
+    if (!view.offsets || part.rows.count > UINT32_MAX) return 0;
+    const size_t rows = size_t(part.rows.count);
+    auto *lengths = static_cast<unsigned *>(sample.take(rows*sizeof(unsigned)));
+    auto *order = static_cast<unsigned *>(sample.take(rows*sizeof(unsigned)));
+    const size_t slice_capacity = (rows+7)/8;
+    auto *slices = static_cast<layout::SlicedEllSlice *>(sample.take(slice_capacity*sizeof(layout::SlicedEllSlice)));
+    const size_t bytes = scalar_bytes(view.offset);
+    if (!sample.fit || !bytes || bytes > sizeof(uint64_t)) return 0;
+    const auto *offsets = static_cast<const unsigned char *>(view.offsets);
+    uint64_t before = 0;
+    for (size_t r = 0; r < rows; ++r) {
+        uint64_t end = 0;
+        if constexpr (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+            __builtin_memcpy(&end, offsets+(r+1)*bytes, bytes);
+        else for (size_t j = 0; j < bytes; ++j) end = end*256+offsets[(r+1)*bytes+j];
+        if (end < before || end-before > UINT32_MAX) return 0;
+        lengths[r] = unsigned(end-before); before = end;
+    }
+    return estimate_layouts(lengths,rows,size_t(part.columns),byte_limit,order,rows,slices,slice_capacity,
+                            estimate,maximum_layout_estimates);
+}
+
+void persist_tuning(State &s, const OpenSource &item, TuningRecord record) noexcept {
+    char path[path_capacity];
+    if (!record.revision || !tuning_record_path(s,item.generation,path)) return;
+    uint64_t previous;
+    {
+        Lock guard(s.lock);
+        if (s.stopped || foreground_waiting(s) || !cache_room(s,tuning_record_size)) return;
+        previous = file_bytes(path);
+        s.bytes += tuning_record_size;
+    }
+    (void)save_tuning_record(path,record);
+    Lock guard(s.lock);
+    s.bytes -= tuning_record_size;
+    account_file_change(s,previous,file_bytes(path));
+}
+
+void measure_bundle_trials(State &s, OpenSource &item, MatrixView view, native::PartInfo part, Arena arena,
+                           TuningSchedule schedule) noexcept {
+    if (!s.options.tune || part.rows.count < 2) return;
+    {
+        Lock guard(s.lock);
+        if (s.stopped || foreground_waiting(s)) return;
+    }
+    TuningCandidate candidate{};
+    LayoutEstimate estimate[maximum_layout_estimates]{};
+    const size_t count = layout_sizes(view,part,arena,arena.size-arena.cursor,estimate);
+    {
+        Lock guard(s.lock);
+        if (s.stopped || foreground_waiting(s)) return;
+        constexpr unsigned delivery = tune_batch | tune_bundle | tune_coalesce;
+        const unsigned knobs = part.rows.first < 1024 ? tune_layout : tune_layout | delivery;
+        if (!item.tuner.next(&candidate,estimate,count,knobs)) return;
+        ++s.trials;
+    }
+
+    // Delivery controls need enough rows for multiple physical batch cuts.
+    // Layout candidates compare the just-published range that screened them.
+    if (candidate.knob != tune_layout) {
+        const uint64_t end = part.rows.first+part.rows.count;
+        const uint64_t length = end < 1024 ? end : 1024;
+        part.rows = {end-length,length};
+    }
+    const bool swapped = (candidate.revision+item.tuner.pairs())%2 != 0;
+    TuningWindow base, trial;
+    auto replay = [&](TuningSchedule selected, TuningWindow *window) noexcept {
+        return detail::replay_delivery_window(item.source,part,selected,s.options.allow_fp16_conversion,
+            arena.base,arena.size,window);
+    };
+    auto status = swapped ? replay(candidate.schedule,&trial) : replay(schedule,&base);
+    if (status == Status::ok) {
+        {
+            Lock guard(s.lock);
+            if (s.stopped || foreground_waiting(s)) return;
+        }
+        status = swapped ? replay(schedule,&base) : replay(candidate.schedule,&trial);
+    }
+
+    TuningRecord record{};
+    {
+        Lock guard(s.lock);
+        if (s.stopped) return;
+        if (status != Status::ok) {
+            item.tuner.discard(candidate); ++s.rejected; return;
+        }
+        const auto spool_cost = [&](size_t bytes) noexcept {
+            const double cost = item.spool_write_ns_per_byte*double(bytes);
+            return cost >= double(UINT64_MAX) ? UINT64_MAX : uint64_t(cost);
+        };
+        base.estimated_spool_ns = spool_cost(base.spool_bytes);
+        trial.estimated_spool_ns = spool_cost(trial.spool_bytes);
+        const auto decision = item.tuner.observe(candidate,base,trial);
+        if (decision == TuningDecision::promoted) {
+            ++s.promotions;
+            record = item.tuner.record();
+        } else if (decision != TuningDecision::unchanged && decision != TuningDecision::trial) ++s.rejected;
+    }
+    persist_tuning(s,item,record);
+}
+
+Status build_bundle(State &s, size_t index, Storage &storage) noexcept {
+    auto &item = s.sources[index];
+    if (!storage.base && !storage.provision(s.batch_budget)) return Status::capacity;
+    const auto info = item.source.info;
+    TuningSchedule schedule;
+    {
+        Lock guard(s.lock);
+        schedule = item.tuner.schedule();
+    }
+    const uint64_t target = schedule.coalesce_rows ? schedule.coalesce_rows : 256;
+    Range rows{item.next_row,cells(info)-item.next_row};
+    if (rows.count > target) rows.count = target;
+    for (; rows.count; rows.count = rows.count > 1 ? rows.count/2 : 0) {
+        CellSparsePlan plan;
+        auto status = prepare_cell_sparse(item.source,rows,&plan);
+        if (status != Status::ok) return status;
+        Arena arena{storage.base,storage.extent};
+        const Buffers input = arena.buffers(plan.input);
+        const Buffers output = plan.copy ? arena.buffers(plan.output) : input;
+        if (!arena.fit || arena.cursor > arena.size/2 || (rows.count > 1 && arena.cursor > schedule.batch_bytes))
+            continue;
+        MatrixView view{};
+        status = read_cell_sparse(item.source,plan,{input},output,&view);
+        if (status != Status::ok) return status;
+        if (view.validation != Validation::source_verified) return Status::not_ready;
+        native::PartInfo part{index,item.generation,0,rows,features(info),
+            cell_axis(info) == Axis::row ? info.row_axis.id : info.column_axis.id,
+            cell_axis(info) == Axis::row ? info.column_axis.id : info.row_axis.id,
+            view.entries,view.validation};
+        void *payload = nullptr;
+        size_t used = 0;
+        auto selected = schedule;
+        if (!rows.first && rows.count <= 256 && s.options.tune && s.options.adaptive_seed &&
+            s.options.packing == Packing::automatic && s.options.slice_rows == 16 &&
+            !s.options.sort_window && !schedule.sort_window) {
+            LayoutEstimate estimates[maximum_layout_estimates]{};
+            const auto count = layout_sizes(view,part,arena,SIZE_MAX,estimates);
+            selected.sort_window = compact_sell_seed(schedule,estimates,count);
+        }
+        status = build_payload(s,view,part,selected,arena,&payload,&used);
+        if (status == Status::capacity && s.options.packing == Packing::automatic) {
+            auto fallback = schedule;
+            fallback.layout = TuningLayout::csr;
+            status = build_payload(s,view,part,fallback,arena,&payload,&used);
+        }
+        if (status == Status::capacity || (status == Status::ok && rows.count > 1 && part.bytes > schedule.bundle_bytes))
+            continue;
+        if (status != Status::ok) return status;
+        status = publish(s,index,part,payload,used);
+        if (status == Status::ok && part.layout == native_layout(selected)) {
+            if (selected.sort_window != schedule.sort_window) {
+                TuningRecord record{};
+                {
+                    Lock guard(s.lock);
+                    if (item.tuner.seed_sorted(selected.sort_window)) {
+                        item.seed_sort_window = selected.sort_window;
+                        record = item.tuner.record();
+                    }
+                }
+                persist_tuning(s,item,record);
+            }
+            measure_bundle_trials(s,item,view,part,arena,selected);
+        }
+        return status;
+    }
+    return Status::capacity;
+}
+
+struct AssemblyTrial {
+    native::ManifestEntry original[2]{}, replacement{};
+    char path[path_capacity]{};
+    uint64_t reserved = 0;
+};
+
+uint64_t time_bundle_read(const char *path, const native::PartInfo &expected, Arena arena) noexcept {
+    const uint64_t start = time_ns();
+    auto *bytes = arena.take(expected.bytes,native::part_alignment);
+    native::PartInfo info;
+    if (!arena.fit || native::read_part(path,&info,bytes,expected.bytes) != Status::ok ||
+        !native::detail::same_part(info,expected)) return 0;
+    ReadPlan plan;
+    const MatrixInfo matrix{info.rows.count,info.columns,info.source_generation,{}, {},Layout::csr,
+        ScalarType::f16,ScalarType::u32,ScalarType::u64,info.entries,true};
+    if (io::plan_block(matrix,{{0,info.rows.count},{0,info.columns}},info.entries,&plan) != Status::ok)
+        return 0;
+    const auto output = arena.buffers(plan);
+    MatrixView view;
+    if (!arena.fit || native::read_rows(info,bytes,info.bytes,info.rows,output,&view) != Status::ok) return 0;
+    const uint64_t elapsed = time_ns()-start;
+    return elapsed ? elapsed : 1;
+}
+
+bool trial_assembly(State &s, Arena arena, const detail::BundleRepackPlan &plan,
+                    AssemblyTrial &trial) noexcept {
+    uint64_t expected_reuses = 3;
+    {
+        Lock guard(s.lock);
+        if (s.stopped || assembly_foreground(s)) return false;
+        if (s.sources[plan.part.source].completion_cells >= plan.part.rows.count) expected_reuses = 8;
+    }
+    const uint64_t build_start = time_ns();
+    MatrixView view;
+    if (detail::read_bundle_repack(s.path,trial.original,2,plan,arena.base,arena.size,&view) != Status::ok)
+        return false;
+    arena.cursor = plan.staging_offset;
+    auto packing = s.sources[plan.part.source].tuner.schedule();
+    packing.layout = TuningLayout::sliced_ell;
+    if (!packing.slice_rows) packing.slice_rows = s.options.slice_rows;
+    const auto combined_window = (plan.part.rows.count+packing.slice_rows-1)/packing.slice_rows*packing.slice_rows;
+    if (combined_window > UINT32_MAX) return false;
+    if (packing.sort_window < combined_window) packing.sort_window = unsigned(combined_window);
+    auto part = plan.part;
+    size_t used = 0;
+    void *payload = nullptr;
+    if (build_payload(s,view,part,packing,arena,&payload,&used) != Status::ok ||
+        part.bytes >= plan.input_payload_bytes || used > arena.size || part.bytes > arena.size-used ||
+        arena.size-used-part.bytes < 4096) return false;
+    const size_t reservation = native::part_file_budget(part.bytes);
+    uint64_t revision;
+    {
+        Lock guard(s.lock);
+        const auto manifest_bytes = native::manifest_file_budget(s.assembly.original);
+        size_t required;
+        if (s.stopped || assembly_foreground(s) || s.part_count+s.assembly.pending == s.part_capacity ||
+            s.revision > UINT64_MAX-2 || !reservation || !sum_bytes(reservation,manifest_bytes,&required) ||
+            !cache_room(s,required)) return false;
+        revision = ++s.revision;
+        const int n = snprintf(trial.replacement.path,sizeof(trial.replacement.path),"part.%016llx.cspack",
+                               static_cast<unsigned long long>(revision));
+        if (n <= 0 || size_t(n) >= sizeof(trial.replacement.path) ||
+            !format_path(trial.path,s.path,trial.replacement.path)) return false;
+        s.bytes += reservation;
+        trial.reserved = reservation;
+    }
+    auto status = native::seal_part(&part,payload,part.bytes,revision);
+    if (status == Status::ok) status = native::write_part(trial.path,part,payload,part.bytes);
+    const uint64_t build_ns = time_ns()-build_start;
+    if (status == Status::ok) {
+        arena.cursor = 0;
+        uint64_t old_ns[3]{}, new_ns[3]{};
+        bool guarded = true;
+        unsigned wins = 0, samples = 0;
+        for (unsigned i = 0; i < 3; ++i) {
+            {
+                Lock guard(s.lock);
+                if (s.stopped || assembly_foreground(s)) break;
+            }
+            auto old = [&]() noexcept {
+                const auto started = time_ns();
+                return detail::read_bundle_repack(s.path,trial.original,2,plan,arena.base,arena.size,&view)
+                    == Status::ok ? time_ns()-started : uint64_t(0);
+            };
+            const uint64_t a = i%2 ? old() : time_bundle_read(trial.path,part,arena);
+            const uint64_t b = i%2 ? time_bundle_read(trial.path,part,arena) : old();
+            const uint64_t base = i%2 ? a : b, candidate = i%2 ? b : a;
+            if (!base || !candidate) break;
+            old_ns[samples] = base; new_ns[samples++] = candidate;
+            wins += double(candidate) <= 0.95*double(base);
+            guarded = guarded && double(candidate) <= 1.10*double(base);
+        }
+        const auto middle = [](const uint64_t (&v)[3]) noexcept {
+            const auto lo = v[0] < v[1] ? v[0] : v[1];
+            const auto hi = v[0] < v[1] ? v[1] : v[0];
+            return v[2] < lo ? lo : v[2] > hi ? hi : v[2];
+        };
+        if (samples == 3 && wins >= 2 && guarded &&
+            worth_repacking(build_ns,middle(old_ns),middle(new_ns),expected_reuses)) {
+            trial.replacement.part = part;
+            return true;
+        }
+    }
+    native::PartInfo visible;
+    const bool created = status == Status::ok || (status == Status::io_error &&
+        native::read_part_info(trial.path,&visible) == Status::ok && native::detail::same_part(part,visible));
+    const auto retained = created && unlink(trial.path) != 0 ? file_bytes(trial.path) : 0;
+    Lock guard(s.lock);
+    s.bytes -= trial.reserved;
+    s.bytes += retained;
+    return false;
+}
+
+void discard_assembly(State &s) noexcept {
+    auto &a = s.assembly;
+    for (size_t j = 0; j < a.pending; ++j) {
+        char path[path_capacity];
+        if (!format_path(path,s.path,s.entries[s.part_count+j].path)) continue;
+        const auto bytes = file_bytes(path);
+        if (unlink(path) == 0) s.bytes -= bytes;
+    }
+    a.pending = 0;
+}
+
+Status publish_assembly(State &s, Arena arena) noexcept {
+    auto &a = s.assembly;
+    if (!a.pending && a.ordered) return Status::ok;
+    auto *order = static_cast<size_t *>(arena.take(a.original*sizeof(size_t)));
+    if (!arena.fit) return Status::capacity;
+    size_t count = 0;
+    for (size_t j = 0; j < a.original; ++j)
+        if (a.order[j] != SIZE_MAX) order[count++] = a.order[j];
+    detail::sort_manifest_indices(s.entries,order,count,false);
+    bool changed_order = a.pending != 0;
+    for (size_t j = 0; j < count; ++j) {
+        s.directory[j] = s.entries[order[j]];
+        changed_order |= order[j] != j;
+    }
+    if (!changed_order) { a.ordered = true; return Status::ok; }
+    const uint64_t previous = file_bytes(s.manifest);
+    uint64_t revision;
+    {
+        Lock guard(s.lock);
+        if (s.stopped) return Status::end;
+        if (assembly_foreground(s)) return Status::not_ready;
+        if (s.revision > UINT64_MAX-2 || !cache_room(s,native::manifest_file_budget(count))) return Status::capacity;
+        revision = ++s.revision;
+    }
+    bool published = false;
+    (void)native::write_manifest(s.manifest,revision,s.directory,count,&published);
+    Lock guard(s.lock);
+    account_file_change(s,previous,file_bytes(s.manifest));
+    if (!published) return Status::io_error;
+    const uint64_t commit = s.revision < UINT64_MAX ? ++s.revision : s.revision;
+    s.promotions += a.pending;
+    for (size_t j = 0; j < a.pending; ++j) s.commits[s.part_count++] = commit;
+    a.pending = 0;
+    a.ordered = true;
+    return Status::ok;
+}
+#endif
+
+void assemble(State &s, Storage &storage) noexcept {
+#if CELLERATOR_AUTOLOAD_NATIVE
+    auto &a = s.assembly;
+    if (!a.original) {
+        a.original = s.part_count;
+        for (size_t j = 0; j < a.original; ++j) a.order[j] = j;
+        detail::sort_manifest_indices(s.entries,a.order,a.original,true);
+    }
+    const bool ready = storage.base || storage.provision(s.batch_budget);
+    Arena arena{storage.base,storage.extent};
+    AssemblyTrial trial;
+    detail::BundleRepackPlan plan;
+    const size_t batch = (a.original+15)/16;
+    bool room;
+    {
+        Lock guard(s.lock);
+        room = !s.stopped && ready && s.part_count+a.pending < s.part_capacity &&
+            cache_room(s,native::manifest_file_budget(a.original)+4096);
+    }
+    size_t selected = SIZE_MAX;
+    while (room && a.pending < batch && a.cursor+1 < a.original) {
+        const size_t j = a.cursor++;
+        const auto &first = s.entries[a.order[j]], &second = s.entries[a.order[j+1]];
+        const size_t source = size_t(first.part.source);
+        if (first.part.layout != native::PartLayout::sliced_ell ||
+            second.part.layout != native::PartLayout::sliced_ell || source >= s.count ||
+            (a.failed_source == source && a.failures >= 3)) continue;
+        trial.original[0] = first; trial.original[1] = second;
+        if (detail::plan_bundle_repack(trial.original,2,UINT64_MAX,&plan) == Status::ok &&
+            plan.part.validation == Validation::source_verified && plan.workspace_bytes <= arena.size) {
+            selected = j;
+            ++a.cursor;
+            break;
+        }
+    }
+    if (selected != SIZE_MAX) {
+        const bool replace = trial_assembly(s,arena,plan,trial);
+        Lock guard(s.lock);
+        ++s.trials;
+        if (replace) {
+            s.bytes -= trial.reserved;
+            s.bytes += file_bytes(trial.path,trial.reserved);
+            const size_t at = s.part_count+a.pending++;
+            s.entries[at] = trial.replacement;
+            a.order[selected] = at;
+            a.order[selected+1] = SIZE_MAX;
+            a.failures = 0;
+        } else {
+            ++s.rejected;
+            if (!assembly_foreground(s)) {
+                if (a.failed_source != plan.part.source) a.failures = 0;
+                a.failed_source = plan.part.source;
+                ++a.failures;
+            }
+        }
+    }
+    // Rewrite the directory in batches. Each trial owns one disjoint pair
+    // and old part events stay visible through their snapshot revisions.
+    const bool done = !room || a.cursor+1 >= a.original;
+    const auto status = !ready ? Status::capacity :
+        done || a.pending >= batch ? publish_assembly(s,arena) : Status::ok;
+    const bool failed = status != Status::ok && status != Status::not_ready;
+    Lock guard(s.lock);
+    if (failed && !s.stopped) s.rejected += a.pending;
+    if (failed || s.stopped) discard_assembly(s);
+    a.busy = false;
+    s.assembly_complete = (done && status != Status::not_ready) || failed || s.stopped;
+#else
+    (void)storage;
+    Lock guard(s.lock);
+    s.assembly_complete = true;
+#endif
+    changed(s);
+}
+
+void run_replay(State &s, Work work, Storage &storage) noexcept {
+    auto &r = s.runtime;
+    auto &item = s.sources[work.index];
+    Status status = storage.base || storage.provision(s.batch_budget) ? Status::ok : Status::capacity;
+    uint64_t availability[detail::runtime_chunks]{}, entries = 0;
+    unsigned delivered = 0;
+    const uint64_t first = r.tuner.pairs()*detail::runtime_window_rows;
+    for (unsigned j = 0; status == Status::ok && j < work.count; ++j) {
+        if (j) {
+            Lock guard(s.lock);
+            if (s.stopped) { status = Status::end; break; }
+            if (item.demand) break;
+        }
+        const Range rows{first+(work.first+j)*detail::runtime_chunk_rows,detail::runtime_chunk_rows};
+        CellSparsePlan plan;
+        status = prepare_cell_sparse(item.source,rows,&plan);
+        if (status != Status::ok) break;
+        Arena arena{storage.base,storage.extent};
+        const auto input = arena.buffers(plan.input);
+        const auto output = plan.copy ? arena.buffers(plan.output) : input;
+        if (!arena.fit) { status = Status::capacity; break; }
+        MatrixView view;
+        status = read_cell_sparse(item.source,plan,{input},output,&view);
+        if (status != Status::ok) break;
+        entries += view.entries;
+        availability[delivered++] = time_ns()-r.started;
+    }
+
+    TuningRecord record{};
+    {
+        Lock guard(s.lock);
+        item.reading = r.lanes[work.lane].busy = false;
+        if (status == Status::ok) r.lanes[work.lane].next -= work.count-delivered;
+        --r.running;
+        r.failed |= status != Status::ok;
+        auto &window = r.window[r.arm];
+        for (unsigned j = 0; j < delivered; ++j) r.availability[r.delivered++] = availability[j];
+        window.entries += entries;
+        window.cells += delivered*detail::runtime_chunk_rows;
+        const size_t managed = s.base_bytes+s.working+s.catalog.bytes();
+        if (window.host_bytes < managed) window.host_bytes = managed;
+        const bool finished = !r.running && (r.failed || r.delivered == r.count*detail::runtime_chunks);
+        if (finished) {
+            window.elapsed_ns = time_ns()-r.started;
+            window.foreground_p95_ns = r.delivered ? r.availability_p95() : 0;
+            r.started = 0;
+            if (r.failed || r.wave++ == 1) {
+                if (!r.failed) ++r.pairs;
+                auto result = TuningDecision::incomparable;
+                if (!r.failed && r.foreground_growth <= 1.10)
+                    result = r.tuner.observe(r.candidate,r.window[0],r.window[1]);
+                if (result != TuningDecision::trial) {
+                    if (result == TuningDecision::promoted) {
+                        ++r.promotions;
+                        record = r.tuner.record();
+                    } else {
+                        r.tuner.discard(r.candidate);
+                        ++r.rejected;
+                    }
+                    r.scheduled = false;
+                    r.next_part = s.part_count+4;
+                }
+                r.wave = 0;
+            }
+        }
+        changed(s);
+    }
+    char path[path_capacity];
+    if (record.revision && runtime_record_path(s,path)) (void)save_tuning_record(path,record);
+}
+
+void execute(State &s, Work work, Storage &storage) noexcept {
+    switch (work.job) {
+    case Job::probe: probe(s,work.index); break;
+    case Job::advance: advance(s,s.sources[work.index]); break;
+    case Job::catalog: inspect_metadata(s,work.index); break;
+    case Job::bundle: {
+#if CELLERATOR_AUTOLOAD_NATIVE
+        Status status = Status::ok;
+        const auto &bundled = s.sources[work.index];
+        for (unsigned j = 0; j < work.count; ++j) {
+            status = build_bundle(s,work.index,storage);
+            if (status != Status::ok || j+1 == work.count) break;
+            Lock guard(s.lock);
+            if (s.stopped || bundled.next_row == cells(bundled.info.matrix) || !bundled.catalogued ||
+                foreground_waiting(s)) break;
+        }
+#else
+        (void)storage;
+        const auto status = Status::unsupported;
+#endif
+        Lock guard(s.lock);
+        auto &item = s.sources[work.index];
+        item.reading = false;
+        if (status == Status::stale || status == Status::io_error || status == Status::invalid_data)
+            finish(s,item,status);
+        if (status != Status::ok) item.blocked_spool = true;
+        changed(s);
+        break;
+    }
+    case Job::assemble: assemble(s,storage); break;
+    case Job::replay: run_replay(s,work,storage); break;
+    case Job::none: break;
+    }
+}
+
+bool run_one(State &s, Storage &storage, bool wait) noexcept {
+    Work work;
+    {
+        Lock guard(s.lock);
+        for (;;) {
+            work = assign(s);
+            if (work.job != Job::none) break;
+            if (!wait || s.stopped || complete(s)) return false;
+            (void)pthread_cond_wait(&s.changed,&s.lock);
+        }
+        ++s.active;
+        ++s.background;
+        s.working += s.batch_budget;
+        const size_t managed = s.base_bytes+s.working+s.catalog.bytes();
+        if (managed > s.peak) s.peak = managed;
+    }
+    execute(s,work,storage);
+    {
+        Lock guard(s.lock);
+        --s.active;
+        --s.background;
+        s.working -= s.batch_budget;
+        changed(s);
+    }
+    return true;
+}
+
+void run_worker(void *arg) noexcept {
+    auto &s = *static_cast<State *>(arg);
+    {
+        Storage storage;
+        while (run_one(s,storage,true)) {}
+    }
+    Lock guard(s.lock);
+    --s.loops;
+    changed(s);
+}
+
+void *pthread_worker(void *arg) noexcept { run_worker(arg); return nullptr; }
+
+void release(State *s) noexcept {
+    if (!s) return;
+    for (size_t i = 0; i < s->count; ++i) {
+        auto &source = s->sources[i];
+        if (source.owner) source.ops.close(source.owner);
+        free(source.path);
+    }
+#if CELLERATOR_AUTOLOAD_NATIVE
+    discard_assembly(*s);
+    delete[] s->assembly.order;
+    delete[] s->entries;
+    delete[] s->directory;
+    delete[] s->commits;
+#endif
+    delete[] s->sources;
+    delete[] s->providers;
+    free(s->manual_storage);
+    if (s->cache_lock >= 0) close(s->cache_lock);
+    pthread_cond_destroy(&s->changed);
+    pthread_mutex_destroy(&s->lock);
+    delete s;
+}
+
+} // namespace
+
+Dataset::~Dataset() noexcept { close(); }
+
+Status Dataset::open(const Input *inputs, size_t count, Options options) noexcept {
+    if (state_ || !inputs || !count || !options.providers || !options.provider_count ||
+        options.workers > max_workers || !options.workspace_bytes || (options.submit && !options.workers) ||
+        !options.slice_rows || (options.sort_window && options.sort_window < options.slice_rows))
+        return Status::invalid_argument;
+    if (count > options.workspace_bytes/sizeof(OpenSource) ||
+        options.provider_count > options.workspace_bytes/sizeof(Provider)) return Status::capacity;
+    for (size_t i = 0; i < options.provider_count; ++i) {
+        const auto &p = options.providers[i];
+        if (!p.matches || !p.open || !p.close) return Status::invalid_argument;
+    }
+    // Resolve the working directory once, before any native work is queued.
+    // A caller can change it while a provider is still waiting to open.
+    char cwd[path_capacity]{}, cache_path[path_capacity];
+    const auto anchor = [&cwd](const char *&path, char *absolute) noexcept {
+        if (!path || !*path || *path == '/') return Status::ok;
+        if (!cwd[0] && !getcwd(cwd,sizeof(cwd))) return Status::io_error;
+        if (!format_path(absolute,cwd,path)) return Status::capacity;
+        path = absolute;
+        return Status::ok;
+    };
+    auto status = anchor(options.cache_directory,cache_path);
+    if (status != Status::ok) return status;
+    State *s = nullptr;
+    try {
+        s = new State;
+        s->providers = new Provider[options.provider_count]{};
+        s->sources = new OpenSource[count]{};
+    } catch (...) { release(s); return Status::capacity; }
+    s->options = options;
+    const uint64_t index_budget = options.cache_bytes/4;
+    s->part_budget = options.cache_bytes-index_budget;
+    s->generation = next_session();
+    s->count = count;
+    s->base_bytes = sizeof(State)+count*sizeof(OpenSource)+options.provider_count*sizeof(Provider);
+    if (s->base_bytes > options.workspace_bytes) { release(s); return Status::capacity; }
+    __builtin_memcpy(s->providers,options.providers,options.provider_count*sizeof(Provider));
+    s->options.providers = s->providers;
+    for (size_t i = 0; i < count; ++i) {
+        const auto &input = inputs[i];
+        auto &source = s->sources[i];
+        if (!input.path || !*input.path) { release(s); return Status::invalid_argument; }
+        const char *names[]{input.path,input.options.array,input.options.index_path,input.capture};
+        char path[path_capacity], index[path_capacity];
+        status = anchor(names[0],path);
+        if (status == Status::ok) status = anchor(names[2],index);
+        if (status != Status::ok) { release(s); return status; }
+        char **owned[]{&source.path,&source.array,&source.index,&source.capture};
+        size_t used = 0;
+        for (const char *name : names) {
+            if (!sum_bytes(used,string_bytes(name),&used)) { release(s); return Status::capacity; }
+        }
+        if (used > options.workspace_bytes-s->base_bytes) { release(s); return Status::capacity; }
+        auto *memory = static_cast<char *>(malloc(used));
+        if (!memory) { release(s); return Status::capacity; }
+        s->base_bytes += used;
+        for (unsigned j = 0; j < 4; ++j) {
+            const size_t bytes = string_bytes(names[j]);
+            if (!bytes) continue;
+            *owned[j] = memory;
+            __builtin_memcpy(memory,names[j],bytes);
+            memory += bytes;
+        }
+        source.options = input.options;
+        const uint64_t per_source = index_budget/count;
+        if (source.options.index_budget_bytes > per_source) source.options.index_budget_bytes = per_source;
+        source.options.array = source.array; source.options.index_path = source.index;
+        source.generation = s->generation+i+1;
+    }
+    const size_t budget = options.workspace_bytes-s->base_bytes;
+    if (budget < mib) { release(s); return Status::capacity; }
+    const unsigned parallel = options.workers ? options.workers : 1;
+    s->read_scratch = budget/(4*count);
+    s->base_bytes += s->read_scratch*count;
+    s->batch_budget = budget/(2*parallel);
+#if CELLERATOR_AUTOLOAD_NATIVE
+    const size_t directory_cost = 2*sizeof(native::ManifestEntry)+sizeof(uint64_t)+
+        (options.tune ? sizeof(size_t) : 0);
+    size_t capacity = budget/(8*directory_cost);
+    if (capacity > options.cache_bytes/4096) capacity = size_t(options.cache_bytes/4096);
+    if (capacity > 65536) capacity = 65536;
+    if (capacity) {
+        try {
+            s->entries = new native::ManifestEntry[capacity]{};
+            s->directory = new native::ManifestEntry[capacity]{};
+            s->commits = new uint64_t[capacity]{};
+            if (options.tune) s->assembly.order = new size_t[capacity];
+        } catch (...) { release(s); return Status::capacity; }
+        s->part_capacity = capacity;
+        s->base_bytes += capacity*directory_cost;
+    }
+#endif
+    s->peak = s->base_bytes+s->catalog.bytes();
+    if ((status = make_directory(*s)) != Status::ok) { release(s); return status; }
+#if CELLERATOR_AUTOLOAD_NATIVE
+    if ((status = restore_parts(*s)) != Status::ok) {
+        // A corrupt or over-budget old cache is left recoverable. This session
+        // owns a fresh build directory and starts with direct source reads.
+        ::close(s->cache_lock); s->cache_lock = -1;
+        s->options.cache_directory = nullptr;
+        if ((status = make_directory(*s)) != Status::ok) { release(s); return status; }
+    }
+#endif
+    // Cache-directory setup is complete. Paths used by workers are owned.
+    s->options.cache_directory = nullptr;
+    TuningSchedule initial{};
+    initial.workers = options.tune && parallel > 2 ? 2 : parallel;
+    uint64_t source_key = 14695981039346656037ull;
+    for (size_t i = 0; i < count; ++i)
+        source_key = fingerprint(source_key,&s->sources[i].generation,sizeof(uint64_t));
+    if (!source_key) source_key = s->generation;
+    const TuningOptions tuning{options.tune,true,0.05,0.10,tune_workers | tune_lookahead};
+    (void)s->runtime.tuner.start({source_key,1,tuning_hardware_id(),options.workspace_bytes,
+        size_t(options.cache_bytes),parallel,4},tuning,initial);
+    if (options.tune) {
+        char path[path_capacity];
+        TuningRecord record;
+        if (runtime_record_path(*s,path) && load_tuning_record(path,&record) == Status::ok)
+            (void)s->runtime.tuner.restore(record);
+    }
+    if (s->cache_lock >= 0 && access(s->metadata,F_OK) == 0) {
+        Storage identity;
+        if (identity.provision(count*sizeof(uint64_t))) {
+            auto *generations = reinterpret_cast<uint64_t *>(identity.base);
+            for (size_t i = 0; i < count; ++i) generations[i] = s->sources[i].generation;
+            if (s->catalog.load(s->metadata,budget/8,generations,count) == Status::ok) {
+                const auto revision = s->catalog.latest_revision();
+                if (revision > s->revision) s->revision = revision;
+                for (size_t i = 0; i < count; ++i) {
+                    if (s->catalog.source_generation(i,AxisRole::cells) != generations[i] ||
+                        s->catalog.source_generation(i,AxisRole::features) != generations[i]) continue;
+                    auto &source = s->sources[i];
+                    source.catalogued = source.info.catalog_complete = true;
+                    source.metadata_revision = revision;
+                }
+            }
+        }
+    }
+    status = s->catalog.source_count() ? Status::ok : s->catalog.reserve(count,budget/8);
+    if (status != Status::ok) { release(s); return status; }
+    state_ = s;
+    for (unsigned i = 0; i < options.workers; ++i) {
+        Lock guard(s->lock);
+        ++s->loops;
+        if (options.submit) {
+            if (options.submit(options.executor,run_worker,s)) continue;
+        } else if (pthread_create(s->threads+s->threads_count,nullptr,pthread_worker,s) == 0) {
+            ++s->threads_count;
+            continue;
+        }
+        --s->loops;
+        status = Status::capacity;
+        break;
+    }
+    if (status != Status::ok) close();
+    return status;
+}
+
+Status Dataset::step() noexcept {
+    auto *s = static_cast<State *>(state_);
+    if (!s || s->options.workers) return Status::invalid_argument;
+    Storage storage{s->manual_storage,s->manual_storage ? s->batch_budget : 0};
+    const bool worked = run_one(*s,storage,false);
+    s->manual_storage = storage.base;
+    storage.base = nullptr;
+    if (worked) return Status::ok;
+    Lock guard(s->lock);
+    return s->stopped || complete(*s) ? Status::end : Status::not_ready;
+}
+
+void Dataset::cancel() noexcept {
+    auto *s = static_cast<State *>(state_);
+    if (!s) return;
+    Lock guard(s->lock);
+    s->stopped = true;
+    for (size_t i = 0; i < s->count; ++i) {
+        auto &item = s->sources[i];
+        if (item.owner && item.ops.stop) item.ops.stop(item.owner);
+    }
+    changed(*s);
+}
+
+void Dataset::close() noexcept {
+    auto *s = static_cast<State *>(state_);
+    if (!s) return;
+    cancel();
+    for (unsigned i = 0; i < s->threads_count; ++i) (void)pthread_join(s->threads[i],nullptr);
+    {
+        Lock guard(s->lock);
+        while (s->loops || s->active) (void)pthread_cond_wait(&s->changed,&s->lock);
+    }
+    state_ = nullptr;
+    release(s);
+}
+
+Status Dataset::source_info(size_t index, SourceInfo *out, Snapshot pin) const noexcept {
+    auto *s = static_cast<State *>(state_);
+    if (!s || !out || index >= s->count) return Status::invalid_argument;
+    Lock guard(s->lock);
+    if (!live(*s,pin)) return Status::stale;
+    auto &source = s->sources[leader(*s,index)];
+    refresh(*s,source);
+    if (pin.generation && (!source.opened_revision || source.opened_revision > pin.revision)) return Status::not_ready;
+    *out = source.info;
+    if (!pin.generation)
+        out->optimization = {source.tuner.schedule(), source.tuner.decision(), source.tuner.revision(),
+                             source.tuner.trial_knob(), source.tuner.pairs(), s->options.tune,
+                             source.seed_sort_window,source.spool_write_ns_per_byte};
+    if (pin.generation && source.metadata_revision > pin.revision) out->catalog_complete = false;
+#if CELLERATOR_AUTOLOAD_NATIVE
+    if (pin.generation) {
+        out->published_rows = 0;
+        const auto source_index = leader(*s,index);
+        for (size_t i = 0; i < s->part_count && s->commits[i] <= pin.revision; ++i) {
+            const auto &part = s->entries[i].part;
+            if (part.source != source_index) continue;
+            const uint64_t end = part.rows.first+part.rows.count;
+            if (end > out->published_rows) out->published_rows = end;
+        }
+    }
+#endif
+    return Status::ok;
+}
+
+Progress Dataset::status() const noexcept {
+    auto *s = static_cast<const State *>(state_);
+    if (!s) return {};
+    Lock guard(const_cast<State *>(s)->lock);
+    Progress out{s->generation,s->revision,s->part_count,s->bytes,s->trials,s->promotions,s->rejected,
+        s->count,0,s->finished,s->base_bytes+s->catalog.bytes()+s->working,s->peak,s->background,
+        s->options.workers,complete(*s),s->stopped};
+    const auto &runtime = s->runtime;
+    const auto stable = runtime.tuner.schedule();
+    out.runtime_workers = s->options.workers ? stable.workers : 0;
+    out.runtime_lookahead = stable.lookahead;
+    if (runtime.scheduled) {
+        out.trial_workers = runtime.candidate.schedule.workers;
+        out.trial_lookahead = runtime.candidate.schedule.lookahead;
+    }
+    out.runtime_trials = runtime.trials;
+    out.runtime_pairs = runtime.pairs;
+    out.runtime_promotions = runtime.promotions;
+    out.runtime_rejected = runtime.rejected;
+    out.matched_completion_pairs = runtime.completion_pairs;
+    for (size_t i = 0; i < s->count; ++i)
+        if (s->sources[i].opened_revision && s->sources[i].info.stage != Stage::failed) ++out.ready_sources;
+    if (s->published) __builtin_memcpy(out.manifest_path,s->manifest,sizeof(s->manifest));
+    return out;
+}
+
+Snapshot Dataset::snapshot() const noexcept {
+    auto *s = static_cast<State *>(state_);
+    if (!s) return {};
+    Lock guard(s->lock);
+    return {s->generation,s->revision,s->part_count,s->count,complete(*s)};
+}
+
+namespace {
+
+struct Reader {
+    State *state;
+    size_t index;
+    OpenSource *item = nullptr;
+    Reader(State *state, size_t index) noexcept : state(state), index(index) {}
+    ~Reader() { drop(); }
+    void drop() noexcept {
+        if (!item) return;
+        Lock guard(state->lock);
+        item->reading = false;
+        --state->active;
+        item = nullptr;
+        changed(*state);
+    }
+    Status acquire(Snapshot pin, bool verified, const Wait &wait) noexcept {
+        auto &s = *state;
+        Lock guard(s.lock);
+        if (!live(s,pin)) return Status::stale;
+        auto *source = &s.sources[leader(s,index)];
+        ++source->demand;
+        changed(s);
+        auto result = Status::not_ready;
+        do {
+            auto *next = &s.sources[leader(s,index)];
+            if (source != next) { --source->demand; source = next; ++source->demand; }
+            if (s.stopped) { result = Status::end; break; }
+            refresh(s,*source);
+            result = usable(*source,pin,verified);
+            if (result != Status::ok && result != Status::not_ready) break;
+            if (result == Status::ok && !source->reading) {
+                source->reading = true;
+                item = source;
+                index = size_t(source-s.sources);
+                ++s.active;
+                break;
+            }
+            result = Status::not_ready;
+            if (!s.options.workers || (pin.generation && (!source->opened_revision ||
+                source->opened_revision > pin.revision))) break;
+        } while (wait.tick(s));
+        --source->demand;
+        if (!item) changed(s);
+        return result;
+    }
+};
+
+MatrixInfo narrow_info(MatrixInfo source) noexcept {
+    if (cell_axis(source) == Axis::column) {
+        const auto axis = source.row_axis; source.row_axis = source.column_axis; source.column_axis = axis;
+        const auto n = source.rows; source.rows = source.columns; source.columns = n;
+    }
+    source.layout = Layout::csr;
+    source.value = ScalarType::f16; source.index = ScalarType::u32; source.offset = ScalarType::u64;
+    return source;
+}
+
+Status copy_narrow(MatrixView view, const PreparedRead &expected, Destination dst, MatrixView *out) noexcept {
+    using enum ScalarType;
+    auto *indices = static_cast<uint32_t *>(dst.buffers.indices);
+    auto *offsets = static_cast<uint64_t *>(dst.buffers.offsets);
+    auto *values = static_cast<uint16_t *>(dst.buffers.values);
+    auto integer = [](const void *array, ScalarType type, uint64_t i) noexcept -> uint64_t {
+        switch (type) {
+        case i8: return uint64_t(static_cast<const int8_t *>(array)[i]);
+        case u8: case boolean: return static_cast<const uint8_t *>(array)[i];
+        case i16: return uint64_t(static_cast<const int16_t *>(array)[i]);
+        case u16: return static_cast<const uint16_t *>(array)[i];
+        case i32: return uint64_t(static_cast<const int32_t *>(array)[i]);
+        case u32: return static_cast<const uint32_t *>(array)[i];
+        case i64: return uint64_t(static_cast<const int64_t *>(array)[i]);
+        case u64: return static_cast<const uint64_t *>(array)[i];
+        default: return UINT64_MAX;
+        }
+    };
+    auto number = [integer](const void *array, ScalarType type, uint64_t i) noexcept -> double {
+        switch (type) {
+        case f32: return double(static_cast<const float *>(array)[i]);
+        case f64: return static_cast<const double *>(array)[i];
+        case i8: case i16: case i32: case i64: return double(int64_t(integer(array,type,i)));
+        default: return double(integer(array,type,i));
+        }
+    };
+    if (view.entries != expected.plan.entries) return Status::stale;
+    for (uint64_t i = 0; i < view.entries; ++i) {
+        const auto feature = integer(view.indices,view.index,i);
+        if (feature >= expected.info.columns || feature > UINT32_MAX) return Status::invalid_data;
+        indices[i] = uint32_t(feature);
+        if (view.value == f16) { values[i] = static_cast<const uint16_t *>(view.values)[i]; continue; }
+        const auto value = number(view.values,view.value,i);
+        const auto bits = real::round_f16(value);
+        if ((bits&0x7fffu) == 0x7c00u && __builtin_isfinite(value)) return Status::capacity;
+        values[i] = bits;
+    }
+    for (uint64_t i = 0; i <= expected.cells.count; ++i) {
+        const auto off = integer(view.offsets,view.offset,i);
+        if (off > view.entries || (!i && off) || (i && off < offsets[i-1])) return Status::invalid_data;
+        offsets[i] = off;
+    }
+    if (offsets[expected.cells.count] != view.entries) return Status::invalid_data;
+    *out = make_view(expected.info,expected.plan,dst,view.validation);
+    return Status::ok;
+}
+
+} // namespace
+
+namespace {
+
+#if CELLERATOR_AUTOLOAD_NATIVE
+struct CachedRange {
+    native::ManifestEntry entry{};
+    Range rows{};
+    uint64_t sequence = 0;
+};
+
+CachedRange cached_range(State &s, size_t index, uint64_t source_generation, Range range,
+                         uint64_t revision, bool verified) noexcept {
+    Lock guard(s.lock);
+    for (size_t j = s.part_count; j; --j) {
+        const auto &entry = s.entries[j-1];
+        const auto &part = entry.part;
+        if (s.commits[j-1] > revision || part.source != index || part.source_generation != source_generation ||
+            (verified && part.validation != Validation::source_verified) || range.first < part.rows.first) continue;
+        const auto cursor = range.first-part.rows.first;
+        if (cursor >= part.rows.count) continue;
+        const auto available = part.rows.count-cursor;
+        return {entry,{range.first,range.count < available ? range.count : available},j};
+    }
+    return {};
+}
+
+Status prepare_cached(State &s, uint64_t source_generation, PreparedRead *p) noexcept {
+    uint64_t entries = 0, sequence = 0;
+    size_t scratch = 0;
+    Range remaining = p->cells;
+    while (remaining.count) {
+        const auto piece = cached_range(s,p->source,source_generation,remaining,p->revision,p->require_source_verified);
+        if (!piece.sequence) return Status::unsupported;
+        if (!sequence) sequence = piece.sequence;
+        const auto &info = piece.entry.part;
+        if (info.bytes > scratch) scratch = info.bytes;
+        char path[path_capacity];
+        if (!format_path(path,s.path,piece.entry.path)) return Status::capacity;
+        ReadPlan stored{};
+        const auto status = native::read_rows_requirements(path,info,piece.rows,&stored);
+        if (status != Status::ok) return status;
+        if (__builtin_add_overflow(entries,stored.entries,&entries)) return Status::capacity;
+        remaining.first += piece.rows.count;
+        remaining.count -= piece.rows.count;
+    }
+    if (!sequence) return Status::unsupported;
+    const auto status = plan_block(p->info,{p->cells,{0,p->info.columns}},entries,&p->plan);
+    if (status == Status::ok) { p->part = sequence; p->scratch_bytes = scratch; }
+    return status;
+}
+
+Status read_cached(State &s, uint64_t source_generation, const PreparedRead &p, Destination destination,
+                   void *scratch, size_t capacity, MatrixView *out, ReadCounters *counts) noexcept {
+    uint64_t entries = 0, reads = 0, bytes = 0;
+    Range remaining = p.cells;
+    Validation validation = Validation::source_verified;
+    while (remaining.count) {
+        const auto piece = cached_range(s,p.source,source_generation,remaining,p.revision,p.require_source_verified);
+        if (!piece.sequence || (!reads && p.part != piece.sequence) || piece.entry.part.bytes > capacity)
+            return Status::stale;
+        char path[path_capacity];
+        if (!format_path(path,s.path,piece.entry.path)) return Status::capacity;
+        native::PartInfo info{};
+        auto status = native::read_part(path,&info,scratch,capacity);
+        if (status != Status::ok) return status;
+        if (!native::detail::same_part(info,piece.entry.part)) return Status::stale;
+        ReadPlan exact{};
+        status = native::read_rows_requirements(info,scratch,capacity,piece.rows,&exact);
+        if (status != Status::ok) return status;
+        if (exact.entries > p.plan.entries-entries) return Status::stale;
+        const uint64_t row_offset = piece.rows.first-p.cells.first;
+        auto *offsets = static_cast<uint64_t *>(destination.buffers.offsets)+row_offset;
+        auto *values = static_cast<uint16_t *>(destination.buffers.values);
+        auto *indices = static_cast<uint32_t *>(destination.buffers.indices);
+        const Buffers next{values ? values+entries : nullptr,indices ? indices+entries : nullptr,offsets,
+            exact.value_bytes,exact.index_bytes,exact.offset_bytes};
+        MatrixView view{};
+        status = native::read_rows(info,scratch,capacity,piece.rows,next,&view);
+        if (status != Status::ok) return status;
+        for (uint64_t row = 0; row <= piece.rows.count; ++row) offsets[row] += entries;
+        entries += exact.entries;
+        ++reads; bytes += info.bytes;
+        if (view.validation != Validation::source_verified) validation = view.validation;
+        remaining.first += piece.rows.count;
+        remaining.count -= piece.rows.count;
+    }
+    if (!reads || entries != p.plan.entries) return Status::stale;
+    *out = make_view(p.info,p.plan,destination,validation);
+    if (counts) { counts->backend_reads = reads; counts->backend_bytes = bytes; counts->valid = backend_reads_valid|backend_bytes_valid; }
+    return Status::ok;
+}
+#endif
+
+Status prepare_ready(State *s, Reader &reader, Range rows, ReadOptions options, PreparedRead *out) noexcept {
+    auto status = Status::ok;
+    const auto &item = *reader.item;
+    if (!range_fits(rows,cells(item.source.info))) return Status::invalid_argument;
+    PreparedRead p{};
+    p.generation = s->generation; p.source = reader.index; p.cells = rows;
+    p.require_source_verified = options.require_source_verified; p.source_precision = options.source_precision;
+    {
+        Lock guard(s->lock);
+        p.revision = options.snapshot.generation ? options.snapshot.revision : s->revision;
+        if (s->runtime.scheduled && s->runtime.started) {
+            p.schedule_epoch = s->runtime.epoch;
+            p.schedule_arm = s->runtime.arm;
+        }
+    }
+#if CELLERATOR_AUTOLOAD_NATIVE
+    if (!options.source_precision) {
+        p.info = narrow_info(item.source.info);
+        status = prepare_cached(*s,item.generation,&p);
+        if (status == Status::ok) { *out = p; return Status::ok; }
+        if (status != Status::unsupported) return status;
+    }
+#endif
+    if (options.source_precision) {
+        p.info = item.source.info;
+        status = direct_prepare(item.source,rows,&p.plan);
+        // Feature-major sparse falls back to native-precision row normalization.
+        if (status == Status::unsupported) {
+            CellSparsePlan normal;
+            status = prepare_cell_sparse(item.source,rows,&normal);
+            if (status != Status::ok) return status;
+            Arena count{nullptr,SIZE_MAX};
+            (void)count.buffers(normal.input);
+            p.info = normal.info; p.plan = normal.output;
+            p.source_plan = normal.input; p.normalized_plan = normal.output;
+            p.scratch_bytes = count.cursor; p.normalize = normal.copy;
+        }
+    } else {
+        if (!s->options.allow_fp16_conversion && item.source.info.value != ScalarType::f16)
+            return Status::unsupported;
+        CellSparsePlan normal;
+        status = prepare_cell_sparse(item.source,rows,&normal);
+        if (status != Status::ok) return status;
+        Arena count{nullptr,SIZE_MAX};
+        (void)count.buffers(normal.input);
+        if (normal.copy) (void)count.buffers(normal.output);
+        if (!count.fit) return Status::capacity;
+        p.info = narrow_info(item.source.info);
+        p.source_plan = normal.input; p.normalized_plan = normal.output;
+        p.scratch_bytes = count.cursor; p.normalize = normal.copy;
+        status = plan_block(p.info,{rows,{0,p.info.columns}},normal.output.entries,&p.plan);
+    }
+    if (status == Status::ok) *out = p;
+    return status;
+}
+
+} // namespace
+
+Status Dataset::prepare(size_t index, Range rows, ReadOptions options, PreparedRead *out) noexcept {
+    auto *s = static_cast<State *>(state_);
+    if (!s || !out || index >= s->count) return Status::invalid_argument;
+    Reader reader{s,index};
+    const Wait wait(options.wait_ms);
+    for (;;) {
+        auto status = reader.acquire(options.snapshot,options.require_source_verified,wait);
+        if (status != Status::ok) return status;
+        status = prepare_ready(s,reader,rows,options,out);
+        if (status != Status::not_ready || !options.wait_ms || !s->options.workers || options.snapshot.generation)
+            return status;
+        reader.drop();
+        Lock guard(s->lock);
+        if (s->stopped) return Status::end;
+        if (!wait.tick(*s)) return Status::not_ready;
+    }
+}
+
+Status Dataset::read(const PreparedRead &p, Destination dst, void *scratch, size_t scratch_bytes,
+                     MatrixView *out, ReadCounters *counts) noexcept {
+    auto *s = static_cast<State *>(state_);
+    if (!s || !out || p.source >= s->count || !p.generation || !p.revision) return Status::invalid_argument;
+    if (counts) *counts = {};
+    if (scratch_bytes < p.scratch_bytes) return Status::capacity;
+    if (p.scratch_bytes && (!scratch || reinterpret_cast<uintptr_t>(scratch)%(p.part ? 32 : alignof(uint64_t))))
+        return Status::invalid_argument;
+    auto status = check_destination(p.info,p.plan,dst,p.source_precision);
+    if (status != Status::ok) return status;
+    if (p.scratch_bytes) {
+        const auto first = reinterpret_cast<uintptr_t>(scratch);
+        const auto &b = dst.buffers;
+        const void *addresses[]{b.values,b.indices,b.offsets};
+        const size_t widths[]{p.plan.value_bytes,p.plan.index_bytes,p.plan.offset_bytes};
+        for (unsigned i = 0; i < 3; ++i) {
+            const auto at = reinterpret_cast<uintptr_t>(addresses[i]);
+            if (widths[i] && (at >= first ? at-first < p.scratch_bytes : first-at < widths[i]))
+                return Status::invalid_argument;
+        }
+    }
+    Reader reader{s,p.source};
+    const Snapshot pin{p.generation,p.revision};
+    status = reader.acquire(pin,p.require_source_verified,Wait{UINT64_MAX});
+    if (status != Status::ok) return status;
+    const Source source = reader.item->source;
+    if (source.info.generation != p.info.generation) return Status::stale;
+#if CELLERATOR_AUTOLOAD_NATIVE
+    if (p.part) {
+        if (p.source_precision || !range_fits(p.cells,cells(source.info))) return Status::invalid_argument;
+        return read_cached(*s,reader.item->generation,p,dst,scratch,scratch_bytes,out,counts);
+    }
+#endif
+    if (p.source_precision && !p.normalize) status = direct_read(source,p.plan,dst,out,counts);
+    else {
+        CellSparsePlan plan{};
+        status = prepare_cell_sparse(source,p.cells,&plan);
+        if (status != Status::ok) return status;
+        if (plan.output.entries != p.plan.entries || plan.input.generation != source.info.generation ||
+            plan.copy != p.normalize) return Status::stale;
+        Arena arena{static_cast<unsigned char *>(scratch),p.scratch_bytes};
+        const Buffers input = arena.buffers(plan.input);
+        const Buffers normalized = p.source_precision ? dst.buffers : plan.copy ? arena.buffers(plan.output) : input;
+        if (!arena.fit) return Status::capacity;
+        MatrixView original{};
+        status = read_cell_sparse(source,plan,{input},normalized,&original,counts);
+        if (status != Status::ok) return status;
+        if (p.source_precision) *out = original;
+        else status = copy_narrow(original,p,dst,out);
+    }
+    if (status == Status::ok && p.require_source_verified && out->validation != Validation::source_verified)
+        return Status::not_ready;
+    return status;
+}
+
+Status Dataset::read_next(size_t index, uint64_t max_cells, Destination dst, MatrixView *out,
+                          uint64_t wait_ms, ReadCounters *counters) noexcept {
+    auto *s = static_cast<State *>(state_);
+    if (!s || !out || index >= s->count || !max_cells) return Status::invalid_argument;
+    Reader reader{s,index};
+    auto status = reader.acquire({},false,Wait{wait_ms});
+    if (status != Status::ok) return status;
+    const Source v = reader.item->source;
+    if (!v.read_next_into) return Status::unsupported;
+    status = v.read_next_into(v.context,max_cells,dst,out,counters);
+    if ((status == Status::ok || status == Status::end) && out->validation == Validation::source_verified) {
+        Lock guard(s->lock);
+        reader.item->verified = true;
+        reader.item->info.validation = Validation::source_verified;
+        changed(*s);
+    }
+    return status;
+}
+
+Status Dataset::axis_requirements(size_t index, Axis axis, Range rows, AxisRequirements *out, Snapshot pin) noexcept {
+    auto *s = static_cast<State *>(state_);
+    if (!s || !out || index >= s->count || axis == Axis::unspecified) return Status::invalid_argument;
+    {
+        Lock guard(s->lock);
+        if (!live(*s,pin)) return Status::stale;
+        const auto i = leader(*s,index);
+        const auto &source = s->sources[i];
+        const auto status = s->catalog.requirements(i,role(source.info.matrix,axis),rows,out,pin.revision);
+        if (status == Status::ok || pin.generation) return status;
+    }
+    Reader reader{s,index};
+    const auto status = reader.acquire(pin,false,Wait{0});
+    if (status != Status::ok) return status;
+    const Source v = reader.item->source;
+    return v.axis_requirements ? v.axis_requirements(v.context,axis,rows,out,nullptr) : Status::unsupported;
+}
+
+Status Dataset::read_axis(size_t index, Axis axis, Range rows, AxisBuffers dst, AxisRequirements *out, Snapshot pin) noexcept {
+    auto *s = static_cast<State *>(state_);
+    if (!s || !out || index >= s->count || axis == Axis::unspecified) return Status::invalid_argument;
+    {
+        Lock guard(s->lock);
+        if (!live(*s,pin)) return Status::stale;
+        const auto i = leader(*s,index);
+        const auto &source = s->sources[i];
+        const auto status = s->catalog.read_axis(i,role(source.info.matrix,axis),rows,dst,out,pin.revision);
+        if (status == Status::ok || status == Status::capacity || pin.generation) return status;
+    }
+    Reader reader{s,index};
+    const auto status = reader.acquire(pin,false,Wait{0});
+    if (status != Status::ok) return status;
+    const Source v = reader.item->source;
+    return v.read_axis_into ? v.read_axis_into(v.context,axis,rows,dst,out,nullptr) : Status::unsupported;
+}
+
+Status Dataset::alignment(size_t left, size_t right, bool corroborated, Alignment *out,
+                          uint64_t *map, size_t capacity, AxisRole axis_role, Snapshot pin) noexcept {
+    auto *s = static_cast<State *>(state_);
+    if (!s || !out || left >= s->count || right >= s->count) return Status::invalid_argument;
+    Lock guard(s->lock);
+    if (!live(*s,pin)) return Status::stale;
+    const auto status = s->catalog.alignment(leader(*s,left),leader(*s,right),axis_role,corroborated,
+        out,map,capacity,pin.revision);
+    if (status == Status::ok) out->generation = s->generation;
+    return status;
+}
+
+Status Dataset::alignment_range(size_t left, size_t right, bool corroborated, Range rows, Alignment *out,
+                                uint64_t *map, size_t capacity, AxisRole axis_role, Snapshot pin) noexcept {
+    auto *s = static_cast<State *>(state_);
+    if (!s || !out || left >= s->count || right >= s->count) return Status::invalid_argument;
+    Lock guard(s->lock);
+    if (!live(*s,pin)) return Status::stale;
+    const auto status = s->catalog.alignment_range(leader(*s,left),leader(*s,right),axis_role,corroborated,
+        rows,out,map,capacity,pin.revision);
+    if (status == Status::ok) out->generation = s->generation;
+    return status;
+}
+
+Status Dataset::annotation_schema(size_t index, Axis axis, AxisBuffers buffers,
+                                  AxisRequirements *out, Snapshot pin) noexcept {
+    auto *s = static_cast<State *>(state_);
+    if (!s || !out || index >= s->count || axis == Axis::unspecified) return Status::invalid_argument;
+    Reader reader{s,index};
+    const auto status = reader.acquire(pin,false,Wait{30000});
+    if (status != Status::ok) return status;
+    const Source v = reader.item->source;
+    return v.annotation_schema ? v.annotation_schema(v.context,axis,buffers,out) : Status::unsupported;
+}
+
+Status Dataset::annotation(size_t index, Axis axis, const char *name, Range rows,
+                            AnnotationBuffers buffers, AnnotationRequirements *out, Snapshot pin) noexcept {
+    auto *s = static_cast<State *>(state_);
+    if (!s || !out || !name || !*name || index >= s->count || axis == Axis::unspecified)
+        return Status::invalid_argument;
+    Reader reader{s,index};
+    const auto status = reader.acquire(pin,false,Wait{30000});
+    if (status != Status::ok) return status;
+    const Source v = reader.item->source;
+    return v.annotation ? v.annotation(v.context,axis,name,rows,buffers,out) : Status::unsupported;
+}
+
+Status Dataset::next_part(uint64_t after, uint64_t wait_ms, Part *out) noexcept {
+    auto *s = static_cast<State *>(state_);
+    if (!s || !out) return Status::invalid_argument;
+#if CELLERATOR_AUTOLOAD_NATIVE
+    const Wait wait(wait_ms);
+    Lock guard(s->lock);
+    while (after >= s->part_count) {
+        if (s->stopped || complete(*s)) return Status::end;
+        if (!s->options.workers || !wait.once(*s)) return Status::not_ready;
+    }
+    const size_t cursor = size_t(after);
+    const auto &entry = s->entries[cursor];
+    const auto &info = entry.part;
+    Part value{after+1,s->commits[cursor],info.source_generation,size_t(info.source),info.rows,
+        info.entries,info.bytes,info.layout == native::PartLayout::csr ? Packing::csr : Packing::sliced_ell,
+        info.validation};
+    if (!format_path(value.path,s->path,entry.path)) return Status::capacity;
+    *out = value;
+    return Status::ok;
+#else
+    (void)after; (void)wait_ms;
+    return Status::unsupported;
+#endif
+}
+
+Status Dataset::observe(Completion event) noexcept {
+    auto *s = static_cast<State *>(state_);
+    if (!s || !event.elapsed_ns || !event.cells || event.source >= s->count) return Status::invalid_argument;
+    Lock guard(s->lock);
+    if (event.generation != s->generation || !event.revision || event.revision > s->revision) return Status::stale;
+    const size_t index = leader(*s,event.source);
+    auto &source = s->sources[index];
+    if (!range_fits({event.first_cell,event.cells},cells(source.source.info))) return Status::invalid_argument;
+    source.completion_ns = event.elapsed_ns;
+    source.completion_cells = event.cells;
+    source.completion_entries = event.entries;
+    source.completion_revision = event.revision;
+    auto &runtime = s->runtime;
+    if (runtime.scheduled && runtime.started && event.schedule_epoch && event.schedule_epoch == runtime.epoch &&
+        event.schedule_arm == runtime.arm)
+        runtime.observe({index,event.first_cell,event.cells,event.entries,event.elapsed_ns,event.schedule_arm,
+            event.source_precision,event.part,event.validation});
+    return Status::ok;
+}
+
+} // namespace cellerator::io::autoload
+
+namespace cellerator::io::autoload {
+
+namespace {
+#if CELLERATOR_AUTOLOAD_NATIVE
+struct Materialization {
+    State &state;
+    char temporary[path_capacity]{};
+    bool busy = false, staged = false;
+
+    ~Materialization() {
+        if (staged) {
+            const int fd = open(temporary,O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+            if (fd >= 0) {
+                DIR *dir = fdopendir(fd);
+                if (!dir) close(fd);
+                else {
+                    while (const auto *entry = readdir(dir)) {
+                        if (!__builtin_strcmp(entry->d_name,".") || !__builtin_strcmp(entry->d_name,"..")) continue;
+                        (void)unlinkat(fd,entry->d_name,0);
+                    }
+                    closedir(dir);
+                }
+            }
+            (void)rmdir(temporary);
+        }
+        if (busy) {
+            Lock guard(state.lock);
+            state.materializing = false;
+            --state.active;
+            changed(state);
+        }
+    }
+
+    Status open_at(const char *destination) noexcept {
+        {
+            Lock guard(state.lock);
+            while (!state.stopped && (!complete(state) || state.materializing))
+                (void)pthread_cond_wait(&state.changed,&state.lock);
+            if (state.stopped) return Status::end;
+            for (size_t j = 0; j < state.count; ++j)
+                if (state.sources[j].info.stage == Stage::failed) return state.sources[j].info.error;
+            state.materializing = busy = true;
+            ++state.active;
+        }
+        struct stat info{};
+        if (lstat(destination,&info) == 0) return Status::invalid_argument;
+        if (errno != ENOENT) return Status::io_error;
+        const int n = snprintf(temporary,sizeof(temporary),"%s.tmp.XXXXXX",destination);
+        if (n <= 0 || size_t(n) >= sizeof(temporary)) return Status::capacity;
+        staged = mkdtemp(temporary) != nullptr;
+        return staged ? Status::ok : Status::io_error;
+    }
+
+    Status publish(const char *destination) noexcept {
+        if (syscall(SYS_renameat2,AT_FDCWD,temporary,AT_FDCWD,destination,RENAME_NOREPLACE))
+            return errno == EEXIST ? Status::invalid_argument : Status::io_error;
+        staged = false;
+        return Status::ok;
+    }
+};
+#endif
+} // namespace
+
+Status Dataset::materialize(const char *destination) noexcept {
+    auto *s = static_cast<State *>(state_);
+    if (!s || !destination || !*destination) return Status::invalid_argument;
+#if CELLERATOR_AUTOLOAD_NATIVE
+    if (!s->options.workers) {
+        Status next;
+        do { next = step(); } while (next == Status::ok);
+        if (next != Status::end) return next;
+    }
+    Materialization out{*s};
+    auto status = out.open_at(destination);
+    if (status != Status::ok) return status;
+    const char *target = out.temporary;
+    char manifest[path_capacity], catalog[path_capacity];
+    if (!format_path(manifest,target,"collection.csbundle") || !format_path(catalog,target,"catalog.ceio"))
+        return Status::capacity;
+    Storage storage;
+    if (!storage.provision(s->batch_budget)) return Status::capacity;
+    const size_t capacity = s->part_capacity ? s->part_capacity : s->batch_budget/sizeof(native::ManifestEntry);
+    if (!capacity) return Status::capacity;
+    const auto pin = snapshot();
+    size_t count = 0;
+    auto *entries = s->directory;
+    Storage descriptions;
+    if (!entries) {
+        if (!descriptions.provision(capacity*sizeof(native::ManifestEntry))) return Status::capacity;
+        entries = reinterpret_cast<native::ManifestEntry *>(descriptions.base);
+    }
+    for (size_t i = 0; i < s->count; ++i) {
+        auto &source = s->sources[i];
+        if (source.alias != SIZE_MAX) continue;
+        Reader reader{s,i};
+        status = reader.acquire(pin,true,Wait{UINT64_MAX});
+        if (status != Status::ok) return status;
+        const auto info = source.source.info;
+        const uint64_t all = cells(info);
+        const Axis axes[] = {Axis::row, Axis::column};
+        const Axis observations = cell_axis(info);
+        for (const Axis axis : axes) {
+            char annotations[path_capacity];
+            const Axis bundle_axis = axis == observations ? Axis::row : Axis::column;
+            if (!annotation_store_path(annotations,sizeof(annotations),manifest,i,bundle_axis))
+                return Status::capacity;
+            status = save_annotations(annotations,source.source,axis,source.generation,storage.base,storage.extent);
+            if (status != Status::ok && status != Status::unsupported) return status;
+        }
+        const auto schedule = source.tuner.schedule();
+        bool empty = !all;
+        for (uint64_t row = 0; row < all || empty;) {
+            if (count == capacity) return Status::capacity;
+            const native::ManifestEntry *ready = nullptr;
+            for (size_t j = 0; j < s->part_count; ++j) {
+                const auto &entry = s->entries[j];
+                if (entry.part.source == i && entry.part.rows.first == row) ready = &entry;
+            }
+            char path[path_capacity];
+            if (ready) {
+                char from[path_capacity];
+                if (!format_path(path,target,ready->path) || !format_path(from,s->path,ready->path))
+                    return Status::capacity;
+                status = native::copy_part(from,path);
+                if (status != Status::ok) return status;
+                native::PartInfo actual{};
+                status = native::read_part_info(path,&actual);
+                if (status != Status::ok || !native::detail::same_part(actual,ready->part)) return Status::stale;
+                entries[count++] = *ready;
+                row += ready->part.rows.count;
+                continue;
+            }
+            native::ManifestEntry result{};
+            auto &part = result.part;
+            part.source = i; part.source_generation = source.generation;
+            part.columns = features(info); part.rows.first = row;
+            part.row_axis = cell_axis(info) == Axis::row ? info.row_axis.id : info.column_axis.id;
+            part.column_axis = cell_axis(info) == Axis::row ? info.column_axis.id : info.row_axis.id;
+            part.rows.count = all-row < 256 ? all-row : 256;
+            void *payload = nullptr;
+            size_t used = 0;
+            bool built = false;
+            if (empty) {
+                uint64_t offset = 0;
+                MatrixView view{};
+                view.block = {{0,0},{0,part.columns}};
+                view.layout = Layout::csr;
+                view.value = ScalarType::f16;
+                view.index = ScalarType::u32;
+                view.offset = ScalarType::u64;
+                view.validation = Validation::source_verified;
+                view.offsets = &offset;
+                status = build_payload(*s,view,part,schedule,{storage.base,storage.extent},&payload,&used);
+                if (status != Status::ok) return status;
+                built = true;
+                empty = false;
+            }
+            for (; part.rows.count; part.rows.count /= 2) {
+                CellSparsePlan plan{};
+                status = prepare_cell_sparse(source.source,part.rows,&plan);
+                if (status != Status::ok) return status;
+                Arena arena{storage.base,storage.extent};
+                const auto input = arena.buffers(plan.input);
+                const auto normalized = plan.copy ? arena.buffers(plan.output) : input;
+                if (!arena.fit) continue;
+                MatrixView view{};
+                status = read_cell_sparse(source.source,plan,{input},normalized,&view);
+                if (status != Status::ok) return status;
+                if (view.validation != Validation::source_verified) return Status::not_ready;
+                part.entries = view.entries; part.validation = view.validation;
+                status = build_payload(*s,view,part,schedule,arena,&payload,&used);
+                if (status == Status::capacity) continue;
+                if (status != Status::ok) return status;
+                if (used > storage.extent || part.bytes > storage.extent-used || storage.extent-used-part.bytes < 4096) continue;
+                built = true;
+                break;
+            }
+            if (!built) return Status::capacity;
+            const uint64_t revision = pin.revision+count+1;
+            status = native::seal_part(&part,payload,part.bytes,revision);
+            if (status != Status::ok) return status;
+            const int n = snprintf(result.path,sizeof(result.path),"export.%016llx.cspack",
+                                   static_cast<unsigned long long>(revision));
+            if (n <= 0 || size_t(n) >= sizeof(result.path) || !format_path(path,target,result.path))
+                return Status::capacity;
+            status = native::write_part(path,part,payload,part.bytes);
+            if (status != Status::ok) return status;
+            entries[count++] = result;
+            row += part.rows.count;
+        }
+    }
+    status = s->catalog.save(catalog,pin.revision);
+    if (status != Status::ok) return status;
+    Arena available{storage.base,storage.extent};
+    auto *aliases = static_cast<size_t *>(available.take(s->count*sizeof(size_t)));
+    if (!available.fit) return Status::capacity;
+    for (size_t i = 0; i < s->count; ++i) aliases[i] = leader(*s,i);
+    const uint64_t revision = pin.revision+count+1;
+    status = native::write_collection_sources(manifest,revision,aliases,s->count);
+    if (status != Status::ok) return status;
+    status = native::write_manifest(manifest,revision,entries,count);
+    return status == Status::ok ? out.publish(destination) : status;
+#else
+    return Status::unsupported;
+#endif
+}
+
+} // namespace cellerator::io::autoload

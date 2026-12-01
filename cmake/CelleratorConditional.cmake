@@ -33,7 +33,7 @@ add_executable(cellerator_conditional_scheduler_test ${CELLERATOR_CHECK_EXCLUDE_
     ${PROJECT_SOURCE_DIR}/tests/framework/native/scheduler_test.cc)
 target_link_libraries(cellerator_conditional_scheduler_test PRIVATE Cellerator::conditional)
 add_executable(cellerator_conditional_scheduler_example ${CELLERATOR_CHECK_EXCLUDE_FROM_ALL}
-    ${PROJECT_SOURCE_DIR}/examples/framework/native/scheduler_example.cc)
+    ${PROJECT_SOURCE_DIR}/tests/framework/native/scheduler_example.cc)
 target_link_libraries(cellerator_conditional_scheduler_example PRIVATE Cellerator::conditional)
 find_package(Threads REQUIRED)
 add_executable(cellerator_parameter_store_test ${CELLERATOR_CHECK_EXCLUDE_FROM_ALL}

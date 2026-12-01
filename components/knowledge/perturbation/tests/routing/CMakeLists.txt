@@ -1,0 +1,4 @@
+add_executable(cellerator_knowledge_routing_test routing.cc)
+target_link_libraries(cellerator_knowledge_routing_test PRIVATE Cellerator::knowledge_perturbation)
+add_test(NAME cellerator_knowledge_routing COMMAND cellerator_knowledge_routing_test)
+set_tests_properties(cellerator_knowledge_routing PROPERTIES LABELS "knowledge;host_only")

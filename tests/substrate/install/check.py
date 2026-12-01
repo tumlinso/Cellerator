@@ -59,7 +59,7 @@ with tempfile.TemporaryDirectory(prefix='ce-substrate-relocated-') as temporary:
         print(f'Unavailable {component} correctly rejected', flush=True)
     for profile in ['baseline', 'effects-only', 'sequence-only']:
         consumer = build/('consumer-'+profile)
-        run(['cmake', '-S', root/'examples/substrate/install', '-B', consumer,
+        run(['cmake', '-S', root/'tests/substrate/install/consumer', '-B', consumer,
              '-DCMAKE_PREFIX_PATH='+str(relocated),
              '-DCE_REQUIRE_INTEGRATED='+('ON' if a.require_integrated and profile=='baseline' else 'OFF'),
              '-DCE_EFFECTS_ONLY='+('ON' if profile=='effects-only' else 'OFF'),

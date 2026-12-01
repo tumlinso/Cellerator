@@ -1,7 +1,8 @@
 # Selectable build projection of actual CE owners. This is not a runtime registry.
 include("${CMAKE_CURRENT_LIST_DIR}/../CelleratorRetiredComponents.cmake")
-if(CELLERATOR_ENABLE_VELOCITY OR CELLERATOR_ENABLE_PREPROCESS)
-    message(FATAL_ERROR "Velocity and Preprocess require the standard Cellerator build.")
+if(CELLERATOR_BUILD_VELOCITY_EXAMPLE OR CELLERATOR_BUILD_PREPROCESS_EXAMPLES
+   OR CELLERATOR_ENABLE_VELOCITY OR CELLERATOR_ENABLE_PREPROCESS)
+    message(FATAL_ERROR "The single-cell reference examples require the standard Cellerator build.")
 endif()
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)

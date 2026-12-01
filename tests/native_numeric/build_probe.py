@@ -18,32 +18,27 @@ from typing import Sequence
 
 TARGETS = ("ceNativeArithmeticTest", "ceNativeNeighborhoodMoments")
 TARGET_BINARIES = {
-    "ceNativeArithmeticTest": Path("src/compute/operation/native_numeric/ceNativeArithmeticTest"),
+    "ceNativeArithmeticTest": Path("src/ops/relation/numeric/ceNativeArithmeticTest"),
     "ceNativeNeighborhoodMoments": Path("ceNativeNeighborhoodMoments"),
 }
 SOURCE_PATHS = (
     "CMakeLists.txt",
     "cmake/NativeFoundation.cmake",
     "cmake/SemanticSpineV1.cmake",
-    "include/Cellerator/compute/operation/native_numeric/device_linear.hh",
-    "src/compute/operation/native_numeric/CMakeLists.txt",
-    "src/compute/operation/native_numeric/device_linear.cu",
-    "src/compute/operation/native_numeric/host_relation.cc",
-    "include/Cellerator/compute/candidate/sparse/project.hh",
-    "include/Cellerator/compute/operation/prepared_relation.hh",
-    "include/Cellerator/compute/operation/relation_semantics.hh",
-    "src/compute/operation/prepared_relation.cu",
-    "src/compute/candidate/sparse/project.cu",
-    "src/compute/operation/relation_semantics.cc",
-    "examples/semantic_spine_v1/CMakeLists.txt",
+    "include/Cellerator/ops/relation/numeric/device_linear.hh",
+    "src/ops/relation/numeric/CMakeLists.txt",
+    "src/ops/relation/numeric/device_linear.cu",
+    "src/ops/relation/numeric/host_relation.cc",
+    "include/Cellerator/execution/preparation/prepared_relation.hh",
+    "include/Cellerator/ops/relation/relation_semantics.hh",
+    "src/execution/preparation/prepared_relation.cu",
+    "src/ops/relation/relation_semantics.cc",
+    "src/ops/matrix/csr_spmm.cu",
+    "examples/rna_velocity/CMakeLists.txt",
+    "examples/rna_velocity/main.cc",
     "tests/native_numeric/device_arithmetic.cc",
     "tests/native_numeric/build_probe.py",
 )
-OPTIONAL_SOURCE_PATHS = (
-    "include/Cellerator/compute/operation/device_elementwise.hh",
-    "src/compute/operation/device_elementwise.cuh",
-)
-EXAMPLE_ROOT = "examples/native_neighborhood_moments"
 
 
 def sha256(path: Path) -> str:
@@ -110,7 +105,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build", required=True, type=Path, help="isolated CMake build directory")
     parser.add_argument("--cuda-root", required=True, type=Path)
-    parser.add_argument("--cxx", default="/usr/bin/g++-12")
+    parser.add_argument("--cxx", default="clang++-18")
+    parser.add_argument("--cuda-host-cxx", default="g++-12")
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--arch", default="70")
     args = parser.parse_args()
@@ -118,11 +114,14 @@ def main() -> int:
     source_root = Path(__file__).resolve().parents[2]
     build_dir = args.build.expanduser().resolve()
     cuda_root = args.cuda_root.expanduser().resolve()
-    cxx = shutil.which(args.cxx) if not Path(args.cxx).is_absolute() else args.cxx
+    cxx = shutil.which(args.cxx)
+    cuda_host_cxx = shutil.which(args.cuda_host_cxx)
     if args.jobs < 1:
         parser.error("--jobs must be at least 1")
     if not cxx or not Path(cxx).is_file():
         parser.error(f"C++ compiler not found: {args.cxx}")
+    if not cuda_host_cxx or not Path(cuda_host_cxx).is_file():
+        parser.error(f"CUDA host compiler not found: {args.cuda_host_cxx}")
     nvcc = cuda_root / "bin" / "nvcc"
     if not nvcc.is_file():
         parser.error(f"CUDA compiler not found under --cuda-root: {nvcc}")
@@ -130,11 +129,6 @@ def main() -> int:
         parser.error("--build must be outside the Cellerator source checkout")
 
     sources = [source_root / item for item in SOURCE_PATHS]
-    optional_sources = [source_root / item for item in OPTIONAL_SOURCE_PATHS]
-    sources.extend(path for path in optional_sources if path.is_file())
-    example_dir = source_root / EXAMPLE_ROOT
-    if example_dir.is_dir():
-        sources.extend(sorted(path for path in example_dir.rglob("*") if path.is_file()))
     missing = [str(path) for path in sources if not path.is_file()]
     if missing:
         parser.error("missing probe source inputs:\n" + "\n".join(missing))
@@ -150,16 +144,18 @@ def main() -> int:
         str(source_root),
         "-B",
         str(build_dir),
+        "-G",
+        "Ninja",
         f"-DCMAKE_CXX_COMPILER={cxx}",
         f"-DCMAKE_CUDA_COMPILER={nvcc}",
-        f"-DCMAKE_CUDA_HOST_COMPILER={cxx}",
+        f"-DCMAKE_CUDA_HOST_COMPILER={cuda_host_cxx}",
         f"-DCMAKE_CUDA_ARCHITECTURES={args.arch}",
         "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
         f"-DCUDAToolkit_ROOT={cuda_root}",
         "-DCELLERATOR_ENABLE_CUDA=ON",
         "-DCELLERATOR_BUILD_SEMANTIC_SPINE_V1=ON",
         "-DCELLERATOR_BUILD_TESTS=OFF",
-        "-DCELLERATOR_ENABLE_TORCH_MODELS=OFF",
+        "-DCELLERATOR_ENABLE_TORCH=OFF",
         "-DCELLERATOR_ENABLE_CELLSHARD=OFF",
         "-DCELLERATOR_ENABLE_HARDWARE_PROBE=OFF",
         "-DCELLERATOR_AUTO_DETECT_CUDA_ARCHITECTURES=OFF",
@@ -212,7 +208,7 @@ def main() -> int:
             "cuda": "ON",
             "semantic_spine_v1": "ON",
             "tests": "OFF",
-            "torch_models": "OFF",
+            "torch": "OFF",
             "cellshard": "OFF",
             "hardware_probe": "OFF",
             "auto_detect_cuda_architectures": "OFF",
@@ -224,6 +220,8 @@ def main() -> int:
             "cmake": cmake_version,
             "cxx": str(Path(cxx).resolve()),
             "cxx_version": cxx_version,
+            "cuda_host_cxx": str(Path(cuda_host_cxx).resolve()),
+            "cuda_host_cxx_version": version_output([cuda_host_cxx, "--version"]),
             "nvcc": str(nvcc.resolve()),
             "cuda_version": cuda_version,
         },

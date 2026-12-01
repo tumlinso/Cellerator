@@ -28,7 +28,7 @@ EXACT_FILES = (
     "bench/gene_candidate_discovery_bench.cu",
     "bench/math/feature_major_candidate_compare_bench.cu",
     "bench/architecture_evidence/real_regime_bench.cu",
-    "examples/native_cuda/factorized_interaction_training.cu",
+    "tests/factorized_interactions/factorized_interaction_training.cu",
     "planning/interaction-layout-proposal-2026-11-02/CONTRACT.md",
     "planning/interaction-layout-proposal-2026-11-02/PERFORMANCE_PLAN.md",
 )

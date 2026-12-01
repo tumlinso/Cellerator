@@ -1,0 +1,9 @@
+module;
+
+#include <Cellerator/io/autoload_providers.hh>
+
+export module cellerator.io.matrix_market;
+
+export namespace cellerator::io::autoload {
+using ::cellerator::io::autoload::matrix_market_provider;
+}

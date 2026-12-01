@@ -10,6 +10,8 @@ target_include_directories(cellerator_headers INTERFACE
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 target_compile_features(cellerator_headers INTERFACE cxx_std_20)
 add_library(cellerator_cpu_numerics STATIC
+    src/ops/reduction/count_statistics.cc
+    src/ops/matrix/host_axis_transforms.cc
     src/ops/relation/cpu/generic_cpu_relation_apply.cc
     src/ops/relation/cpu/cpu_transpose_and_contraction.cc
     src/layout/projection/cpu_projection_packing_and_order_transforms.cc
@@ -55,9 +57,14 @@ install(FILES "${CELLERATOR_HOST_CONFIG}"
 # Import optional providers after the core build has registered its own exports.
 function(cellerator_append_optional_component_config)
     file(APPEND "${CELLERATOR_HOST_CONFIG}" [=[
-if(("annotation" IN_LIST Cellerator_FIND_COMPONENTS OR "tokenization" IN_LIST Cellerator_FIND_COMPONENTS)
+if(("knowledge_annotation" IN_LIST Cellerator_FIND_COMPONENTS OR "tokenization" IN_LIST Cellerator_FIND_COMPONENTS
+    OR "knowledge_perturbation" IN_LIST Cellerator_FIND_COMPONENTS OR "knowledge_catalog" IN_LIST Cellerator_FIND_COMPONENTS)
    AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/AnnotationComponent.cmake")
     include("${CMAKE_CURRENT_LIST_DIR}/AnnotationComponent.cmake")
+endif()
+if(("knowledge_perturbation" IN_LIST Cellerator_FIND_COMPONENTS OR "knowledge_catalog" IN_LIST Cellerator_FIND_COMPONENTS)
+   AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/KnowledgeComponent.cmake")
+    include("${CMAKE_CURRENT_LIST_DIR}/KnowledgeComponent.cmake")
 endif()
 if(("nn" IN_LIST Cellerator_FIND_COMPONENTS OR "nn_cuda" IN_LIST Cellerator_FIND_COMPONENTS)
    AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/NNComponent.cmake")
@@ -67,22 +74,17 @@ if(("aten_ops" IN_LIST Cellerator_FIND_COMPONENTS OR "tokenization" IN_LIST Cell
    AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/TokenizationComponent.cmake")
     include("${CMAKE_CURRENT_LIST_DIR}/TokenizationComponent.cmake")
 endif()
-if("anndata" IN_LIST Cellerator_FIND_COMPONENTS AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/AnnDataComponent.cmake")
-    include("${CMAKE_CURRENT_LIST_DIR}/AnnDataComponent.cmake")
-endif()
-if("rds" IN_LIST Cellerator_FIND_COMPONENTS AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/RDSComponent.cmake")
-    include("${CMAKE_CURRENT_LIST_DIR}/RDSComponent.cmake")
-endif()
-if("velocity" IN_LIST Cellerator_FIND_COMPONENTS AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/VelocityComponent.cmake")
-    include("${CMAKE_CURRENT_LIST_DIR}/VelocityComponent.cmake")
-endif()
-if("preprocess" IN_LIST Cellerator_FIND_COMPONENTS AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/PreprocessComponent.cmake")
-    include("${CMAKE_CURRENT_LIST_DIR}/PreprocessComponent.cmake")
-endif()
 if("neighbors" IN_LIST Cellerator_FIND_COMPONENTS AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/NeighborsComponent.cmake")
     include("${CMAKE_CURRENT_LIST_DIR}/NeighborsComponent.cmake")
 endif()
 ]=])
+    if(TARGET Cellerator::io)
+        file(APPEND "${CELLERATOR_HOST_CONFIG}" [=[
+if(Cellerator_FIND_COMPONENTS MATCHES "(^|;)io($|_|;)" AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/IoComponent.cmake")
+    include("${CMAKE_CURRENT_LIST_DIR}/IoComponent.cmake")
+endif()
+]=])
+    endif()
 endfunction()
 
 if(CELLERATOR_BUILD_TESTS)
@@ -111,10 +113,11 @@ foreach(name IN ITEMS generic_cpu_relation_apply cpu_transpose_and_contraction
         add_test(NAME cellerator_${name}_test COMMAND cellerator_${name}_test)
     endif()
 endforeach()
+include("${PROJECT_SOURCE_DIR}/tests/relation_algebra/biological_relations.cmake")
 foreach(example event_forward multimodal)
     set(target "cellerator_cell_${example}_example")
     add_executable(${target} ${CELLERATOR_CHECK_EXCLUDE_FROM_ALL}
-        "${PROJECT_SOURCE_DIR}/examples/native_cell/${example}.cc")
+        "${PROJECT_SOURCE_DIR}/tests/cell/${example}.cc")
     target_link_libraries(${target} PRIVATE Cellerator::headers)
     if(CELLERATOR_BUILD_TESTS)
         add_test(NAME ${target} COMMAND ${target})

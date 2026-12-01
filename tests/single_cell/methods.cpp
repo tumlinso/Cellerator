@@ -1,7 +1,6 @@
-#include <Cellerator/memory/view.hh>
+#include <Cellerator/ops/reduction/count_statistics.hh>
 
-import cellerator.preprocess;
-import cellerator.velocity;
+import cellerator.examples.rna_velocity;
 
 #include "workflow.hh"
 

@@ -12,8 +12,12 @@ struct FetchSchedule {
 };
 
 struct FetchWindow {
+    // Wall elapsed time and logical work completed by the final consumer.
     uint64_t revision = 0, elapsed_ns = 0;
     uint64_t batches = 0, cells = 0, entries = 0;
+    // Optional diagnostics observed by the coordinator over the same window.
+    uint64_t transfer_ns = 0, transfer_bytes = 0;
+    size_t peak_host_bytes = 0, peak_pinned_bytes = 0, peak_device_bytes = 0;
 };
 
 struct FetchTuneOptions {

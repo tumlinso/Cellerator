@@ -35,7 +35,10 @@ if(CELLERATOR_HAS_CUDA)
             tiled_matmul_cuda.cu
             panel_matmul_cuda.cu
             panel_projection_residual_cuda.cu
-            indexed_tiled_matmul_cuda.cu)
+            indexed_tiled_matmul_cuda.cu
+            tile_mix_cuda.cu
+            tile_mix_worklist.cu
+            tile_mix_backward.cu)
         add_library(Cellerator::tiled_matmul_cuda ALIAS cellerator_tiled_matmul_cuda)
         target_link_libraries(cellerator_tiled_matmul_cuda PUBLIC Cellerator::headers CUDA::cudart)
         set_target_properties(cellerator_tiled_matmul_cuda PROPERTIES
@@ -53,6 +56,12 @@ if(CELLERATOR_HAS_CUDA)
         add_test(NAME cellerator_panel_projection COMMAND cellerator_panel_projection_test)
         set_tests_properties(cellerator_panel_projection PROPERTIES SKIP_RETURN_CODE 77)
 
+        add_executable(cellerator_tile_mix_bench EXCLUDE_FROM_ALL
+            "${_ce_ops_root}/bench/tensor_core/sm70/tile_mix_bench.cu")
+        target_link_libraries(cellerator_tile_mix_bench PRIVATE Cellerator::tiled_matmul_cuda)
+        set_target_properties(cellerator_tile_mix_bench PROPERTIES
+            CUDA_ARCHITECTURES 70-real CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED YES)
+
         if(CELLERATOR_BUILD_TESTS)
             add_executable(cellerator_tiled_matmul_volta_test
                 "${_ce_ops_root}/tests/tensor_core/sm70/tiled_matmul_test.cu")
@@ -62,6 +71,18 @@ if(CELLERATOR_HAS_CUDA)
                 CUDA_ARCHITECTURES 70-real CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED YES)
             add_test(NAME cellerator_tiled_matmul_volta COMMAND cellerator_tiled_matmul_volta_test)
             set_tests_properties(cellerator_tiled_matmul_volta PROPERTIES SKIP_RETURN_CODE 77)
+
+            foreach(_direction IN ITEMS forward backward)
+                set(_tile_mix_test "cellerator_tile_mix_${_direction}_volta")
+                add_executable(${_tile_mix_test}_test
+                    "${_ce_ops_root}/tests/tensor_core/sm70/tile_mix_${_direction}_test.cu")
+                target_link_libraries(${_tile_mix_test}_test PRIVATE
+                    Cellerator::tiled_matmul_cuda Cellerator::memory_cuda)
+                set_target_properties(${_tile_mix_test}_test PROPERTIES
+                    CUDA_ARCHITECTURES 70-real CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED YES)
+                add_test(NAME ${_tile_mix_test} COMMAND ${_tile_mix_test}_test)
+                set_tests_properties(${_tile_mix_test} PROPERTIES SKIP_RETURN_CODE 77)
+            endforeach()
         endif()
     endif()
 

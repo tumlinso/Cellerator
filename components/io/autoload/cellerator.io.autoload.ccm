@@ -1,0 +1,33 @@
+module;
+
+#include <Cellerator/io/autoload.hh>
+#include <Cellerator/io/collection_read.hh>
+
+export module cellerator.io.autoload;
+
+export namespace cellerator::io::autoload {
+using ::cellerator::io::autoload::Alignment;
+using ::cellerator::io::autoload::CellRun;
+using ::cellerator::io::autoload::CollectionRead;
+using ::cellerator::io::autoload::CollectionRun;
+using ::cellerator::io::autoload::prepare_cells;
+using ::cellerator::io::autoload::read_cells;
+using ::cellerator::io::autoload::Completion;
+using ::cellerator::io::autoload::Dataset;
+using ::cellerator::io::autoload::Input;
+using ::cellerator::io::autoload::Options;
+using ::cellerator::io::autoload::OptimizationInfo;
+using ::cellerator::io::autoload::TuningDecision;
+using ::cellerator::io::autoload::TuningLayout;
+using ::cellerator::io::autoload::TuningSchedule;
+using ::cellerator::io::autoload::Packing;
+using ::cellerator::io::autoload::Pairing;
+using ::cellerator::io::autoload::Part;
+using ::cellerator::io::autoload::PreparedRead;
+using ::cellerator::io::autoload::Progress;
+using ::cellerator::io::autoload::Provider;
+using ::cellerator::io::autoload::ReadOptions;
+using ::cellerator::io::autoload::Snapshot;
+using ::cellerator::io::autoload::SourceInfo;
+using ::cellerator::io::autoload::Stage;
+}

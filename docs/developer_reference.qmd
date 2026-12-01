@@ -44,12 +44,13 @@ requests `spmm_reference` and `physical_projection` by component name.
 
 | Work | Build choice and guide |
 |---|---|
+| Bind reference identities, curated regulation or complexes to model features | Enable `CELLERATOR_ENABLE_KNOWLEDGE=ON` for annotation and perturbation bindings, or `CELLERATOR_ENABLE_KNOWLEDGE_ANNOTATION=ON` for standalone reference annotation. [Knowledge component](../components/knowledge/) |
 | Author a native model | Ordinary typed C++ models can share parameters and borrow views. Enable `CELLERATOR_ENABLE_NN=ON` for the optional LibTorch-backed neural component. [Native model authoring](native_nn.qmd) |
 | Import C++ modules | Enable `CELLERATOR_ENABLE_MODULES=ON` for the primary native interfaces and the NN interface when selected. Supply a matching `clang-scan-deps` and use strict C++20 or C++23 in importing targets. CUDA translation units use headers. [Native authoring](native_nn.qmd) |
 | Use Python or Torch | The Python distribution builds the host Product2 extension. Compiled Torch adapters, tokenization and CUDA-backed operations have separate options and dependencies. [Package and build choices](development/python-bindings.md) · [Model authoring and training](nn_foundation.qmd) |
 | Select CUDA operations | Configure `CELLERATOR_ENABLE_CUDA=ON` and set `CMAKE_CUDA_ARCHITECTURES` for the target GPU and installed toolkit. Consult the operation for required component switches, precision, derivatives and implementation scope. [CUDA operations](framework_cuda.qmd) · [Numerical policy](architecture.qmd#numerical-policy) |
 | Read matrices or biological sequences | Use the optional [native matrix I/O](development/io.md), [AnnData buffer](development/anndata.md) or [sequence](development/sequence.md) component. These guides name the installed targets and caller-owned buffers. |
-| Use preprocessing or RNA velocity | Select `CELLERATOR_ENABLE_PREPROCESS` or `CELLERATOR_ENABLE_VELOCITY` separately. The [single-cell methods guide](development/single-cell-methods.md) links data preparation, installed imports and method-specific qualification. |
+| Run preprocessing or RNA velocity recipes | Select `CELLERATOR_BUILD_PREPROCESS_EXAMPLES=ON` or `CELLERATOR_BUILD_VELOCITY_EXAMPLE=ON`. The [single-cell methods guide](development/single-cell-methods.md) links the example builds and installed numerical operations. |
 
 ## Find the owner and check the result
 

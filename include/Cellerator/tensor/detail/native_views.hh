@@ -16,13 +16,19 @@ enum class Layout : uint8_t { dense, csr, csc, invalid };
 template<class T, class U>
 inline constexpr bool scalar_is = __is_same(T, U) || __is_same(T, const U);
 
+template<class T> constexpr bool integral_is_signed() noexcept {
+    if constexpr (__is_integral(T)) return T(-1) < T(0);
+    return false;
+}
+
 template<class T> constexpr DType dtype() noexcept {
     if constexpr (scalar_is<T, bool>) return DType::boolean;
     if constexpr (__is_integral(T)) {
-        return sizeof(T) == 1 ? (__is_signed(T) ? DType::int8 : DType::uint8)
-             : sizeof(T) == 2 ? (__is_signed(T) ? DType::int16 : DType::uint16)
-             : sizeof(T) == 4 ? (__is_signed(T) ? DType::int32 : DType::uint32)
-             : sizeof(T) == 8 ? (__is_signed(T) ? DType::int64 : DType::uint64)
+        constexpr bool signed_value = integral_is_signed<T>();
+        return sizeof(T) == 1 ? (signed_value ? DType::int8 : DType::uint8)
+             : sizeof(T) == 2 ? (signed_value ? DType::int16 : DType::uint16)
+             : sizeof(T) == 4 ? (signed_value ? DType::int32 : DType::uint32)
+             : sizeof(T) == 8 ? (signed_value ? DType::int64 : DType::uint64)
              : DType::invalid;
     }
     return scalar_is<T, float> ? DType::float32 : scalar_is<T, double> ? DType::float64 : DType::invalid;
@@ -111,7 +117,7 @@ SparseBytes<typename ValueByte<T>::type> erase(cellerator::tensor::base::Compres
         s.nnz > uint64_t(PTRDIFF_MAX)/sizeof(T) || s.nnz > uint64_t(PTRDIFF_MAX)/sizeof(I)) return {};
     return {reinterpret_cast<Byte*>(view.values), reinterpret_cast<const unsigned char*>(s.minor_idx),
         reinterpret_cast<const unsigned char*>(s.major_ptr), size_t(s.rows), size_t(s.cols), size_t(s.nnz),
-        sizeof(T), sizeof(I), sizeof(O), __is_signed(I), __is_signed(O)};
+        sizeof(T), sizeof(I), sizeof(O), integral_is_signed<I>(), integral_is_signed<O>()};
 }
 
 } // namespace cellerator::tensor::detail

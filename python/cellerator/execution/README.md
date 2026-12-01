@@ -204,7 +204,7 @@ retain their autograd graphs. Incomplete execution reports are rejected before
 reduction. The caller applies each reduced value through its state updater;
 sharing an expert's parameters never merges individual cell states.
 
-The [scheduled experts example](../../../examples/framework/scheduled_experts.py)
+The [scheduled experts example](../../../tests/framework/scenarios/scheduled_experts.py)
 connects private cell states, overlapping expert selection, placement, execution,
 and caller-selected state updates. The [execution guide](../../../docs/distributed_execution.qmd)
 describes version publication and optional collective execution. Collective

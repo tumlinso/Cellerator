@@ -245,12 +245,18 @@ option(CELLERATOR_BUILD_FACTORIZED_INTERACTION_EXAMPLE
     "Build the native C++ factorized interaction training example" OFF)
 if(CELLERATOR_BUILD_FACTORIZED_INTERACTION_EXAMPLE)
     add_executable(cellerator_factorized_interaction_training ${CELLERATOR_CHECK_EXCLUDE_FROM_ALL}
-        "${PROJECT_SOURCE_DIR}/examples/native_cuda/factorized_interaction_training.cu")
+        "${PROJECT_SOURCE_DIR}/tests/factorized_interactions/factorized_interaction_training.cu")
     target_link_libraries(cellerator_factorized_interaction_training PRIVATE
         Cellerator::factorized_interaction_cuda)
     set_target_properties(cellerator_factorized_interaction_training PROPERTIES
         CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED YES
         CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
+    if(CELLERATOR_BUILD_TESTS)
+        add_test(NAME factorized_interaction_cuda_training
+            COMMAND cellerator_factorized_interaction_training)
+        set_tests_properties(factorized_interaction_cuda_training PROPERTIES
+            LABELS "factorized_interaction;cuda;training" TIMEOUT 60)
+    endif()
 endif()
 
 option(CELLERATOR_BUILD_FACTORIZED_INTERACTION_VALIDATOR

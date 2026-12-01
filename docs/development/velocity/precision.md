@@ -8,7 +8,7 @@ giving a slope of 1.10. Raise the cutoff slightly so that observation drops out.
 The slope becomes `124 / 116 ≈ 1.069`. With a minimum slope of 1.08 and a
 permissive R² gate, the selection changes. This isolates a discrete fit decision
 that can be sensitive even when moment values are close.
-[Independent sensitivity cases](../../../components/velocity/tests/test_precision.cpp)
+[Independent sensitivity cases](../../../examples/rna_velocity/reference/tests/test_precision.cpp)
 
 ## Sensitivity to trimming thresholds
 
@@ -28,7 +28,7 @@ It floors the prediction-change denominator at
 settings can be changed by the caller. A degenerate baseline is unscoreable.
 No stress fits run with trimming disabled. The report describes those stress
 fits and leaves the source choice to the caller.
-[Sensitivity calculation](../../../components/velocity/src/detail/sensitivity.hh)
+[Sensitivity calculation](../../../examples/rna_velocity/reference/src/detail/sensitivity.hh)
 
 Storage and computation have separate types. Binary16 storage uses the FP32
 workspace and widens values on read. FP32 and FP64 inputs can use the
@@ -63,11 +63,11 @@ fit `ptrdiff_t`. Spliced and unspliced data can independently use FP32 or FP64.
 Match the prepared cell order, normalization, and units. The provider handles
 sparse materialization or duplicate reduction and keeps the columns valid
 through the replacement call. Custom replacements own their workspace.
-[Promotion interfaces](../../../components/velocity/src/cellerator.velocity.cppm)
+[Promotion interfaces](../../../examples/rna_velocity/reference/src/cellerator.examples.rna_velocity.cppm)
 
 On a callback failure, earlier positions remain written and the current
 position can be partially written. Treat the block status as part of its
 result. Replace and refit a block only after choosing the intended originals.
 The selective-precision example shows the callback sequence.
-[Selective-precision example](../../../components/velocity/examples/selective_precision.cpp) ·
+[Selective-precision example](../../../examples/rna_velocity/reference/examples/selective_precision.cpp) ·
 [Earlier precision evidence](validation.md#historical-source-bound-qualification)

@@ -25,15 +25,20 @@ FAMILIES = (
 SOURCE_SUFFIXES = {".h", ".hh", ".hpp", ".cuh", ".cc", ".cpp", ".cu"}
 PRODUCTION_ROOTS = (
     "include/Cellerator", "src", "examples/models/developmental_time",
-    "examples/models/developmental_time_trajectory", "examples/models/state_reduce",
-    "examples/trajectory",
+    "examples/models/developmental_time_trajectory",
+)
+PACKAGED_WORKLOAD_HEADERS = (
+    "tests/workloads/state_reduce/stateReduce.hh",
+    "tests/workloads/trajectory/trajectory_build.cuh",
+    "tests/workloads/trajectory/trajectory_query.cuh",
+    "tests/workloads/trajectory/trajectory_tree.cuh",
 )
 
 # Explicit core ownership exceptions and existing migration debt only. Values
 # are non-increasing ceilings, not quotas. Every entry names its ownership lane.
 ALLOWLIST: dict[str, dict[str, tuple[int, str]]] = {
-    "examples/trajectory/trajectory_build.cuh": {"vector": (1, "CE-PTR-10 example-facing graph migration")},
-    "examples/trajectory/trajectory_query.cuh": {"vector": (6, "CE-PTR-10 caller-owned query views")},
+    "tests/workloads/trajectory/trajectory_build.cuh": {"vector": (1, "CE-PTR-10 example-facing graph migration")},
+    "tests/workloads/trajectory/trajectory_query.cuh": {"vector": (6, "CE-PTR-10 caller-owned query views")},
     "include/Cellerator/compute/operators/graph/forward_candidates.cuh": {"vector": (3, "CE-PTR-10 bounded edge table")},
     "include/Cellerator/compute/operators/graph/forward_prune.cuh": {"vector": (10, "CE-PTR-10 fixed-width graph relation")},
     "include/Cellerator/compute/operators/graph/incremental_insert.cuh": {"vector": (5, "CE-PTR-10 slab assignment relation")},
@@ -78,9 +83,9 @@ def occurrences(path: pathlib.Path) -> dict[str, int]:
 def audit(repo_root: pathlib.Path) -> list[str]:
     failures: list[str] = []
     seen: set[str] = set()
-    for root_name in PRODUCTION_ROOTS:
+    for root_name in (*PRODUCTION_ROOTS, *PACKAGED_WORKLOAD_HEADERS):
         root = repo_root / root_name
-        for path in sorted(root.rglob("*")):
+        for path in ([root] if root.is_file() else sorted(root.rglob("*"))):
             if not path.is_file() or path.suffix not in SOURCE_SUFFIXES:
                 continue
             relative = path.relative_to(repo_root).as_posix()
@@ -232,6 +237,8 @@ def git(repo: pathlib.Path, *args: str) -> bytes:
 
 
 def patch_source(name: str) -> bool:
+    if name in PACKAGED_WORKLOAD_HEADERS or name == "tests/workloads/state_reduce/state_reduce.cu":
+        return True
     return (name.startswith(PATCH_ROOTS) and not name.startswith(PATCH_EXCLUDED)
             and not any(part in {"test", "tests", "third_party", "thirdparty", "vendor"}
                         for part in pathlib.PurePosixPath(name).parts)

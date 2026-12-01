@@ -1,0 +1,16 @@
+set(_regulatory_reuse_source "${CMAKE_CURRENT_LIST_DIR}/regulatory_reuse.cc")
+add_executable(ceSemanticSpineReferenceFixture "${_regulatory_reuse_source}")
+target_compile_definitions(ceSemanticSpineReferenceFixture PRIVATE CELLERATOR_SPINE_REFERENCE_ONLY=1)
+target_compile_features(ceSemanticSpineReferenceFixture PRIVATE cxx_std_20)
+set_target_properties(ceSemanticSpineReferenceFixture PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+
+if(TARGET Cellerator::prepared_relation_cuda)
+    add_executable(ceSemanticSpineDemo "${_regulatory_reuse_source}")
+    target_compile_features(ceSemanticSpineDemo PRIVATE cxx_std_20)
+    target_link_libraries(ceSemanticSpineDemo PRIVATE Cellerator::prepared_relation_cuda CUDA::cudart)
+    set_target_properties(ceSemanticSpineDemo PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+endif()
+
+if(CELLERATOR_BUILD_TESTS)
+    add_test(NAME ceSemanticSpineReferenceFixture COMMAND ceSemanticSpineReferenceFixture)
+endif()

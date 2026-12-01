@@ -1,0 +1,75 @@
+module;
+
+#include <Cellerator/knowledge/perturbation/annotation_crosswalk.hh>
+#include <Cellerator/knowledge/perturbation/binding.hh>
+#include <Cellerator/knowledge/perturbation/projection.hh>
+#include <Cellerator/knowledge/perturbation/routing.hh>
+
+export module cellerator.knowledge.perturbation;
+
+export namespace cellerator::knowledge::perturbation {
+using ::cellerator::knowledge::perturbation::invalid_index;
+using ::cellerator::knowledge::perturbation::Range;
+using ::cellerator::knowledge::perturbation::EntityKind;
+using ::cellerator::knowledge::perturbation::MembershipRole;
+using ::cellerator::knowledge::perturbation::RegulatoryMode;
+using ::cellerator::knowledge::perturbation::CitationKind;
+using ::cellerator::knowledge::perturbation::Entity;
+using ::cellerator::knowledge::perturbation::Membership;
+using ::cellerator::knowledge::perturbation::RegulatoryAssertion;
+using ::cellerator::knowledge::perturbation::Citation;
+using ::cellerator::knowledge::perturbation::SourceArtifact;
+using ::cellerator::knowledge::perturbation::KnowledgeCatalogView;
+using ::cellerator::knowledge::perturbation::BindStatus;
+using ::cellerator::knowledge::perturbation::MatchStatus;
+using ::cellerator::knowledge::perturbation::FeatureKey;
+using ::cellerator::knowledge::perturbation::FeatureAxis;
+using ::cellerator::knowledge::perturbation::AxisPosition;
+using ::cellerator::knowledge::perturbation::RegulatoryCandidate;
+using ::cellerator::knowledge::perturbation::RegulatorySelection;
+using ::cellerator::knowledge::perturbation::RegulatoryRequirements;
+using ::cellerator::knowledge::perturbation::RegulatoryStorage;
+using ::cellerator::knowledge::perturbation::RegulatoryDiagnostics;
+using ::cellerator::knowledge::perturbation::RegulatoryView;
+using ::cellerator::knowledge::perturbation::ComplexNode;
+using ::cellerator::knowledge::perturbation::ComplexRequirements;
+using ::cellerator::knowledge::perturbation::ComplexStorage;
+using ::cellerator::knowledge::perturbation::ComplexStackEntry;
+using ::cellerator::knowledge::perturbation::ComplexView;
+using ::cellerator::knowledge::perturbation::resolve_features;
+using ::cellerator::knowledge::perturbation::regulatory_requirements;
+using ::cellerator::knowledge::perturbation::bind_regulatory;
+using ::cellerator::knowledge::perturbation::complex_requirements;
+using ::cellerator::knowledge::perturbation::bind_complex;
+using ::cellerator::knowledge::perturbation::AnnotationCrosswalkEntry;
+using ::cellerator::knowledge::perturbation::AnnotationCrosswalk;
+using ::cellerator::knowledge::perturbation::AnnotationCrosswalkStorage;
+using ::cellerator::knowledge::perturbation::BoundAnnotationAxis;
+using ::cellerator::knowledge::perturbation::bind_annotation_crosswalk;
+using ::cellerator::knowledge::perturbation::ProjectionAxes;
+using ::cellerator::knowledge::perturbation::ProjectionScope;
+using ::cellerator::knowledge::perturbation::ProjectionStatus;
+using ::cellerator::knowledge::perturbation::project_regulatory;
+using ::cellerator::knowledge::perturbation::RouteAxis;
+using ::cellerator::knowledge::perturbation::RouteCoordinate;
+using ::cellerator::knowledge::perturbation::RoutePosition;
+using ::cellerator::knowledge::perturbation::RouteConditionKind;
+using ::cellerator::knowledge::perturbation::RouteCondition;
+using ::cellerator::knowledge::perturbation::RouteEvidence;
+using ::cellerator::knowledge::perturbation::ParticipantDeclaration;
+using ::cellerator::knowledge::perturbation::MechanismDeclaration;
+using ::cellerator::knowledge::perturbation::RouteDeclarations;
+using ::cellerator::knowledge::perturbation::BoundParticipant;
+using ::cellerator::knowledge::perturbation::MechanismRoute;
+using ::cellerator::knowledge::perturbation::RouteView;
+using ::cellerator::knowledge::perturbation::RouteAxisEntry;
+using ::cellerator::knowledge::perturbation::RouteCode;
+using ::cellerator::knowledge::perturbation::RouteStatus;
+using ::cellerator::knowledge::perturbation::RouteRequirements;
+using ::cellerator::knowledge::perturbation::RouteStorage;
+using ::cellerator::knowledge::perturbation::route_requirements;
+using ::cellerator::knowledge::perturbation::bind_routes;
+using ::cellerator::knowledge::perturbation::routes_for_output;
+using ::cellerator::knowledge::perturbation::routes_match;
+using ::cellerator::knowledge::perturbation::routes_allow_absence_exclusion;
+}

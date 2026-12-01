@@ -241,9 +241,9 @@ into native buffers.
 - **Broader single-cell analysis:** Scanpy and RAPIDS-singlecell remain upstream
   tools for established analysis.
 - **Storage and delivery systems:** dataset storage, sharding, transport, and
-  hosting remain with their owning systems. The retained CellShard component is
-  quasi-deprecated and detached from supported Cellerator builds and installs.
-  Cellerator owns reusable model and numerical interfaces, not dataset custody.
+  hosting remain with their owning systems. The standalone CellShard package
+  lives under `packages/CellShard`. Cellerator owns reusable model and
+  numerical interfaces.
 - **Sequence-grounded representation:** Cellerator owns exact sequence views,
   provenance, and the operations that connect sequence evidence to structured
   numerical execution. Model-specific hypotheses and their scientific

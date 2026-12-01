@@ -2,7 +2,7 @@
 title: "Current implementation"
 ---
 
-Source checked on 30 November 2026. The table links current entry points and
+Source checked on 1 December 2026. The table links current entry points and
 the closest evidence. Each reported result applies to the source, backend,
 inputs and checks in its record. For build and component selection, see the
 [developer reference](developer_reference.qmd).
@@ -20,15 +20,24 @@ inputs and checks in its record. For build and component selection, see the
 | Joint interactions | The experimental factorized CUDA law evaluates two to four ordered or repeated participants with separate sigmoid gate inputs and independent parameter ties. FP16 or FP32 storage feeds FP32 arithmetic and five first-order VJPs. The distinct squared-positive-part gate can omit reads and transfer in a bounded prepared operation. [Factorized interactions](factorized_interactions.qmd) · [Native data](native_data.qmd) | [Factorized correctness and sanitizers](../planning/interaction-layout-proposal-2026-11-02/VALIDATION.md) · [Two-device qualification](../planning/native-data-geometry-2026-11-01/IMPLEMENTATION.md) |
 | Expert dispatch and placement | `Cellerator::conditional` groups supplied selections by exact expert revision and retains occurrence and origin order for combine. Placement chooses among estimated costs and the bounded queue runs caller callbacks. The optional Torch collective sends activations to fixed owners and reverses the exchange for first-order gradients. [Native scheduling](native_scheduling.qmd) · [Distributed execution](distributed_execution.qmd) | [Native scheduler fixture](../tests/framework/native/scheduler_test.cc) · [Distributed execution evidence](distributed_execution.qmd) covers two CPU Gloo ranks and coordinated participation. |
 | CUDA numerical operators | Optional CUDA targets include sparse attention, segmented expert linear, packed embeddings, gate worksets and revision-pinned execution-weight transfer. Each operator specifies precision, buffer ownership and completion. Feature tile mixing adds a bounded SM70 forward and backward path. [CUDA reference](framework_cuda.qmd) | [V100 framework qualification](../planning/v100-framework-2026-10-29/REPORT.md) · [Grouped-linear qualification](../planning/nn-foundation-2026-10-31/grouped_linear/REPORT.md) · [Feature tile mixing](#volta-feature-tile-mixing-2026-11-30) |
-| Native I/O and single-cell methods | Optional `Cellerator::io` presents backed AnnData, indexed RDS, or ordered Matrix Market/MEX through a shared selection and buffer interface. The separate Velocity, Preprocess and CUDA Neighbors components consume native views and provisioned storage. [Native I/O](development/io.md) · [Single-cell methods](development/single-cell-methods.md) | Current I/O source fixtures cover [general reads](../components/io/tests/read.cc), [AnnData](../components/io/tests/anndata.cc), [RDS](../components/rds/tests/indexed_read.cc) and [Matrix Market/MEX](../components/io/matrix_market/tests/read.cc). See the [method validation guide](development/velocity/validation.md) for parity and hardware status. |
+| Native I/O and single-cell workflows | Optional `Cellerator::io` presents backed AnnData, indexed RDS, or ordered Matrix Market/MEX through a shared selection and buffer interface. Host count and statistical reductions and matrix transforms are reusable operations. Preprocessing and CPU RNA velocity are scientific examples. CUDA routed search remains a selectable component. [Native I/O](development/io.md) · [Single-cell workflows](development/single-cell-methods.md) | Current I/O source fixtures cover [general reads](../components/io/tests/read.cc), [AnnData](../components/io/tests/anndata.cc), [RDS](../components/io/rds/tests/indexed_read.cc) and [Matrix Market/MEX](../components/io/matrix_market/tests/read.cc). See the [method validation guide](development/velocity/validation.md) for parity and hardware status. |
 | Experimental execution fields | `ExecutionField` composes prepared Product2 stages on the CPU and supports explicit structure rebinding. Language compilation and JIT integration are maintained in Texo. [Experimental fields](development/experimental-fields.md) · [Texo](https://github.com/tumlinso/Texo) | [Host framework delivery](../planning/framework-push-2026-10-29/DELIVERY.md) gives the dated scope of the experiment. |
 
 ## Native readers and component ownership
 
+The optional [knowledge component](../components/knowledge/) binds reference
+identities and source evidence to ordered model axes. The perturbation
+interface prepares directed candidate pairs, nested complex memberships and
+explicitly declared joint mechanisms with condition reads. The
+[PBMC and TAL1 checks](../examples/regulatory_knowledge/) cover held-out RNA
+prediction on one dataset and exact complex-score derivatives. The
+[CPU equivalence check](../bench/knowledge/) compares the full human regulatory
+support with dense OpenBLAS arithmetic.
+
 Use `import cellerator.io;` for the common matrix interface. Use
 `import cellerator.io.anndata;` or `import cellerator.io.rds;` for the
 format-specific operations. Standalone acquisition through AnnData++ uses
-`import anndatapp;`. The Cellerator AnnData component requires AnnData++ 1.2.1
+`import anndatapp;`. The AnnData provider in Cellerator I/O requires AnnData++ 1.2.1
 for its fixed-rank prepared transfers. The native adapter preserves stored
 types and ordered selections for dense, CSR and CSC host reads when built
 with the appropriate H5AD or Zarr backend. The optional RDS provider covers
@@ -37,8 +46,24 @@ Matrix Market can stream a provisional first pass until it verifies the record
 count at EOF and, for gzip input, the trailer. A verified sidecar also supports
 seekable reads.
 [AnnData buffer contract](development/anndata.md) ·
-[RDS contract](../components/rds/README.md) ·
+[RDS contract](../components/io/rds/README.md) ·
 [Matrix Market provider](../components/io/matrix_market/README.md)
+
+The host Python wheel also provides `io.autoload(paths)`. Its joinable
+native workers can publish a verified FP16 CellShard part while the notebook
+kernel executes another cell. A Dataset retains source precision for direct
+reads and records the evidence for matching cells across sources. Its
+installed C++ components include the progressive session, the native
+CellShard adapter and individually selectable format providers. The
+[I/O guide](development/io.md#open-a-collection-while-it-is-being-prepared)
+describes coverage, precision, cache budgets and portable publication. The
+[notebook test](../tests/bindings/python/test_autoload.py) reads a new part
+from an independent process during unrelated kernel execution. The
+[collection-read test](../tests/bindings/python/test_collection_read.py)
+checks feature permutations, repeated observations, duplicate entries and
+explicit zeros. The [CPU comparison](../bench/execution/streaming/autoload/qualification-2026-12-01.md)
+records first-batch latency, complete cold work, warm replay and retained
+bytes for fixed and adaptive layouts.
 
 CellShard is a separate package under `packages/CellShard`. The early
 November CCell umbrella and the earlier installed Velocity++ adapter belong
@@ -68,6 +93,28 @@ and 29.352 μs with resident-list validation and publication included. Candidate
 generation, packing, upload and result verification were outside these timings.
 The receipt also records focused tests and sanitizer checks.
 [Source hashes, measurements and qualification](../bench/tensor_core/sm70/tile_mix_v100_2026-11-30.json)
+
+## Predictive tile packing and local routing, 2026-11-30
+
+A native fitter can change a source tile's gene rows, outgoing destinations,
+and state-dependent gates. Replaying complete candidate and incumbent routes
+on matched cells tests whether an edit pays for the work it requests. At
+inference each opened tile scores its own prepared menu. The optional SM70
+path consumes resident FP16 features and can score the output of the two-sided
+mixer. A CPU-fitted model matched expected held-out routes and FP16 states on
+a Tesla V100-SXM2. [Training and inference guide](development/predictive-tile-packing.md) ·
+[CPU-to-Volta test](../tests/tensor_core/sm70/predictive_tile_routing_test.cu)
+
+In a 128-tile synthetic catalogue, the joint learner recovered two complementary
+genes. On 64 held-out cells, MSE fell from 0.12744 to 0.08057 against all three
+controls. Mean visits fell from 3 to 2.5 and mean scores rose from 2 to 2.5.
+On one masked PBMC3K target, the replay-qualified packing had MSE 0.25179
+against 0.27630 for a fixed destination chosen on the training data. An earlier
+selection protocol on the same final cells gave 0.31008 for the adaptive model.
+These experiments measure prediction and work counts. Routing latency and
+cross-dataset generalization remain unmeasured.
+[Synthetic controls](../tests/geometry/predictive_tile_packing_test.cc) ·
+[PBMC3K protocol and results](../bench/geometry/predictive_tile_packing/pbmc3k_result.json)
 
 ## Connected gated-product evidence {#native-cellular-geometry-data-2026-11-02}
 

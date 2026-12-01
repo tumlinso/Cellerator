@@ -1,0 +1,280 @@
+{
+  "cells": 512,
+  "split_sizes": {
+    "readout_calibration": 128,
+    "gate_fit": 128,
+    "surrogate_selection": 64,
+    "policy_replay": 64,
+    "final_holdout": 128
+  },
+  "target_source_column_zero_based": 30911,
+  "target_training_support_rank": 64,
+  "screened_non_target_features": 96,
+  "budget": 2,
+  "fanout_cap": 2,
+  "tile_cost": 0.01,
+  "proposed_edits": 48,
+  "single_edits": 32,
+  "paired_edits": 16,
+  "variants": [
+    {
+      "variant": "support_fixed",
+      "mse": 0.340577067413,
+      "mse_plus_tile_cost": 0.350577067413,
+      "mean_opened": 1,
+      "mean_scores": 0,
+      "mean_nonzero_rows_per_opened_tile": 15.9453125,
+      "selection_gain": 0,
+      "proposed_rows": 0,
+      "replay_accepted": false,
+      "replay_priced_improvement": 0,
+      "changed_rows": 0,
+      "selected_counts": [
+        128,
+        0,
+        0,
+        0,
+        0
+      ],
+      "source_membership": [
+        10709,
+        13302,
+        14247,
+        19154,
+        23794,
+        30970,
+        32022,
+        32698,
+        492,
+        1989,
+        5237,
+        5594,
+        11082,
+        11887,
+        21446,
+        22009
+      ],
+      "menu": []
+    },
+    {
+      "variant": "support_routed",
+      "mse": 0.340577067413,
+      "mse_plus_tile_cost": 0.350577067413,
+      "mean_opened": 1,
+      "mean_scores": 0,
+      "mean_nonzero_rows_per_opened_tile": 15.9453125,
+      "selection_gain": 0,
+      "proposed_rows": 0,
+      "replay_accepted": false,
+      "replay_priced_improvement": 0,
+      "changed_rows": 0,
+      "selected_counts": [
+        128,
+        0,
+        0,
+        0,
+        0
+      ],
+      "source_membership": [
+        10709,
+        13302,
+        14247,
+        19154,
+        23794,
+        30970,
+        32022,
+        32698,
+        492,
+        1989,
+        5237,
+        5594,
+        11082,
+        11887,
+        21446,
+        22009
+      ],
+      "menu": []
+    },
+    {
+      "variant": "eligible_edits_fixed",
+      "mse": 0.340577067413,
+      "mse_plus_tile_cost": 0.350577067413,
+      "mean_opened": 1,
+      "mean_scores": 0,
+      "mean_nonzero_rows_per_opened_tile": 15.9453125,
+      "selection_gain": 0,
+      "proposed_rows": 0,
+      "replay_accepted": false,
+      "replay_priced_improvement": 0,
+      "changed_rows": 0,
+      "selected_counts": [
+        128,
+        0,
+        0,
+        0,
+        0
+      ],
+      "source_membership": [
+        10709,
+        13302,
+        14247,
+        19154,
+        23794,
+        30970,
+        32022,
+        32698,
+        492,
+        1989,
+        5237,
+        5594,
+        11082,
+        11887,
+        21446,
+        22009
+      ],
+      "menu": []
+    },
+    {
+      "variant": "eligible_edits_routed",
+      "mse": 0.251790685303,
+      "mse_plus_tile_cost": 0.271478185303,
+      "mean_opened": 1.96875,
+      "mean_scores": 2,
+      "mean_nonzero_rows_per_opened_tile": 15.8571428571,
+      "selection_gain": 0.025428220597,
+      "proposed_rows": 2,
+      "replay_accepted": true,
+      "replay_priced_improvement": 0.0291683333951,
+      "changed_rows": 2,
+      "selected_counts": [
+        128,
+        45,
+        79,
+        0,
+        0
+      ],
+      "source_membership": [
+        10709,
+        13302,
+        14247,
+        19154,
+        27681,
+        30970,
+        32022,
+        32698,
+        10551,
+        1989,
+        5237,
+        5594,
+        11082,
+        11887,
+        21446,
+        22009
+      ],
+      "menu": [
+        2,
+        1
+      ]
+    }
+  ],
+  "seed_only_mse": 0.340577067413,
+  "posthoc_oracle_mse": 0.121638872804,
+  "fixed_extra_tile": {
+    "destination": 1,
+    "mse": 0.276295916543,
+    "mse_plus_tile_cost": 0.296295916543,
+    "mean_opened": 2,
+    "mean_scores": 1
+  },
+  "fixture_sha256": "89a96f1beaa2dd83a687666d3f19a4513ac27a2a2d12581fcd77afed7ea653a1",
+  "fixture_manifest": "tests/live/fixture/pbmc3k_quantitative_v1.json",
+  "heldout_source_rows_u32le_sha256": "6e4427821d61dac82b97604a925c2ad68d34d0630aa0e7c83c662354aeb70cc9",
+  "scope": "Single masked target on a computational fixture, with one deterministic split. Accuracy only.",
+  "protocol": {
+    "normalization": "log1p(10000 * count / sum_of_non_target_counts)",
+    "baseline": "Greedy Jaccard grouping on training detection support",
+    "readout": "Frozen ridge regression per acquired tile with a training-mean fallback",
+    "candidate_tiles": 4
+  },
+  "repository_base": "0b0932a8183fea99a52a0671f6b821c84862b92e",
+  "compiler": "Ubuntu clang version 18.1.3 (1ubuntu1)",
+  "source_sha256": {
+    "bench/geometry/predictive_tile_packing/pbmc3k_pilot.cc": "1660a6cd8442003c46fbaeac9b7e7d446a8e553aea59719f5553b781d76510a7",
+    "bench/geometry/predictive_tile_packing/run_pbmc3k_pilot.sh": "d5b19a58b92583b86e34718e28f75b2b96f44b8b7c30108eebb78ff5d7a7968d",
+    "include/Cellerator/common/compiler_annotations.hh": "6b0bed93bfcae57aeec6cced9fec380ac2c33b136a384a51468724eab1816ae6",
+    "include/Cellerator/geometry/discovery/gene_candidate_hash.cuh": "45b6361f58c6bd9071d5fad16eba2977f7739218f059cf10ad7aea964b6246df",
+    "include/Cellerator/geometry/packing/predictive_tiles.hh": "fad964b247f50fa37481dc0a0a2c7811da1e7566a0e88f37e79b300eadc2da04",
+    "include/Cellerator/geometry/packing/tile_member_proposals.hh": "c6f3b71b7e71b2f8fc1e851ab947e6dfc887ef382442952c2667ca19c6d06fca",
+    "include/Cellerator/geometry/packing/tile_packing_replay.hh": "b0d4dd80fd87353e22b0a6222637f26b7f6bb6673149fce2064a44bb6e48db13",
+    "include/Cellerator/geometry/packing/tile_route_probes.hh": "200a84aaf18b77a88201d28a784ac63307f401b37711d3a0040bdb2f22750437",
+    "include/Cellerator/ops/routing/tile_router.hh": "08b4deb86fd96e206ef26fe00084fff55b809f4b488233d88d961bd44e6c18bb",
+    "include/Cellerator/tensor/base/compressed.hh": "05aa649d4723bae0c3ba3fecc1ae78fe0964b83a97e3e690fa6f89ca5e1dc5d8",
+    "src/geometry/packing/predictive_tiles.cc": "d09cc498847b7c88e3388742c8841e1936077fde9ea67161b59de80b0f3f6845",
+    "src/geometry/packing/tile_member_proposals.cc": "968bc1313bc81a269a658fc261998f04ccf8e96e6262d3e601e5067998f9f36d",
+    "src/geometry/packing/tile_membership_rules.hh": "78745e7a428fb1af2be1b90f501ffc7149038a8385fd6ecfaa48253294d71de6",
+    "src/geometry/packing/tile_packing_replay.cc": "7d5a7022193f4373d1dcf3dd813c9b6974c2ad1e6a177a0ccf03bb6c4725b9ae",
+    "src/geometry/packing/tile_route_probes.cc": "0bcffbc4764384affd80c9068841c024ff5ecd7bd253b244fa90ee17f0395cfe",
+    "src/ops/routing/tile_router.cc": "b120d44789876d7090c992330ebc4f7c9df7d2649ec3b8ff1fd5579e1a279d52",
+    "tests/live/fixture/pbmc3k_quantitative_v1.json": "7efcee658d359cdf469715e456f00d7666b80228ff250e0d94ec64460a17b70b"
+  },
+  "historical_sensitivity": {
+    "origin": "Pre-replay exploratory native C++ run on the same fixture before splitting the selection pool for installed-policy replay.",
+    "earlier_pilot_sha256": "9fd8516b24a5a080f50edd777a891da90dc93a3edcd6f3e2281c441478893e50",
+    "same_final_holdout": true,
+    "heldout_source_rows_u32le_sha256": "6e4427821d61dac82b97604a925c2ad68d34d0630aa0e7c83c662354aeb70cc9",
+    "split_sizes": {
+      "readout_calibration": 128,
+      "gate_fit": 128,
+      "surrogate_selection": 128,
+      "installed_policy_replay": 0,
+      "final_holdout": 128
+    },
+    "protocol": "Installed each surrogate-selected policy directly. The current run divides the original 128 surrogate-selection cells between selection and replay.",
+    "interpretation": "The earlier learned packing with state-dependent routing had higher MSE than its selected fixed route. Both runs used the same final cells and show sensitivity to the training and qualification protocol.",
+    "variants": [
+      {
+        "variant": "support_fixed",
+        "mse": 0.276295916543,
+        "mse_plus_tile_cost": 0.296295916543,
+        "mean_opened": 2,
+        "mean_scores": 1,
+        "changed_rows": 0,
+        "menu": [
+          1
+        ]
+      },
+      {
+        "variant": "support_routed",
+        "mse": 0.340577067413,
+        "mse_plus_tile_cost": 0.350577067413,
+        "mean_opened": 1,
+        "mean_scores": 0,
+        "changed_rows": 0,
+        "menu": []
+      },
+      {
+        "variant": "eligible_edits_fixed",
+        "mse": 0.276295916543,
+        "mse_plus_tile_cost": 0.296295916543,
+        "mean_opened": 2,
+        "mean_scores": 1,
+        "changed_rows": 0,
+        "menu": [
+          1
+        ]
+      },
+      {
+        "variant": "eligible_edits_routed",
+        "mse": 0.310077928138,
+        "mse_plus_tile_cost": 0.329531053138,
+        "mean_opened": 1.9453125,
+        "mean_scores": 2,
+        "changed_rows": 1,
+        "menu": [
+          2,
+          4
+        ]
+      }
+    ]
+  }
+}

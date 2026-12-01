@@ -54,7 +54,7 @@ def main() -> int:
     import torch
 
     candidates = list(package.rglob("*.py"))
-    candidates += list((root / "examples/nn_foundation").glob("*.py"))
+    candidates += list((root / "tests/framework/nn_foundation").glob("*.py"))
     candidates += list((root / "tests/framework").glob(args.pattern))
     candidates += [root / "python/cellerator/nn.py", Path(__file__).resolve()]
     hashes = {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()

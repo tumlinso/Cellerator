@@ -10,6 +10,7 @@ using namespace cellerator::execution::streaming;
 using cellerator::memory::status;
 using cellerator::layout::SlicedEllRow;
 using cellerator::layout::SlicedEllSlice;
+namespace io = cellerator::io;
 
 namespace {
 
@@ -83,6 +84,97 @@ struct Scratch {
     int32_t index[16]{};
     uint32_t offset[8]{};
     SparseBuffers buffers() noexcept { return {data,index,offset,sizeof(data),sizeof(index),sizeof(offset)}; }
+};
+
+struct CommonSource {
+    Source payload{};
+    unsigned preparations = 0, length_queries = 0, max_seek_cells = 0;
+    uint64_t next = 0;
+    bool column = false, stale = false, pause = false, bad = false;
+
+    static io::MatrixInfo info(bool column) noexcept {
+        const io::AxisInfo cells{10, io::AxisRole::cells}, features{9, io::AxisRole::features};
+        return {column ? 3u : 4u, column ? 4u : 3u, 27, column ? features : cells,
+                column ? cells : features, column ? io::Layout::csc : io::Layout::csr,
+                io::ScalarType::f64, io::ScalarType::i32, io::ScalarType::u32};
+    }
+
+    io::Range major(io::Block b) const noexcept { return column ? b.columns : b.rows; }
+
+    static io::Status prepare(void *context, io::Block b, io::ReadPlan *plan,
+                              io::ReadCounters *stats) noexcept {
+        auto &s = *static_cast<CommonSource *>(context);
+        ++s.preparations;
+        const auto r = s.major(b);
+        if (s.max_seek_cells && r.count > s.max_seek_cells) return io::Status::capacity;
+        const size_t entries = offsets[r.first+r.count]-offsets[r.first];
+        *plan = {b, s.stale ? 26u : 27u, entries, entries*sizeof(double), entries*sizeof(int32_t),
+                 size_t(r.count+1)*sizeof(uint32_t), {r.first+17}};
+        if (stats) *stats = {1, 13, 0, 0, 0, 0, io::backend_reads_valid | io::backend_bytes_valid};
+        return io::Status::ok;
+    }
+
+    static io::Status lengths(void *context, io::Range r, uint64_t *length, size_t cap,
+                              io::ReadCounters *stats) noexcept {
+        auto &s = *static_cast<CommonSource *>(context);
+        ++s.length_queries;
+        if (stats) *stats = {1, 7, 0, 0, 0, 0, io::backend_reads_valid | io::backend_bytes_valid};
+        return Source::lengths(&s.payload, {r.first, r.count}, length, cap) == status::success
+            ? io::Status::ok : io::Status::capacity;
+    }
+
+    static io::Status read(void *context, const io::ReadPlan &plan, io::Destination dst,
+                           io::MatrixView *view, io::ReadCounters *stats) noexcept {
+        auto &s = *static_cast<CommonSource *>(context);
+        const auto b = dst.buffers;
+        if (b.value_bytes < plan.value_bytes || b.index_bytes < plan.index_bytes ||
+            b.offset_bytes < plan.offset_bytes) return io::Status::capacity;
+        const auto r = s.major(plan.block);
+        if (plan.provider[0] != r.first+17) return io::Status::stale;
+        const auto m = info(s.column);
+        const SparseBuffers buffers{b.values, b.indices, b.offsets,
+                                    plan.value_bytes, plan.index_bytes, plan.offset_bytes};
+        ReadStats unused{};
+        if (Source::read(&s.payload, {r.first, r.count}, buffers, &unused) != status::success)
+            return io::Status::invalid_data;
+        const auto verification = r.first+r.count == 4
+            ? io::Validation::source_verified : io::Validation::slice_verified;
+        *view = {plan.block, m.layout, m.value, m.index, m.offset, verification,
+                 b.values, b.indices, b.offsets, 0, 0, plan.entries};
+        if (stats) {
+            *stats = {1, 0, 23, 0, 0, 0, io::backend_reads_valid | io::encoded_bytes_valid};
+            if (!r.first) {
+                stats->decoded_bytes = 31;
+                stats->valid |= io::decoded_bytes_valid;
+            }
+        }
+        return io::Status::ok;
+    }
+
+    static io::Status next_block(void *context, uint64_t max_rows, io::Destination b,
+                                 io::MatrixView *view, io::ReadCounters *stats) noexcept {
+        auto &s = *static_cast<CommonSource *>(context);
+        if (s.bad) return io::Status::invalid_data;
+        if (s.pause) {
+            s.pause = false;
+            return io::Status::not_ready;
+        }
+        if (s.next == 4) return io::Status::end;
+        uint64_t count = max_rows < 2 ? max_rows : 2;
+        if (count > 4-s.next) count = 4-s.next;
+        io::ReadPlan plan{};
+        const io::Range r{s.next, count};
+        const auto block = s.column ? io::Block{{0,3},r} : io::Block{r,{0,3}};
+        prepare(context, block, &plan, nullptr);
+        const auto result = read(context, plan, b, view, stats);
+        if (result == io::Status::ok) s.next += count;
+        return result;
+    }
+
+    io::Source adapter(bool seek, bool forward, bool early = false) noexcept {
+        return {this, info(column), {}, seek ? prepare : nullptr, seek ? read : nullptr,
+                forward ? next_block : nullptr, early ? lengths : nullptr};
+    }
 };
 
 void native_and_drain() {
@@ -201,6 +293,184 @@ void sell_plan_and_failure() {
     require(queue.release(ticket) == status::success && queue.drain(), "release invalid column");
 }
 
+void common_seek() {
+    FetchQueue queue;
+    Worker worker;
+    CommonSource source;
+    source.column = true;
+    Scratch raw;
+    FetchRun runs[4]{};
+    io::ReadPlan plans[4]{};
+    FetchWorkspace workspace{{}, runs, 2};
+    workspace.plans = plans; workspace.plan_capacity = 2;
+    const FetchSlotStorage slot{raw.buffers()};
+    FetchOptions options;
+    options.record_source_counters = true;
+    uint64_t clock = 0;
+    const FetchClock timer{&clock, [](void *p) noexcept { return ++*static_cast<uint64_t *>(p); }};
+    require(queue.prepare_io(source.adapter(true, false), worker.worker(), timer, options, workspace, &slot, 1)
+                == status::success,
+            "prepare common CSC with the cell axis as columns");
+    const CellRange requested[]{{2,1},{0,1},{1,1},{2,1}};
+    SlicedEllRow map[4]{};
+    FetchTicket ticket{};
+    auto *alias = reinterpret_cast<SlicedEllRow *>(raw.data);
+    require(queue.fetch({requested,4,11,22,alias,4}, &ticket) == status::invalid_argument &&
+            source.preparations == 0, "reject row map overlapping a slot before reading");
+    const FetchRequest request{requested,4,11,22,map,4};
+    require(queue.fetch(request, &ticket) == status::success, "submit common ranges");
+    worker.finish();
+    const auto report = queue.poll(ticket);
+    const auto &batch = report.batch;
+    require(report.state == FetchState::ready && batch.source_generation == 27 && batch.time.queue_ns &&
+            batch.source.feature_axis == 9 && batch.required.runs == 2 && batch.required.entries == 8 &&
+            source.preparations == 2 && source.payload.reads == 2 &&
+            source.payload.order[0] == 0 && source.payload.order[1] == 2,
+            "coalesce adjacent logical runs, size separately, then read in source order");
+    require(raw.offset[0] == 0 && raw.offset[1] == 2 && raw.offset[2] == 3 && raw.offset[3] == 6 &&
+            raw.offset[4] == 8 && raw.data[0] == 0 && raw.data[2] == 7 && raw.data[6] == 0 &&
+            map[0].source_cell == 2 && map[3].source_cell == 2 &&
+            map[0].logical_position == 22 && map[3].logical_position == 25,
+            "repeat occurrences and their native values survive coalescing");
+    const auto &stats = batch.source_phases;
+    require(stats.sizing.calls == 2 && stats.sizing.elapsed_ns &&
+            stats.sizing.counters.backend_bytes == 26 &&
+            stats.sizing.counters.valid == (io::backend_reads_valid | io::backend_bytes_valid) &&
+            stats.payload.calls == 2 && stats.payload.counters.encoded_bytes == 46 &&
+            stats.payload.counters.valid == (io::backend_reads_valid | io::encoded_bytes_valid) &&
+            stats.payload.counters.decoded_bytes == 0,
+            "phase counters aggregate only when available for every call");
+
+    require(queue.release(ticket) == status::success, "release common ranges");
+    source.stale = true;
+    require(queue.fetch(request, &ticket) == status::success, "submit stale plan");
+    worker.finish();
+    const auto stale = queue.poll(ticket);
+    require(stale.state == FetchState::failed && stale.status == status::generation_clear_required &&
+            stale.io_status == io::Status::stale && !stale.batch.native.values && source.payload.reads == 2,
+            "stale plan rejected before payload");
+    require(queue.release(ticket) == status::success && queue.drain(), "release stale plan");
+    source.stale = false;
+    source.max_seek_cells = 2;
+    workspace.run_capacity = 4; workspace.plan_capacity = 4;
+    require(queue.prepare_io(source.adapter(true,false), worker.worker(), timer, options, workspace, &slot, 1)
+                == status::success && queue.fetch(request, &ticket) == status::success,
+            "admit seekable request with a provider reply limit");
+    worker.finish();
+    const auto limited = queue.poll(ticket);
+    require(limited.state == FetchState::ready && limited.batch.required.runs == 4 &&
+            limited.batch.source_phases.sizing.calls == 6 && limited.batch.source_phases.payload.calls == 4 &&
+            raw.offset[4] == 8 && raw.data[6] == 0 &&
+            queue.release(ticket) == status::success && queue.drain(),
+            "provider capacity rejection retries original runs before payload");
+}
+
+void common_forward() {
+    FetchQueue queue;
+    Worker worker;
+    CommonSource source;
+    Scratch raw[2];
+    const FetchSlotStorage slots[2]{{raw[0].buffers()}, {raw[1].buffers()}};
+    require(queue.prepare_io(source.adapter(false, true), worker.worker(), {}, {FetchFormat::native,2}, {},
+                          slots, 2) == status::success, "prepare forward-only source");
+    FetchTicket first{}, next{};
+    SlicedEllRow map[4]{}, next_map[4]{};
+    require(queue.fetch({}, &first) == status::unsupported_domain, "forward source rejects seeks");
+    require(queue.fetch_next({4,0,14,map,4}, &first) == status::success &&
+            queue.fetch_next({4,1,16,next_map,4}, &next) == status::capacity_exceeded,
+            "forward submission waits for actual prior range");
+    worker.finish();
+    const auto a = queue.poll(first);
+    require(a.state == FetchState::ready && a.batch.forward_range.first == 0 &&
+            a.batch.forward_range.count == 2 && a.batch.required.entries == 4 &&
+            a.batch.validation == io::Validation::slice_verified && a.batch.row_map[1].logical_position == 15,
+            "publish short provisional range and actual logical positions");
+    require(a.batch.source_phases.payload.counters.valid == 0,
+            "backend counters are opt-in");
+    require(queue.fetch_next({4,1,16,map,4}, &next) == status::invalid_argument,
+            "live row-map lease cannot be shared by another fetch");
+    source.pause = true;
+    require(queue.fetch_next({4,1,16,next_map,4}, &next) == status::success, "admit pending forward read");
+    worker.finish();
+    const auto pending = queue.poll(next);
+    require(pending.state == FetchState::not_ready && pending.io_status == io::Status::not_ready &&
+            !pending.batch.native.values && queue.release(next) == status::success,
+            "provider pending is a releasable result without a view");
+    require(queue.fetch_next({4,1,16,next_map,4}, &next) == status::success, "retry pending forward read");
+    worker.finish();
+    const auto b = queue.poll(next);
+    require(b.state == FetchState::ready && b.batch.forward_range.first == 2 &&
+            b.batch.forward_range.count == 2 && b.batch.validation == io::Validation::source_verified &&
+            b.batch.row_map[1].source_cell == 3 && b.batch.row_map[1].logical_position == 17 &&
+            static_cast<const uint32_t *>(b.batch.native.offsets)[2] == 2 &&
+            a.batch.native.values != b.batch.native.values &&
+            static_cast<const double *>(a.batch.native.values)[0] == 7,
+            "ready slot stays borrowed while next range including an empty cell loads");
+    require(queue.release(first) == status::success && queue.release(next) == status::success,
+            "release forward ranges");
+    require(queue.fetch_next({1,2,18,map,4}, &next) == status::success, "admit end-of-file fetch");
+    worker.finish();
+    const auto end = queue.poll(next);
+    require(end.state == FetchState::end && end.io_status == io::Status::end &&
+            !end.batch.native.values && queue.release(next) == status::success, "end reports no view");
+    source.bad = true;
+    require(queue.fetch_next({1,2,18,map,4}, &next) == status::success, "admit failed verification");
+    worker.finish();
+    require(queue.poll(next).io_status == io::Status::invalid_data &&
+            queue.fetch_next({1,2,18,map,4}, &first) == status::invalid_state &&
+            queue.release(next) == status::success && queue.drain(),
+            "fatal source failure stops the forward queue");
+}
+
+void common_sell() {
+    FetchQueue queue;
+    Worker worker;
+    CommonSource source;
+    Scratch raw;
+    FetchRun run[1]{};
+    io::ReadPlan plan[1]{};
+    unsigned lengths[4]{}, order[4]{};
+    uint64_t source_lengths[4]{};
+    SlicedEllRow logical[4]{}, map[4]{};
+    SlicedEllSlice slices[2]{};
+    alignas(32) unsigned char packet[96]{};
+    FetchSlotStorage slot{{}, packet, sizeof(packet)};
+    FetchOptions options{FetchFormat::sliced_ell,1,{2,4,false,true},true};
+    const FetchWorkspace work{raw.buffers(),run,1,lengths,order,source_lengths,logical,4,slices,2,plan,1};
+    const CellRange r{0,2};
+    FetchTicket ticket{};
+    require(queue.prepare_io(source.adapter(true,false,true), worker.worker(), {}, options, work, &slot, 1)
+                == status::success && queue.fetch({&r,1,0,0,map,4}, &ticket) == status::success,
+            "admit common seekable SELL");
+    worker.finish();
+    const auto seek = queue.poll(ticket);
+    require(seek.state == FetchState::ready && seek.batch.source_phases.lengths.calls == 1 &&
+            seek.batch.source_phases.lengths.counters.backend_bytes == 7 &&
+            seek.batch.source_phases.sizing.counters.backend_bytes == 13 &&
+            seek.batch.packet_layout.bytes() == 96 && queue.release(ticket) == status::success &&
+            queue.drain(), "common SELL keeps length, probe and payload counters distinct");
+
+    slot.packet_bytes = 32;
+    require(queue.prepare_io(source.adapter(false,true), worker.worker(), {}, options, work, &slot, 1)
+                == status::success && queue.fetch_next({4,0,0,map,4}, &ticket) == status::success,
+            "admit a forward SELL slot without room for payload");
+    worker.finish();
+    const auto short_slot = queue.poll(ticket);
+    require(short_slot.state == FetchState::failed && short_slot.status == status::capacity_exceeded &&
+            !short_slot.batch.packet_data && source.next == 0 && queue.release(ticket) == status::success &&
+            queue.drain(), "capacity failure leaves the forward cursor available for retry");
+    slot.packet_bytes = sizeof(packet);
+    require(queue.prepare_io(source.adapter(false,true), worker.worker(), {}, options, work, &slot, 1)
+                == status::success && queue.fetch_next({4,0,0,map,4}, &ticket) == status::success,
+            "admit the sufficient forward SELL slot");
+    worker.finish();
+    const auto forward = queue.poll(ticket);
+    require(forward.state == FetchState::ready && forward.batch.packet_layout.bytes() == 96 &&
+            forward.batch.forward_range.count == 2 && map[0].source_cell == 0 &&
+            map[1].source_cell == 1 && queue.release(ticket) == status::success,
+            "forward SELL uses decoded offsets without seeking");
+}
+
 void placement() {
     PacketPlacement p{};
     require(place_packet(100,60,40,true,10,&p) == status::success &&
@@ -259,12 +529,73 @@ void tune_useful_windows() {
     require(observe(1000) == FetchTuneDecision::unchanged, "bounded trials");
 }
 
+void tune_queue() {
+    using namespace cellerator::execution::tuning;
+    FetchQueue queue;
+    Worker worker;
+    Source source;
+    Scratch raw[2];
+    FetchRun runs[1]{};
+    const FetchSlotStorage slots[2]{{raw[0].buffers()}, {raw[1].buffers()}};
+    require(queue.prepare(source.adapter(false), worker.worker(), {}, {}, {{},runs,1}, slots, 2)
+                == status::success,
+            "prepare tunable queue");
+    FetchTuneOptions opts;
+    opts.adaptive = true;
+    opts.minimum_batches = 1;
+    opts.may_reorder = true;
+    opts.split_threshold = 64;
+    size_t copy_minimum = 0;
+    const FetchCopySchedule copy{&copy_minimum, [](void *p, size_t n) noexcept {
+        *static_cast<size_t *>(p) = n;
+    }};
+    require(queue.enable_tuning(opts, SIZE_MAX, copy) == status::success && copy_minimum == SIZE_MAX,
+            "bind the initial copy policy");
+    const auto initial = queue.schedule_revision();
+    const CellRange r{0,1};
+    SlicedEllRow row0{}, row1{};
+    const FetchRequest a{&r,1,0,0,&row0,1}, b{&r,1,1,1,&row1,1};
+    FetchTicket first{}, second{};
+    const auto window = [&](uint64_t ns) {
+        return FetchWindow{queue.schedule_revision(),ns,1,1,1,0,0,128,0,0};
+    };
+    require(queue.fetch(a, &first) == status::success && queue.fetch(b, &second) == status::capacity_exceeded &&
+            queue.observe(window(1000)) == FetchTuneDecision::unchanged, "one baseline slot, no mid-window change");
+    worker.finish();
+    require(queue.poll(first).batch.schedule_revision == initial &&
+            queue.observe(window(1000)) == FetchTuneDecision::unchanged &&
+            queue.release(first) == status::success &&
+            queue.observe(window(1000)) == FetchTuneDecision::trial && queue.schedule_revision() != initial,
+            "release leased tickets before applying the trial");
+    const auto trial = queue.schedule_revision();
+    require(queue.fetch(a, &first) == status::success && queue.fetch(b, &second) == status::success,
+            "apply lookahead to subsequent requests");
+    worker.finish();
+    require(queue.poll(first).batch.schedule_revision == trial &&
+            queue.release(first) == status::success, "first trial ticket records its policy");
+    worker.finish();
+    require(queue.poll(second).batch.schedule_revision == trial &&
+            queue.release(second) == status::success, "second trial ticket records its policy");
+    require(queue.observe(window(850)) == FetchTuneDecision::accepted &&
+            queue.observe(window(850)) == FetchTuneDecision::trial && copy_minimum == 64,
+            "copy hook applies the next eligible trial");
+    require(queue.observe(window(1000)) == FetchTuneDecision::restored && copy_minimum == SIZE_MAX,
+            "copy hook restores the stable policy when the trial is slower");
+    require(queue.configure(1,false) == status::success && !queue.schedule_revision() &&
+            queue.observe(window(850)) == FetchTuneDecision::unchanged && queue.drain(),
+            "manual policy ends tuning");
+}
+
 } // namespace
 
 int main() {
     native_and_drain();
     sell_plan_and_failure();
+    common_seek();
+    common_forward();
+    common_sell();
     placement();
     packet_cuts();
     tune_useful_windows();
+    tune_queue();
 }

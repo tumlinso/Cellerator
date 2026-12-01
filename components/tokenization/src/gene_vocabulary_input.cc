@@ -3,13 +3,13 @@
 namespace cellerator::tokenization {
 
 GeneVocabulary GeneVocabulary::from_catalog(
-    const biology::GeneAnnotation& annotation, GeneVocabularyMetadata metadata,
+    const knowledge::annotation::GeneAnnotation& annotation, GeneVocabularyMetadata metadata,
     unknown_identity_policy unknown_policy, std::optional<std::int64_t> unknown_token_id) {
     return from_catalog(annotation.catalog(), std::move(metadata), unknown_policy, unknown_token_id);
 }
 
 GeneVocabulary GeneVocabulary::from_catalog(
-    biology::GeneCatalog catalog, GeneVocabularyMetadata metadata,
+    knowledge::annotation::GeneCatalog catalog, GeneVocabularyMetadata metadata,
     unknown_identity_policy unknown_policy, std::optional<std::int64_t> unknown_token_id) {
     std::vector<GeneVocabularyEntry> records;
     records.reserve(catalog.count);

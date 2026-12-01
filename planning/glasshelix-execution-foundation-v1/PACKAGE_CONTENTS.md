@@ -21,6 +21,9 @@ MANIFEST.sha256
 PACKAGE_CONTENTS.md
 README.md
 basis/accepted_architecture.md
+consumer/CMakeLists.txt
+consumer/README.md
+consumer/combinatorial_consumer.cc
 contracts/include/Cellerator/native_foundation.hh
 evidence/local_validation.json
 evidence/native_plan_validation.json
