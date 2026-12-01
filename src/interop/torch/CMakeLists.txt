@@ -236,15 +236,6 @@ if(CELLERATOR_BUILD_TESTS)
     endif()
 endif()
 
-if(CELLERATOR_BUILD_TORCH_EXAMPLES)
-    if(NOT CELLERATOR_ENABLE_CELLSHARD OR NOT TARGET CellShard::runtime)
-        message(FATAL_ERROR
-            "CELLERATOR_BUILD_TORCH_EXAMPLES requires CELLERATOR_ENABLE_CELLSHARD")
-    endif()
-    add_subdirectory(${PROJECT_SOURCE_DIR}/examples/torch
-        ${PROJECT_BINARY_DIR}/examples/torch)
-endif()
-
 set_property(TARGET cellerator_torch_runtime PROPERTY EXPORT_NAME torch_runtime)
 set_property(TARGET cellerator_torch_native_views PROPERTY EXPORT_NAME torch_native_views)
 set_property(TARGET cellerator_torch_program_ops PROPERTY EXPORT_NAME torch_program_ops)

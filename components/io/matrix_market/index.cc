@@ -137,20 +137,39 @@ Status validate(int fd, const Header &expected, const IndexHeader &h) noexcept {
 }
 
 struct Writer {
-    Writer(int output, int group_file) noexcept : output(output), group_file(group_file) {}
+    Writer(int output, int group_file, IndexOptions options) noexcept
+        : output(output), group_file(group_file), options(options) {}
 
     int output, group_file;
-    uint64_t checkpoints = 0, groups = 0;
+    IndexOptions options;
+    uint64_t used = sizeof(IndexHeader), checkpoints = 0, groups = 0;
     uLong crc = 0;
-    bool failed = false;
+    Status failure = Status::ok;
     Group pending[2048];
     size_t count = 0;
 
-    bool append(const void *data, size_t bytes) noexcept {
-        if (!write_all(output, data, bytes)) {
-            failed = true;
+    bool stopped() noexcept {
+        if (!options.should_stop || !options.should_stop(options.stop_context)) return false;
+        failure = Status::end;
+        return true;
+    }
+
+    bool write(int fd, const void *data, size_t bytes) noexcept {
+        if (stopped()) return false;
+        if (bytes > options.maximum_disk_bytes-used) {
+            failure = Status::capacity;
             return false;
         }
+        if (!write_all(fd, data, bytes)) {
+            failure = errno == ENOSPC || errno == EDQUOT ? Status::capacity : Status::io_error;
+            return false;
+        }
+        used += bytes;
+        return true;
+    }
+
+    bool append(const void *data, size_t bytes) noexcept {
+        if (!write(output, data, bytes)) return false;
         crc = crc32_z(crc, static_cast<const Bytef*>(data), bytes);
         return true;
     }
@@ -158,7 +177,7 @@ struct Writer {
     bool flush() noexcept {
         if (!count) return true;
         const size_t bytes = count*sizeof(Group);
-        const bool ok = group_file == output ? append(pending, bytes) : write_all(group_file, pending, bytes);
+        const bool ok = group_file == output ? append(pending, bytes) : write(group_file, pending, bytes);
         count = 0;
         return ok;
     }
@@ -198,12 +217,17 @@ Status scan_groups(Text &text, Axis axis, Writer &writer, IndexHeader *index) no
     const uint64_t majors = major_count(h);
     uint64_t group_at, bytes;
     if (!extent(majors, writer.checkpoints, &group_at, &bytes)) return Status::capacity;
+    const uint64_t groups_bytes = bytes-group_at;
+    const uint64_t budget = writer.options.maximum_disk_bytes;
+    if (bytes > budget || (writer.group_file != writer.output && groups_bytes > budget-bytes))
+        return Status::capacity;
     NumericLocale locale;
     if (!locale.prepare(h.value)) return Status::capacity;
 
     uint64_t entries = 0, previous = 0;
     Entry entry{};
     while ((st = next_entry(text, h, locale.value, &entry)) == Status::ok) {
+        if (!(entries & 1023u) && writer.stopped()) return Status::end;
         if (entries == h.entries) return Status::invalid_data;
         if (entries && entry.major < previous) return Status::unsupported;
         if (!writer.push_through(entry.major, {entry.offset, entries})) return Status::io_error;
@@ -225,8 +249,10 @@ Status scan_groups(Text &text, Axis axis, Writer &writer, IndexHeader *index) no
 
 Status make_index(int fd, const Stamp &source, bool gzip, const char *path,
                   IndexOptions options, ReadCounters *counters) noexcept {
+    if (options.maximum_disk_bytes < sizeof(IndexHeader)) return Status::capacity;
+    if (options.should_stop && options.should_stop(options.stop_context)) return Status::end;
     Temporary output, spool;
-    if (!output.create(path)) return Status::io_error;
+    if (!output.create(path)) return errno == ENOSPC || errno == EDQUOT ? Status::capacity : Status::io_error;
     if (gzip) {
         if (!spool.create(path) || unlink(spool.name)) return Status::io_error;
         spool.linked = false;
@@ -235,7 +261,7 @@ Status make_index(int fd, const Stamp &source, bool gzip, const char *path,
     if (!write_all(output.file.fd, &header, sizeof(header))) return Status::io_error;
     header.tag = index_tag; header.version = index_version;
     header.source = source; header.gzip = gzip;
-    Writer writer{output.file.fd, gzip ? spool.file.fd : output.file.fd};
+    Writer writer{output.file.fd, gzip ? spool.file.fd : output.file.fd, options};
     Text text;
     GzipScan scan;
     if (gzip) {
@@ -256,13 +282,14 @@ Status make_index(int fd, const Stamp &source, bool gzip, const char *path,
             counters->valid = backend_reads_valid | backend_bytes_valid;
         }
     }
-    if (writer.failed) return Status::io_error;
+    if (writer.failure != Status::ok) return writer.failure;
     if (st != Status::ok) return st;
     if (lseek(output.file.fd, 0, SEEK_SET) != 0 || !write_all(output.file.fd, &header, sizeof(header)) ||
         fsync(output.file.fd)) return Status::io_error;
     Stamp now{};
     if (!file_stamp(fd, &now)) return Status::io_error;
     if (!same_stamp(now, source)) return Status::stale;
+    if (writer.stopped()) return Status::end;
     return link(output.name, path) ? Status::io_error : Status::ok;
 }
 

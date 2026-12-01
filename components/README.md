@@ -1,5 +1,8 @@
 # Cellerator components
 
+The [biological knowledge component](knowledge/) compiles source-backed
+regulatory and complex relationships into reusable native model inputs.
+
 Cellerator gives each optional native component an explicit build owner.
 For example, an application using preprocessing and RNA velocity links
 `Cellerator::preprocess` and `Cellerator::velocity`. Both operate on

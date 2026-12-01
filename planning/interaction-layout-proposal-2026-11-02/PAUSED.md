@@ -10,7 +10,7 @@ This checkpoint does not mark the complete performance plan achieved.
 - Native Torch-independent C++/CUDA forward and all five VJPs for the agreed
   sigmoid-gated joint law, deterministic preparation, persistent structural
   ownership, FP16/FP32 storage alternatives and a shared accurate fallback.
-- A [C++ training example](../../examples/native_cuda/factorized_interaction_training.cu)
+- A [C++ training example](../../tests/factorized_interactions/factorized_interaction_training.cu)
   executed 200 updates in an admitted V100 run; focused package installation
   and an external C++ consumer compiled and linked. Optional prepared Torch
   adaptation passed the recorded first-order FP32 runtime checks.

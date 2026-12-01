@@ -1,5 +1,7 @@
 #include <Cellerator/io/buffers.hh>
+#include <Cellerator/io/autoload_providers.hh>
 #include <filesystem>
+#include <stdio.h>
 #include <stdlib.h>
 
 import cellerator.io;
@@ -93,6 +95,49 @@ bool verify(const char *path) {
         cv[0] == 4 && cv[1] == 6 && ci[0] == 0 && ci[1] == 0 && co[0] == 0 && co[1] == 2;
 }
 
+bool verify_autoload(const char *path) {
+    const auto &provider = io::autoload::anndata_provider();
+    io::OpenOptions options{.array = "csc"};
+    io::Source source;
+    void *owner = nullptr;
+    if (!provider.matches(path, options) ||
+        provider.open(path, options, nullptr, 2u * 1024u * 1024u, 991, &owner, &source) != Status::ok)
+        return false;
+    io::ReadPlan plan;
+    double values[2]{};
+    int64_t indices[2]{};
+    int32_t offsets[3]{};
+    io::MatrixView view;
+    const io::Destination destination{{values, indices, offsets, sizeof(values), sizeof(indices), sizeof(offsets)}};
+    const auto prepared = source.prepare(source.context, {{0, 1}, {0, 2}}, &plan, nullptr);
+    const auto read = prepared == Status::ok ? source.read_into(source.context, plan, destination, &view, nullptr) : prepared;
+    bool passed = prepared == Status::ok && plan.entries == 2 && read == Status::ok &&
+        values[0] == 4 && values[1] == 6 && indices[0] == 0 && indices[1] == 0 &&
+        offsets[0] == 0 && offsets[1] == 0 && offsets[2] == 2;
+    if (!passed) fprintf(stderr, "%s: CSC read returned prepare=%u read=%u entries=%lu\n", path,
+                         unsigned(prepared), unsigned(read), (unsigned long)plan.entries);
+    io::AxisRequirements required;
+    passed &= source.axis_requirements && source.read_axis_into &&
+        source.axis_requirements(source.context, io::Axis::row, {1, 1}, &required, nullptr) == Status::ok &&
+        required.rows == 1 && required.fields == 1 && required.text_bytes <= 16;
+    uint64_t row_offsets[2]{}, field_offsets[2]{};
+    char text[16]{};
+    if (passed)
+        passed &= source.read_axis_into(source.context, io::Axis::row, {1, 1},
+            {row_offsets, 2, field_offsets, 2, text, sizeof(text)}, &required, nullptr) == Status::ok &&
+            row_offsets[1] == 1 && field_offsets[1] == required.text_bytes;
+    if (!passed) fprintf(stderr, "%s: axis selection returned rows=%zu fields=%zu bytes=%zu\n",
+                         path, required.rows, required.fields, required.text_bytes);
+    if (passed && std::filesystem::is_directory(path)) {
+        const auto marker = std::filesystem::path(path) / "layers/csc/.change";
+        FILE *file = fopen(marker.c_str(), "w");
+        if (file) fclose(file);
+        passed &= file && source.prepare(source.context, {{0, 1}, {0, 2}}, &plan, nullptr) == Status::stale;
+    }
+    provider.close(owner);
+    return passed;
+}
+
 } // namespace
 
 int main() {
@@ -105,11 +150,13 @@ int main() {
     const auto h5ad = (directory / "data.h5ad").string();
     ad::write_h5ad(h5ad, data);
     passed &= verify(h5ad.c_str());
+    passed &= verify_autoload(h5ad.c_str());
 #endif
 #if ANNDATAPP_HAS_ZARR
     const auto zarr = (directory / "data.zarr").string();
     ad::write_zarr(zarr, data);
     passed &= verify(zarr.c_str());
+    passed &= verify_autoload(zarr.c_str());
 #endif
     std::filesystem::remove_all(directory);
     return passed ? 0 : 1;

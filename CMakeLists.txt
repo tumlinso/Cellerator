@@ -41,6 +41,11 @@ else()
     set(CELLERATOR_CMAKE_CUDA_ARCHITECTURES_WAS_DEFAULTED 0)
 endif()
 
+if(SKBUILD AND NOT DEFINED CMAKE_CXX_COMPILER AND NOT "$ENV{CXX}" MATCHES "clang\\+\\+")
+    # scikit-build may supply the compiler used to build Python. Named C++20
+    # modules here use Clang, independent of Python's C compiler.
+    find_program(CMAKE_CXX_COMPILER NAMES clang++-18 clang++ REQUIRED)
+endif()
 project(Cellerator LANGUAGES CXX)
 
 include(cmake/CelleratorBuildContract.cmake)
@@ -58,6 +63,7 @@ endif()
 option(CELLERATOR_ENABLE_VELOCITY "Build native RNA velocity methods" OFF)
 option(CELLERATOR_ENABLE_PREPROCESS "Build native single-cell preprocessing methods" OFF)
 option(CELLERATOR_ENABLE_IO "Build the common native matrix reader" OFF)
+option(CELLERATOR_ENABLE_KNOWLEDGE "Build biological knowledge catalogs and native bindings" OFF)
 
 # Native session and execution targets are declared early. They also back the
 # optional shared Torch producer, so PIC must be enabled before target creation.
@@ -94,6 +100,7 @@ find_package(PkgConfig QUIET)
 # Python and Torch are optional integrations. Native Cellerator builds never
 # discover either dependency unless its corresponding option is enabled.
 option(CELLERATOR_ENABLE_PYTHON "Build the optional cellerator Python extension" OFF)
+option(CELLERATOR_ENABLE_IO_PYTHON "Build the Cellerator backed matrix Python extension" OFF)
 option(CELLERATOR_ENABLE_TORCH "Build the optional Cellerator Torch adapters" OFF)
 option(CELLERATOR_ENABLE_TOKENIZATION
     "Build the optional ATen-backed tokenization facility" OFF)
@@ -228,10 +235,18 @@ endmacro()
 # Native arithmetic families are host-capable and independent of adapters.
 add_subdirectory(src/ops/numeric)
 add_subdirectory(src/ops/matrix)
+add_subdirectory(src/ops/routing)
+add_subdirectory(src/geometry/packing)
 add_subdirectory(src/ops/process)
 add_subdirectory(src/structure)
+if(CELLERATOR_ENABLE_KNOWLEDGE)
+    add_subdirectory(components/knowledge)
+endif()
 if(CELLERATOR_ENABLE_IO)
     add_subdirectory(components/io)
+    if(TARGET Cellerator::io_matrix_market OR TARGET Cellerator::io_anndata)
+        cellerator_include_checks(examples/atlas/CMakeLists.txt)
+    endif()
 elseif(EXISTS "${PROJECT_BINARY_DIR}/CelleratorRdsHost.cmake")
     file(REMOVE "${PROJECT_BINARY_DIR}/CelleratorRdsHost.cmake")
 endif()
@@ -247,6 +262,9 @@ if(CELLERATOR_ENABLE_VELOCITY)
 endif()
 if(CELLERATOR_ENABLE_PREPROCESS)
     add_subdirectory(components/preprocess)
+endif()
+if(CELLERATOR_ENABLE_IO_PYTHON)
+    add_subdirectory(python/bindings/io)
 endif()
 if(CELLERATOR_BUILD_TESTS AND CELLERATOR_ENABLE_PREPROCESS AND CELLERATOR_ENABLE_VELOCITY)
     add_subdirectory(tests/single_cell)
@@ -506,6 +524,10 @@ block()
 endblock()
 
 include(cmake/NativeFoundation.cmake)
+
+if(TARGET Cellerator::prepared_relation_cuda)
+    cellerator_include_checks(examples/rna_velocity/CMakeLists.txt)
+endif()
 
 # NativeData exports depend on host owners exported by NativeFoundation in a
 # CUDA build. Append these package includes only after both export files have

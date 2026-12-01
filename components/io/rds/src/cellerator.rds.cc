@@ -232,12 +232,11 @@ struct NameInput {
 };
 
 Status copy_names(GzipCursor& cursor, const GzipCheckpoint& point,
-                  uint64_t start, uint64_t limit, ColumnRange range, bool sizing,
+                  uint64_t start, uint64_t limit, uint32_t first, ColumnRange range, bool sizing,
                   AxisName *names, char *bytes, size_t capacity, size_t& needed) noexcept {
-    constexpr uint32_t stride = detail::name_checkpoint_stride;
     NameInput reader{cursor, point, start, limit};
     detail::XdrInput xdr{&reader, NameInput::take, start};
-    uint32_t skip = range.start%stride;
+    uint32_t skip = range.start - first;
     uint32_t count = skip + range.count;
     size_t used = 0;
     for (uint32_t i = 0; i < count; ++i) {
@@ -304,8 +303,8 @@ Status live_requirements(detail::LiveIndex& source, const LiveSnapshot& s,
         const uint32_t end = range.start + range.count;
         if ((h.fields & numeric) != numeric || end >= s.offsets) return Status::not_ready;
         int32_t first, last;
-        if (!read_live_offsets(s, range.start, &first, 1) ||
-            !read_live_offsets(s, end, &last, 1)) return Status::io_error;
+        if (!read_live_offsets(source, s, range.start, &first, 1) ||
+            !read_live_offsets(source, s, end, &last, 1)) return Status::io_error;
         if (first < 0 || last < first || uint32_t(last) > h.indices_count)
             return Status::invalid_format;
         const size_t entries = size_t(last - first);
@@ -359,10 +358,16 @@ void LiveFile::close() noexcept {
 
 Status LiveFile::scan(const char* path, uint64_t spacing, IoStats& stats,
                       bool (*gate)(void*) noexcept, void* context) noexcept {
+    if (!path) return Status::invalid_argument;
+    return scan(path, spacing, UINT64_MAX, stats, gate, context);
+}
+
+Status LiveFile::scan(const char* path, uint64_t spacing, uint64_t budget, IoStats& stats,
+                      bool (*gate)(void*) noexcept, void* context) noexcept {
     stats = {};
     if (!index_) return Status::invalid_argument;
     GzipStats gzip;
-    const auto status = detail::scan_live_index(*index_, path, spacing, gzip, gate, context);
+    const auto status = detail::scan_live_index(*index_, path, spacing, budget, gzip, gate, context);
     stats = {gzip.compressed_bytes, gzip.decoded_bytes};
     return public_status(status);
 }
@@ -476,7 +481,7 @@ Status LiveReadContext::read_into(const ColumnRange* ranges, size_t count,
         while (n < count && ranges[n].start == range.start + range.count)
             range.count += ranges[n++].count;
         auto* p = offsets.data + column;
-        if (!detail::read_live_offsets(s, range.start, p, size_t(range.count) + 1))
+        if (!detail::read_live_offsets(file, s, range.start, p, size_t(range.count) + 1))
             return Status::io_error;
         const size_t first = size_t(p[0]), entries = size_t(p[range.count]) - first;
         if (entries) {
@@ -526,10 +531,11 @@ Status LiveReadContext::read_names_into(Axis axis, ColumnRange range, memory::ar
     if (!sizing && (!output_span(names, range.count, n) || !output_span(bytes, bytes.count, b) ||
                     overlaps(n, b))) return Status::invalid_argument;
     uint64_t start;
+    uint32_t first;
     GzipCheckpoint point;
-    if (!detail::read_live_name_start(s, selected, range.start, start) ||
+    if (!detail::read_live_name_start(s, selected, range.start, start, first) ||
         !detail::read_live_checkpoint(s, start, point)) return Status::io_error;
-    status = copy_names(*transfer_->names, point, start, s.decoded, range, sizing, names.data,
+    status = copy_names(*transfer_->names, point, start, s.decoded, first, range, sizing, names.data,
                         bytes.data, bytes.count, needed);
     return status == Status::ok ? public_status(detail::live_snapshot(file, s)) : status;
 }
@@ -760,8 +766,10 @@ Status ReadContext::read_names_into(Axis axis, ColumnRange range, memory::array_
     if (!sizing && (!output_span(names, range.count, n) || !output_span(bytes, bytes.count, b) ||
                     overlaps(n, b))) return Status::invalid_argument;
     const auto& file = *transfer_->file;
-    const uint64_t start = file.names[selected][range.start/detail::name_checkpoint_stride];
-    return copy_names(*transfer_->names, detail::checkpoint_at(file, start), start, h.decoded,
+    const uint32_t index = range.start / detail::name_checkpoint_stride;
+    const uint64_t start = file.names[selected][index];
+    const uint32_t first = index * detail::name_checkpoint_stride;
+    return copy_names(*transfer_->names, detail::checkpoint_at(file, start), start, h.decoded, first,
                       range, sizing, names.data, bytes.data, bytes.count, needed);
 }
 

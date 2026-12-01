@@ -21,7 +21,7 @@ struct XdrStringHeader {
 };
 
 struct DgcMatrixLayout {
-    uint64_t row_index_offset, value_offset;
+    uint64_t row_index_offset, column_offset, value_offset;
     uint32_t rows, columns, entries;
     bool has_names[2];
     uint32_t indices_count, offsets_count, values_count, names_count[2];

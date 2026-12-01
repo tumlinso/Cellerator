@@ -106,6 +106,27 @@ struct AxisBuffers {
     size_t text_capacity = 0;
 };
 
+enum class AnnotationKind : uint8_t { numeric, text };
+
+struct AnnotationRequirements {
+    size_t rows = 0, value_bytes = 0;
+    ScalarType value{};
+    AnnotationKind kind{};
+    bool categorical = false, ordered = false, missing_is_nan = false;
+};
+
+// For numeric values, no offsets are needed. For text, provision rows+1
+// offsets and value_bytes of UTF-8 bytes. Validity is one byte per row.
+// An all-empty descriptor requests only the requirements.
+struct AnnotationBuffers {
+    void *values = nullptr;
+    size_t value_capacity = 0;
+    uint64_t *offsets = nullptr;
+    size_t offset_capacity = 0;
+    uint8_t *validity = nullptr;
+    size_t validity_capacity = 0;
+};
+
 // The context is borrowed and stable. Calls through one context are serial.
 // A null callback indicates an unsupported access mode.
 struct Source {
@@ -118,9 +139,14 @@ struct Source {
     Status (*major_lengths)(void *, Range, uint64_t *, size_t, ReadCounters *) noexcept = nullptr;
     Status (*axis_requirements)(void *, Axis, Range, AxisRequirements *, ReadCounters *) noexcept = nullptr;
     Status (*read_axis_into)(void *, Axis, Range, AxisBuffers, AxisRequirements *, ReadCounters *) noexcept = nullptr;
+    // Schema is a sequence of names, one field per annotation column.
+    Status (*annotation_schema)(void *, Axis, AxisBuffers, AxisRequirements *) noexcept = nullptr;
+    Status (*annotation)(void *, Axis, const char *, Range, AnnotationBuffers,
+                         AnnotationRequirements *) noexcept = nullptr;
+    const char *capture_id = nullptr;
 };
 
-enum class Format : uint8_t { automatic, anndata, rds, matrix_market };
+enum class Format : uint8_t { automatic, anndata, rds, matrix_market, native };
 
 struct OpenOptions {
     Format format{};
@@ -129,6 +155,7 @@ struct OpenOptions {
     Axis grouped_axis{};
     bool allow_provisional = false;
     AxisInfo row_axis{}, column_axis{};
+    uint64_t index_budget_bytes = UINT64_MAX; // Maximum temporary and final generated index bytes.
 };
 
 struct WorkerOptions {
@@ -139,6 +166,9 @@ struct WorkerOptions {
 struct IndexOptions {
     Axis grouped_axis{};
     uint64_t checkpoint_spacing_bytes = 8u * 1024u * 1024u;
+    uint64_t maximum_disk_bytes = UINT64_MAX;
+    void *stop_context = nullptr;
+    bool (*should_stop)(void *) noexcept = nullptr;
 };
 
 constexpr bool range_fits(Range range, uint64_t extent) noexcept {

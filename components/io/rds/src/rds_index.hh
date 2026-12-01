@@ -37,8 +37,10 @@ struct LiveSnapshot {
     DgcMatrixLayout layout{};
     uint64_t decoded = 0, source_bytes = 0, index_bytes = 0;
     uint64_t checkpoints = 0, offsets = 0, names[2]{};
+    uint64_t name_start[2]{};
+    const GzipCheckpoint *initial_checkpoint = nullptr;
     int source_fd = -1, checkpoint_fd = -1, offsets_fd = -1, names_fd = -1;
-    bool complete = false;
+    bool complete = false, replay = false;
 };
 
 IndexStatus create_index(const char *source, const char *path, uint64_t checkpoint_spacing_bytes, GzipStats&) noexcept;
@@ -47,12 +49,12 @@ void close_index(IndexedFile *) noexcept;
 const GzipCheckpoint& checkpoint_at(const IndexedFile&, uint64_t decoded) noexcept;
 IndexStatus open_live_index(const char* source, LiveIndex*&) noexcept;
 void close_live_index(LiveIndex*) noexcept;
-IndexStatus scan_live_index(LiveIndex&, const char* path, uint64_t spacing, GzipStats&,
+IndexStatus scan_live_index(LiveIndex&, const char* path, uint64_t spacing, uint64_t index_budget, GzipStats&,
                            ScanGate, void*) noexcept;
 IndexStatus live_snapshot(const LiveIndex&, LiveSnapshot&) noexcept;
 GzipStats live_scan_stats(const LiveIndex&) noexcept;
-bool read_live_offsets(const LiveSnapshot&, uint32_t first, int32_t* out, size_t count) noexcept;
-bool read_live_name_start(const LiveSnapshot&, unsigned axis, uint32_t ordinal, uint64_t&) noexcept;
+bool read_live_offsets(LiveIndex&, const LiveSnapshot&, uint32_t first, int32_t* out, size_t count) noexcept;
+bool read_live_name_start(const LiveSnapshot&, unsigned axis, uint32_t ordinal, uint64_t&, uint32_t&) noexcept;
 bool read_live_checkpoint(const LiveSnapshot&, uint64_t at, GzipCheckpoint&) noexcept;
 void request_live_capture(LiveIndex&, uint64_t at, size_t count) noexcept;
 bool read_live_capture(const LiveIndex&, uint64_t at, void* out, size_t count) noexcept;

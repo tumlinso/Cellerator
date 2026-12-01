@@ -20,8 +20,6 @@ SOURCE_PATTERNS = (
     "tools/**",
     "compat/**",
     "examples/CMakeLists.txt",
-    "examples/biology/CMakeLists.txt",
-    "examples/biology/biological_relations.cc",
     "bench/native_data/**",
     "bench/CMakeLists.txt",
     "bench/planner_targets.cmake",

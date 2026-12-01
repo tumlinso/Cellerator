@@ -14,12 +14,14 @@ directions of change. A neighbor relation can be directed, depend on state,
 and reach across physical tiles. Each focal cell keeps its own observations
 and output alongside any context it borrows.
 
-One way to discover such a relation starts with sparse counts and competing
-matching rules. Hide B in the focal cell before computing depth, retrieving
-candidates, or scoring matches. Give rules based on A, C, and their combination
-the same broad source pool, including cells outside an initial PCA neighborhood.
-Use the sources' B measurements to predict the hidden count, sampling targets
-regardless of whether the count is zero. If a rule also improves prediction
+One way to discover such a relation starts with sparse normalized expression
+and competing matching rules. For masked prediction, prepare any required
+depth estimate upstream from visible measurements. Hide B in the focal cell
+before retrieving candidates or scoring matches. Give rules based on A, C,
+and their combination the same broad source pool, including cells outside
+an initial PCA neighborhood.
+Use the sources' B measurements to predict the hidden observation, sampling
+zero and positive entries alike. If a rule also improves prediction
 of independently hidden D and E, that suggests a shared program. Compare with
 focal-only prediction and with matched, shuffled sources to learn what choosing
 those particular cells contributed. A cell may have little to gain from

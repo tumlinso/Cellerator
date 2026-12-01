@@ -37,26 +37,12 @@ Format file_format(const char *path) noexcept {
     if (has_suffix(path, ".h5ad") || has_suffix(path, ".zarr")) return Format::anndata;
     if (has_suffix(path, ".rds")) return Format::rds;
     if (has_suffix(path, ".mtx") || has_suffix(path, ".mtx.gz")) return Format::matrix_market;
+    if (has_suffix(path, ".csh5") || has_suffix(path, ".cspack") || has_suffix(path, ".csbundle"))
+        return Format::native;
     return Format::automatic;
 }
 
 } // namespace
-
-Matrix::~Matrix() noexcept { close(); }
-
-void Matrix::close() noexcept {
-    if (ops_) ops_->close_file(file_);
-    file_ = nullptr;
-    ops_ = nullptr;
-    info_ = {};
-}
-
-void Matrix::replace(detail::File file) noexcept {
-    close();
-    file_ = file.state;
-    ops_ = file.ops;
-    info_ = file.info;
-}
 
 Status open_matrix(const char *path, OpenOptions options, Matrix *out) noexcept {
     if (!path || !*path || !out) return Status::invalid_argument;
@@ -74,6 +60,13 @@ Status open_matrix(const char *path, OpenOptions options, Matrix *out) noexcept 
 #endif
 #if CELLERATOR_IO_MATRIX_MARKET
     case Format::matrix_market: status = detail::open_matrix_market(path, options, generation, &file); break;
+#endif
+#if CELLERATOR_IO_NATIVE
+    case Format::native:
+        if (has_suffix(path, ".csh5")) status = detail::open_csh5(path, options, generation, &file);
+        else if (has_suffix(path, ".cspack")) status = detail::open_part(path, options, generation, &file);
+        else if (has_suffix(path, ".csbundle")) status = detail::open_manifest(path, options, generation, &file);
+        break;
 #endif
     default: break;
     }
@@ -107,37 +100,6 @@ Status build_matrix_market_index(const char *path, const char *index_path, Index
     (void)options;
     return Status::unsupported;
 #endif
-}
-
-ReadContext::~ReadContext() noexcept { close(); }
-
-Status ReadContext::prepare(const Matrix &matrix, WorkerOptions options) noexcept {
-    if (!matrix.ops_) return Status::invalid_argument;
-    if (matrix_ == &matrix && source_.info.generation == matrix.info_.generation &&
-        options.scratch_bytes >= source_.capabilities.retained_scratch_bytes &&
-        options.scratch_bytes <= capacity_.scratch_bytes && options.group_entries <= capacity_.group_entries)
-        return Status::ok;
-
-    void *worker = nullptr;
-    Source source;
-    const auto status = matrix.ops_->open_worker(matrix.file_, options, &worker, &source);
-    if (status != Status::ok) return status;
-    close();
-    matrix_ = &matrix;
-    ops_ = matrix.ops_;
-    worker_ = worker;
-    capacity_ = options;
-    source_ = source;
-    return Status::ok;
-}
-
-void ReadContext::close() noexcept {
-    if (ops_) ops_->close_worker(worker_);
-    matrix_ = nullptr;
-    ops_ = nullptr;
-    worker_ = nullptr;
-    capacity_ = {};
-    source_ = {};
 }
 
 } // namespace cellerator::io

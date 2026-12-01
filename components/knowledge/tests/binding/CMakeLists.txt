@@ -1,0 +1,4 @@
+add_executable(cellerator_knowledge_binding_test binding.cc)
+target_link_libraries(cellerator_knowledge_binding_test PRIVATE Cellerator::knowledge)
+add_test(NAME cellerator_knowledge_binding COMMAND cellerator_knowledge_binding_test)
+set_tests_properties(cellerator_knowledge_binding PROPERTIES LABELS "knowledge;host_only")

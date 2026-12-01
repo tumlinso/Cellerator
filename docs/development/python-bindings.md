@@ -1,14 +1,16 @@
 # Python bindings
 
 The `cellerator` distribution targets Python 3.10 or later and depends on
-NumPy. The host wheel enables native Product2 and defaults to a CUDA-off,
-compiled Torch-off build. Optional imports and build features have separate
-requirements. See the [wheel configuration](../../pyproject.toml).
+NumPy. The default host wheel includes RDS, Matrix Market/MEX, AnnData
+(H5AD and Zarr), CellShard I/O, and preliminary preprocessing. Optional
+imports and build features have separate requirements. See the
+[wheel configuration](../../pyproject.toml).
 
 | Use | Package and build requirements | Execution boundary |
 | --- | --- | --- |
 | Cell handles, biological bindings, events and reference dynamics | `cellerator`, without importing Torch or compiled numerical extensions | Python reference composition with caller-defined state and observations |
-| CPU Product2 | `cellerator.ops`, default host extension `_native` | NumPy FP32 preparation, forward, JVP and VJP |
+| Backed matrix I/O and preliminary preprocessing | `cellerator.io` and `cellerator.preprocess`, default host extension `_io` | Open collections with native background workers or single backed matrices. Read into owned NumPy arrays. |
+| CPU Product2 | `cellerator.ops`, opt-in host extension `_native` | NumPy FP32 preparation, forward, JVP and VJP |
 | Trainable CPU Product2 | `cellerator.torch.product2`, host extension and Torch | CPU FP32 Torch operands, int64 packet indices, first-order gradients |
 | Prepared modeling and host expert dispatch adapters | `_modeling_native` and `_conditional_native` from their optional native owners | Explicit prepared native layouts or caller-selected host work |
 | CUDA indexed mechanisms | CUDA and `CELLERATOR_ENABLE_TORCH=ON` for compiled `_torch` | Explicit mechanism, capacity and precision contracts |
@@ -34,15 +36,59 @@ provide model-local coordinates and labeled requests. Torch, distributed,
 CUDA and ggml integration use explicit adapter imports. See
 [neural foundation](../nn_foundation.qmd) and [modeling examples](../biological_framework.qmd).
 
-## Host Python and Product2
+## Backed matrix I/O
 
-Install a host wheel from the repository root using the native toolchain.
+Install the host wheel from the repository root using Clang and its matching
+module scanner.
 
 ```sh
 CMAKE_GENERATOR=Ninja \
 CMAKE_ARGS='-DCMAKE_CXX_COMPILER=clang++-18 -DCMAKE_CXX_COMPILER_CLANG_SCAN_DEPS=clang-scan-deps-18' \
-python -m pip install '.[torch]'
+python -m pip install .
 ```
+
+For notebook work, `ds = io.autoload(paths)` returns a live session. You
+can read a source immediately, follow independently readable FP16 parts,
+inspect observed barcode alignment and export the complete collection.
+See the [progressive collection example](io.md#open-a-collection-while-it-is-being-prepared).
+
+```python
+from cellerator import io, preprocess
+
+with io.open_matrix("counts.rds", index_path="counts.rds.idx") as counts:
+    qc = preprocess.qc(counts)
+    gene_mean, gene_variance = preprocess.mean_variance(counts)
+```
+
+`open_matrix` opens the file and its existing sidecar. `shape` and `layout`
+describe the source matrix. Indexed RDS has features in rows and cells in
+columns. Keep the file and sidecar unchanged while the handle is open.
+
+The preprocessing API is **preliminary**. Both operations use seekable,
+cell-major sparse input with `float64` values and `int32` indices and offsets.
+Each call makes its own pass with the same native reader and reusable input
+workspace. Feature statistics scratch is provisioned on first use and reused
+on the same handle. The default maximum is 4,096 cells per batch. The reader
+reduces the batch size to fit a 64 MiB input buffer target and can read a
+single larger cell when necessary. Pass `batch_cells` to change the cell limit.
+A handle serves one operation at a time and checks for Python interrupts
+periodically between batches. Returned NumPy arrays own their contents and
+remain usable after closing the handle.
+
+`qc` reads finite nonnegative counts and returns `cell_total`,
+`cell_detected`, `gene_total` and `gene_detected` in source axis order.
+`mean_variance` includes implicit zeros and returns per-gene means and sample
+variances, with zero variance for one cell and NaNs for an empty cell axis.
+
+In a direct CMake build, enable `CELLERATOR_ENABLE_IO` and
+`CELLERATOR_ENABLE_IO_PYTHON` for the backed matrix binding. Enable
+`CELLERATOR_ENABLE_PREPROCESS` to include the preliminary consumers. See
+[Native matrix I/O](io.md) for provider options.
+
+## Host Python and Product2
+
+The legacy Product2 extension is selected with `CELLERATOR_ENABLE_PYTHON`
+and `CELLERATOR_BUILD_PRODUCT2`.
 
 `Product2Module` keeps the coefficients as parameters and the index buffers
 as persistent state. Its CPU FP32 forward supports one first-order backward
@@ -76,6 +122,8 @@ and the build configuration before preparing a handle.
 CMAKE_GENERATOR=Ninja \
 CMAKE_ARGS='-DCMAKE_CXX_COMPILER=clang++-18 -DCMAKE_CXX_COMPILER_CLANG_SCAN_DEPS=clang-scan-deps-18 -DTorch_DIR=/path/to/libtorch/share/cmake/Torch' \
 python -m pip install '.[torch]' \
+  --config-settings=cmake.define.CELLERATOR_ENABLE_PYTHON=ON \
+  --config-settings=cmake.define.CELLERATOR_BUILD_PRODUCT2=ON \
   --config-settings=cmake.define.CELLERATOR_ENABLE_CUDA=ON \
   --config-settings=cmake.define.CELLERATOR_ENABLE_TORCH=ON
 ```

@@ -27,6 +27,8 @@ static RNA-to-ATAC readout. [Biological modeling](docs/biological_framework.qmd)
 
 The optional [single-cell methods](docs/development/single-cell-methods.md)
 provide native preprocessing and RNA velocity over caller-owned arrays.
+The [scientific examples](examples/) use prepared cell-neighbor graphs for
+RNA velocity and sparse expression models for developmental time.
 The [native I/O component](docs/development/io.md) reads selected H5AD, Zarr,
 RDS, and Matrix Market data into Cellerator buffers.
 C++ and CUDA builds require C++20 or newer; the normal CMake/Ninja package build
@@ -42,8 +44,8 @@ cellular geometry planning, layout, and execution preparation/runtime.
 
 For an executable example of a persistent cell, changing inputs, observations,
 and an emitted event stream, see
-[`trajectory_experiment.py`](examples/framework/trajectory_experiment.py).
-The [framework examples index](examples/framework/README.md) links additional
+[`trajectory_experiment.py`](tests/framework/scenarios/trajectory_experiment.py).
+The [framework examples index](tests/framework/scenarios/README.md) links additional
 state, interaction, stochastic, Torch, population, and inference examples.
 
 The library is early and not near complete. Native operations, Python/Torch

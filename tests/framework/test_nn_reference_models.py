@@ -5,7 +5,7 @@ import torch
 from torch import nn
 
 from cellerator.modeling import Cell
-from examples.nn_foundation.reference_models import (
+from tests.framework.nn_foundation.reference_models import (
     EventHistoryReferenceModel,
     ExpressionReferenceModel,
     atac_binary_loss,

@@ -2,12 +2,17 @@ module;
 
 #include <stddef.h>
 #include <Cellerator/execution/streaming/source.hh>
+#include <Cellerator/io/autoload_providers.hh>
 #include <Cellerator/memory/allocation.hh>
 #include <Cellerator/memory/view.hh>
 #include <Cellerator/tensor/base/compressed.hh>
 
 export module cellerator.io.anndata;
 export import anndatapp;
+
+export namespace cellerator::io::autoload {
+using ::cellerator::io::autoload::anndata_provider;
+}
 
 namespace cellerator::io::anndata::detail {
 using ::anndatapp::DType;

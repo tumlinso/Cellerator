@@ -10,7 +10,7 @@ The Python example expresses the same system through the native binding. It is n
 
 ## Cellerator separate consumer
 
-`combinatorial_consumer.cc` links Cellerator alone. It evaluates the three-input expression for 33 instances with multiple gain bindings and verifies a nonzero parameter derivative at zero gain. One structural preparation and zero hot allocations are required. This is a reusable numerical boundary witness, not a bespoke GH-only kernel.
+The [prospective standalone consumer](consumer/combinatorial_consumer.cc) declares a Cellerator-only dependency. Its contract requires evaluating the three-input expression for 33 instances with multiple gain bindings and verifying a nonzero parameter derivative at zero gain. It also requires one structural preparation and zero hot allocations.
 
 ## What has been checked at delivery
 

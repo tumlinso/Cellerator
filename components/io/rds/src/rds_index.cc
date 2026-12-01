@@ -12,6 +12,14 @@
 
 namespace cellerator::io::rds::detail {
 
+struct ReplayOffsets {
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    GzipCursor cursor;
+    unsigned char discard[gzip_io_bytes];
+
+    ~ReplayOffsets() noexcept { pthread_mutex_destroy(&lock); }
+};
+
 struct LiveIndex {
     mutable pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     FileIdentity source{};
@@ -26,6 +34,8 @@ struct LiveIndex {
     // checkpoints, so speculative capture never grows with the source.
     static constexpr size_t capture_capacity = 2*1024*1024;
     unsigned char* capture = nullptr;
+    GzipCheckpoint initial_checkpoint{};
+    ReplayOffsets *replay = nullptr;
 };
 
 namespace {
@@ -50,7 +60,8 @@ struct LiveGuard {
 };
 
 struct Spool {
-    FILE *file = tmpfile();
+    explicit Spool(bool enabled) noexcept : file(enabled ? tmpfile() : nullptr) {}
+    FILE *file;
     ~Spool() { if (file) fclose(file); }
 };
 
@@ -115,9 +126,27 @@ bool write_all(int fd, const void *bytes, size_t size) noexcept {
 struct IndexWriter {
     int fd;
     FILE *offsets, *names;
+    LiveIndex *live;
+    uint64_t budget;
     uint64_t checkpoints = 0, offset_count = 0, name_counts[2]{};
+    uint64_t name_start[2]{};
     uLong crc = 0;
+    bool replay = false, initial = false;
 };
+
+bool retain_index(IndexWriter &w, uint64_t checkpoints, uint64_t offsets, uint64_t names) noexcept {
+    if (w.replay) return false;
+    if (w.budget == UINT64_MAX) return true;
+    // At finish, the offset and name spools coexist with their index copies.
+    uint64_t bytes, offset_bytes, name_bytes;
+    w.replay = __builtin_mul_overflow(checkpoints, sizeof(GzipCheckpoint), &bytes) ||
+        __builtin_mul_overflow(offsets, 2 * sizeof(int32_t), &offset_bytes) ||
+        __builtin_mul_overflow(names, 2 * sizeof(uint64_t), &name_bytes) ||
+        __builtin_add_overflow(bytes, sizeof(IndexHeader) + 7, &bytes) ||
+        __builtin_add_overflow(bytes, offset_bytes, &bytes) ||
+        __builtin_add_overflow(bytes, name_bytes, &bytes) || bytes > w.budget;
+    return !w.replay;
+}
 
 bool write_payload(IndexWriter& writer, const void *data, size_t bytes) noexcept {
     if (!write_all(writer.fd, data, bytes)) return false;
@@ -139,6 +168,12 @@ bool copy_spool(FILE *from, IndexWriter& writer, uint64_t bytes) noexcept {
 
 bool write_checkpoint(void *opaque, const GzipCheckpoint& checkpoint) noexcept {
     auto& writer = *static_cast<IndexWriter*>(opaque);
+    if (writer.live && writer.live->replay && !writer.initial) {
+        writer.live->initial_checkpoint = checkpoint;
+        writer.initial = true;
+    }
+    if (!retain_index(writer, writer.checkpoints + 1, writer.offset_count,
+                      writer.name_counts[0] + writer.name_counts[1])) return true;
     if (!write_payload(writer, &checkpoint, sizeof(checkpoint))) return false;
     ++writer.checkpoints;
     return true;
@@ -146,14 +181,19 @@ bool write_checkpoint(void *opaque, const GzipCheckpoint& checkpoint) noexcept {
 
 bool spool_offsets(void *opaque, const int32_t *values, size_t count) noexcept {
     auto& writer = *static_cast<IndexWriter*>(opaque);
-    if (fwrite(values, sizeof(*values), count, writer.offsets) != count) return false;
+    if (retain_index(writer, writer.checkpoints, writer.offset_count + count,
+                     writer.name_counts[0] + writer.name_counts[1]) &&
+        fwrite(values, sizeof(*values), count, writer.offsets) != count) return false;
     writer.offset_count += count;
     return true;
 }
 
 bool spool_name(void *opaque, unsigned axis, uint64_t offset) noexcept {
     auto& writer = *static_cast<IndexWriter*>(opaque);
-    if (fwrite(&offset, sizeof(offset), 1, writer.names) != 1) return false;
+    if (!writer.name_counts[axis]) writer.name_start[axis] = offset;
+    if (retain_index(writer, writer.checkpoints, writer.offset_count,
+                     writer.name_counts[0] + writer.name_counts[1] + 1) &&
+        fwrite(&offset, sizeof(offset), 1, writer.names) != 1) return false;
     ++writer.name_counts[axis];
     return true;
 }
@@ -196,16 +236,20 @@ struct ScanInput {
 
     bool publish(const DgcMatrixLayout* layout = nullptr) noexcept {
         if (!live) return true;
-        if (fflush(writer.offsets) || fflush(writer.names)) return false;
+        if ((writer.offsets && fflush(writer.offsets)) || (writer.names && fflush(writer.names))) return false;
         {
             LiveGuard hold(live->lock);
             auto& p = live->progress;
             if (layout) p.layout = *layout;
             p.decoded = consumed;
-            p.checkpoints = writer.checkpoints;
+            p.initial_checkpoint = writer.initial ? &live->initial_checkpoint : nullptr;
+            p.checkpoints = writer.checkpoints ? writer.checkpoints : writer.initial;
             p.offsets = writer.offset_count;
             p.names[0] = writer.name_counts[0];
             p.names[1] = writer.name_counts[1];
+            p.name_start[0] = writer.name_start[0];
+            p.name_start[1] = writer.name_start[1];
+            p.replay = writer.replay;
             live->scan_stats = gzip.stats();
         }
         if (gate && !gate(context)) {
@@ -374,7 +418,8 @@ IndexStatus validate_payload(int fd, const IndexHeader& h) noexcept {
 }
 
 IndexStatus scan_index(int input, const FileIdentity& source, const char* path, uint64_t spacing,
-                       GzipStats& stats, LiveIndex* live, ScanGate gate, void* context) noexcept {
+                       uint64_t budget, GzipStats& stats, LiveIndex* live, ScanGate gate,
+                       void* context) noexcept {
     stats = {};
     IndexHeader header{};
     header.source = source;
@@ -383,13 +428,15 @@ IndexStatus scan_index(int input, const FileIdentity& source, const char* path, 
     if (!read_at(input, 0, magic, sizeof(magic))) return IndexStatus::io_error;
     if (magic[0] != 0x1f || magic[1] != 0x8b) return IndexStatus::unsupported;
 
+    const bool retain = path && budget >= sizeof(IndexHeader) + sizeof(GzipCheckpoint) + 7;
     TemporaryIndex output;
-    if (!output.create(path) || !write_all(output.fd, &header, sizeof(header)))
+    if (retain && (!output.create(path) || !write_all(output.fd, &header, sizeof(header))))
         return IndexStatus::io_error;
-    Spool offsets, names;
-    if (!offsets.file || !names.file) return IndexStatus::io_error;
-    IndexWriter writer{output.fd, offsets.file, names.file};
-    if (live) {
+    Spool offsets(retain), names(retain);
+    if (retain && (!offsets.file || !names.file)) return IndexStatus::io_error;
+    IndexWriter writer{output.fd, offsets.file, names.file, live, budget};
+    writer.replay = !retain;
+    if (live && retain) {
         LiveGuard hold(live->lock);
         auto& p = live->progress;
         p.checkpoint_fd = fcntl(output.fd, F_DUPFD_CLOEXEC, 0);
@@ -414,12 +461,14 @@ IndexStatus scan_index(int input, const FileIdentity& source, const char* path, 
     }
     bool complete = gzip.finish();
     stats = gzip.stats();
-    if (!complete || !writer.checkpoints || writer.offset_count != uint64_t(layout.columns) + 1)
+    if (!complete || (!writer.checkpoints && !writer.initial) || writer.offset_count != uint64_t(layout.columns) + 1)
         return IndexStatus::invalid_format;
 
     FileIdentity current{};
     if (!identity(input, current)) return IndexStatus::io_error;
     if (!same_file(header.source, current)) return IndexStatus::stale_index;
+    if (writer.replay) return scan.publish(&layout) ? IndexStatus::ok :
+        scan.cancelled ? IndexStatus::cancelled : IndexStatus::io_error;
     header.tag = index_tag;
     header.version = index_version;
     header.decoded = xdr.position;
@@ -463,7 +512,7 @@ IndexStatus create_index(const char* source, const char* path, uint64_t spacing,
     Fd fd{open(source, O_RDONLY | O_CLOEXEC | O_NONBLOCK)};
     FileIdentity stamp{};
     if (fd.fd < 0 || !identity(fd.fd, stamp)) return IndexStatus::io_error;
-    return scan_index(fd.fd, stamp, path, spacing, stats, nullptr, nullptr, nullptr);
+    return scan_index(fd.fd, stamp, path, spacing, UINT64_MAX, stats, nullptr, nullptr, nullptr);
 }
 
 IndexStatus open_live_index(const char* source, LiveIndex*& index) noexcept {
@@ -490,20 +539,28 @@ void close_live_index(LiveIndex* live) noexcept {
     if (p.names_fd >= 0) close(p.names_fd);
     free(live->capture);
     pthread_mutex_destroy(&live->lock);
+    delete live->replay;
     delete live;
 }
 
-IndexStatus scan_live_index(LiveIndex& live, const char* path, uint64_t spacing, GzipStats& stats,
-                           ScanGate gate, void* context) noexcept {
+IndexStatus scan_live_index(LiveIndex& live, const char* path, uint64_t spacing, uint64_t budget,
+                           GzipStats& stats, ScanGate gate, void* context) noexcept {
     stats = {};
-    if (!path || !*path || !spacing) return IndexStatus::invalid_argument;
+    if ((path && !*path) || !spacing) return IndexStatus::invalid_argument;
     {
         LiveGuard hold(live.lock);
         if (live.started) return IndexStatus::invalid_argument;
         live.started = true;
         live.capture = static_cast<unsigned char*>(malloc(LiveIndex::capture_capacity));
     }
-    auto status = scan_index(live.progress.source_fd, live.source, path, spacing, stats, &live, gate, context);
+    auto status = IndexStatus::io_error;
+    if (!path || budget != UINT64_MAX) {
+        try { live.replay = new ReplayOffsets; }
+        catch (...) { live.replay = nullptr; }
+    }
+    if ((path && budget == UINT64_MAX) || (live.replay &&
+        live.replay->cursor.initialize(live.progress.source_fd, live.replay->discard)))
+        status = scan_index(live.progress.source_fd, live.source, path, spacing, budget, stats, &live, gate, context);
     LiveGuard hold(live.lock);
     live.progress.complete = status == IndexStatus::ok;
     live.result = status;
@@ -526,13 +583,33 @@ IndexStatus live_snapshot(const LiveIndex& live, LiveSnapshot& out) noexcept {
     return IndexStatus::ok;
 }
 
-bool read_live_offsets(const LiveSnapshot& p, uint32_t first, int32_t* out, size_t count) noexcept {
-    return first <= p.offsets && count <= p.offsets - first &&
-           read_at(p.offsets_fd, uint64_t(first)*sizeof(*out), out, count*sizeof(*out));
+bool read_live_offsets(LiveIndex& live, const LiveSnapshot& p, uint32_t first, int32_t* out,
+                       size_t count) noexcept {
+    if (first > p.offsets || count > p.offsets - first) return false;
+    const uint64_t offset = uint64_t(first) * sizeof(*out);
+    size_t bytes;
+    if (__builtin_mul_overflow(count, sizeof(*out), &bytes)) return false;
+    if (!p.replay) return read_at(p.offsets_fd, offset, out, bytes);
+    const uint64_t at = p.layout.column_offset + offset;
+    GzipCheckpoint checkpoint;
+    if (!read_live_checkpoint(p, at, checkpoint)) return false;
+    if (!live.replay) return false;
+    LiveGuard hold(live.replay->lock);
+    if (!live.replay->cursor.read_at(checkpoint, at, out, bytes)) return false;
+    if constexpr (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+        for (size_t i = 0; i < count; ++i) out[i] = __builtin_bit_cast(int32_t, __builtin_bswap32(uint32_t(out[i])));
+    return true;
 }
 
-bool read_live_name_start(const LiveSnapshot& p, unsigned axis, uint32_t ordinal, uint64_t& at) noexcept {
+bool read_live_name_start(const LiveSnapshot& p, unsigned axis, uint32_t ordinal, uint64_t& at,
+                          uint32_t& first) noexcept {
     const uint64_t i = ordinal/name_checkpoint_stride;
+    if (p.replay) {
+        first = 0;
+        at = p.name_start[axis];
+        return p.names[axis] && at <= p.decoded;
+    }
+    first = uint32_t(i) * name_checkpoint_stride;
     return i < p.names[axis] &&
            read_at(p.names_fd, (i + (axis ? p.names[0] : 0))*sizeof(at), &at, sizeof(at)) &&
            at <= p.decoded;
@@ -548,6 +625,10 @@ bool read_live_checkpoint(const LiveSnapshot& p, uint64_t at, GzipCheckpoint& po
             return false;
         if (decoded <= at) first = middle;
         else end = middle;
+    }
+    if (!first && p.initial_checkpoint) {
+        point = *p.initial_checkpoint;
+        return point.decoded <= at;
     }
     return read_at(p.checkpoint_fd, sizeof(IndexHeader) + first*sizeof(point), &point, sizeof(point)) &&
            point.decoded <= at;

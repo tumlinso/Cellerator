@@ -1,0 +1,5 @@
+include("${CMAKE_CURRENT_LIST_DIR}/CelleratorKnowledgeTargets.cmake")
+set(Cellerator_knowledge_FOUND TRUE)
+if(TARGET Cellerator::knowledge_catalog)
+    set(Cellerator_knowledge_catalog_FOUND TRUE)
+endif()

@@ -1,0 +1,87 @@
+{
+  "date": "2026-11-30",
+  "base_commit": "7a51ed3d939f494223385320acd54c141c423313",
+  "source_sha256": {
+    "bench/tensor_core/sm70/tile_mix_bench.cu": "7c470490db3386fd421a564e1ac2828d279793af7b8d6102c41fbaf4e7093149",
+    "include/Cellerator/ops/matrix/tile_mix/backward.cuh": "1206d4d54794155a394cb3b69ef9995d6bb91fa54062b4b3db0b47c7dcde91ae",
+    "include/Cellerator/ops/matrix/tile_mix_backward.cuh": "ad69893398de10f3364375ead0533eae9dccaa9ef2d700029647099bf49153a0",
+    "include/Cellerator/ops/matrix/tile_mix_cuda.cuh": "49b1a95a0f82fef7a39bf949fa029d71f66af22b1480fff7eeae1ec968cc37c7",
+    "include/Cellerator/ops/matrix/tile_mix_types.cuh": "b4bdccc0bc7d08a314d7296ba603d09d732f3b931ed86274ca6f128bc460ba4d",
+    "include/Cellerator/ops/matrix/tile_mix_worklist.cuh": "10124831ec99c1ba3f2c9e789152b7e495bfa1d0942d859ab6fd6150321b50a8",
+    "src/ops/matrix/CMakeLists.txt": "0b0ee8382336dfbf1116e4ca112d1fd7f0d216697be5f802609790d1fb2f521c",
+    "src/ops/matrix/tile_mix_backward.cu": "4236a3117fdffd7c6011b7f011b0167b71b962af281fe0ac9ebd944a34f0d020",
+    "src/ops/matrix/tile_mix_cuda.cu": "e287b4c041292fbebb40e1b8ba1754e35ac67edebbb03227668982f7ac9b97c3",
+    "src/ops/matrix/tile_mix_host.hh": "7e391bd587e2151481c591a95488e960a8f2fafb72406faf6136c480fa1cd609",
+    "src/ops/matrix/tile_mix_worklist.cu": "a5e3ade2a2be25f236a83ab4a4c64372fdf3cd5f00cd25ad7f1fcbf9b197ee95",
+    "tests/tensor_core/sm70/tile_mix_backward_test.cu": "39240fa6b6e8d267adb2ae2360bebcee339c8ac6b7dd1098f7b10d3afc82b34b",
+    "tests/tensor_core/sm70/tile_mix_forward_test.cu": "0be4b4dc7e46a9162b98499f8fb90bec50a48c2dbdb3cb40bcd5388514154232"
+  },
+  "build": {
+    "type": "Release",
+    "nvcc": "12.9.86",
+    "cuda_architectures": "70-real",
+    "target": "Cellerator::tiled_matmul_cuda"
+  },
+  "ctests_passed": [
+    "cellerator_panel_projection",
+    "cellerator_tiled_matmul_volta",
+    "cellerator_tile_mix_forward_volta",
+    "cellerator_tile_mix_backward_volta"
+  ],
+  "compute_sanitizer": {
+    "forward": {
+      "memcheck": "ERROR SUMMARY: 0 errors",
+      "racecheck": "RACECHECK SUMMARY: 0 hazards displayed (0 errors, 0 warnings)",
+      "synccheck": "ERROR SUMMARY: 0 errors"
+    },
+    "backward": {
+      "memcheck": "ERROR SUMMARY: 0 errors",
+      "racecheck": "RACECHECK SUMMARY: 0 hazards displayed (0 errors, 0 warnings)",
+      "synccheck": "ERROR SUMMARY: 0 errors"
+    }
+  },
+  "timing_command": [
+    "cellerator_tile_mix_bench",
+    "8192",
+    "128",
+    "11",
+    "32"
+  ],
+  "driver_version": "580.178.04",
+  "paired_fusion_speedup": {
+    "materialized_over_fused": 1.6548998287671235,
+    "within_run_95_percent_bootstrap_interval": [
+      1.6373110995310052,
+      1.6666667325949371
+    ],
+    "rounds": 11,
+    "bootstrap_resamples": 2000,
+    "seed": 17,
+    "analysis": "kda_experiments.selection.confirm at KDA 277c79b8cdd1d13c34a0dfd132b8bb504bcb5afc"
+  },
+  "timing": {
+    "device": "Tesla V100-SXM2-16GB",
+    "device_uuid_hex": "6c1cac7fa3600aefba982828bfd1db1a",
+    "sm": 70,
+    "cuda_runtime": 12090,
+    "cuda_driver": 13000,
+    "jobs": 8192,
+    "weight_slots_per_bank": 32,
+    "warmup_per_path": 32,
+    "iterations_per_sample": 128,
+    "exact_path_agreement_tiles": 8192,
+    "independent_reference_tiles": 32,
+    "intermediate_bytes_materialized": 4194304,
+    "live_published_scope": "mixer launch using already-published metadata",
+    "live_publish_and_mix_scope": "validate and publish resident metadata, then launch mixer",
+    "excluded": "candidate generation, packing, upload, and result verification",
+    "fused_samples_us": [15.248000, 15.888000, 15.352000, 15.160000, 15.152000, 15.168000, 15.528000, 15.184000, 15.128000, 15.184000, 15.136000],
+    "fused_median_us": 15.184000,
+    "materialized_samples_us": [25.103999, 25.119999, 25.567999, 25.280001, 25.008000, 25.367999, 25.136000, 25.103999, 25.008000, 25.127999, 25.184000],
+    "materialized_median_us": 25.127999,
+    "live_published_samples_us": [15.528000, 15.560000, 15.888000, 15.512000, 15.560000, 15.520000, 15.904000, 15.552000, 15.544000, 15.528000, 15.544000],
+    "live_published_median_us": 15.544000,
+    "live_publish_and_mix_samples_us": [29.495999, 29.360000, 29.352000, 29.279999, 29.360000, 29.320000, 29.352000, 29.352000, 29.239999, 29.344000, 29.408000],
+    "live_publish_and_mix_median_us": 29.352000
+  }
+}

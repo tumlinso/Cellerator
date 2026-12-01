@@ -16,7 +16,7 @@ from cellerator.torch.manifest import (
 )
 from cellerator.torch.supervision import categorical_target_columns
 from cellerator.torch.supervision import align_prediction_targets, reduce_prediction_loss
-from examples.nn_foundation.reference_models import (
+from tests.framework.nn_foundation.reference_models import (
     EventHistoryReferenceModel,
     ExpressionReferenceModel,
     atac_binary_loss,

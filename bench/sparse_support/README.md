@@ -15,6 +15,11 @@ an automatic runtime policy.
 python -m bench.sparse_support.evaluation catalog
 ```
 
+- [`train_synthetic.py`](train_synthetic.py) trains native sparse slices for
+  masked-gene and next-event prediction. It compares learned, soft-only, and
+  shuffled support on held-out fixtures and reports learning and gate-admission metrics,
+  preparation and training costs, and checkpoint continuation checks. The
+  driver requires the optional Cellerator Torch extension and CUDA.
 - `evidence/qualification/` contains native, Torch lifecycle, and synthetic
   learning receipts and source identities. The corrected v9 learning report
   supersedes the invalid sampled-gradient v8 result.

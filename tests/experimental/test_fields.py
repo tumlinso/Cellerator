@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from cellerator.experimental import ExecutionField
+from cellerator.experimental.fields import ExecutionField
 from cellerator.torch.product2 import Product2Module
 
 

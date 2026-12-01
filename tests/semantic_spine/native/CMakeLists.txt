@@ -20,5 +20,5 @@ foreach(name adapter preparation generation forward transpose lifecycle overhead
     target_compile_options(spine_${name}_test PRIVATE -UNDEBUG)
     target_link_libraries(spine_${name}_test PRIVATE cellerator_relation_update_support)
 endforeach()
-add_executable(spine_regulatory_reuse "${SPINE_ROOT}/examples/semantic_spine_v1/regulatory_reuse.cc")
+add_executable(spine_regulatory_reuse "${CMAKE_CURRENT_SOURCE_DIR}/../regulatory_reuse/regulatory_reuse.cc")
 target_link_libraries(spine_regulatory_reuse PRIVATE Cellerator::prepared_relation_cuda)

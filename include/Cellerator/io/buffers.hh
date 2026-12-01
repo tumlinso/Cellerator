@@ -64,7 +64,8 @@ inline bool host(memory::domain domain) noexcept {
 
 } // namespace detail
 
-inline Status plan_block(const MatrixInfo &info, Block block, uint64_t entries, ReadPlan *out) noexcept {
+inline Status plan_block(const MatrixInfo &info, Block block, uint64_t entries, ReadPlan *out,
+                         bool allow_sparse_minor = false) noexcept {
     if (!out || !block_fits(info, block) || !scalar_bytes(info.value)) return Status::invalid_argument;
     ReadPlan plan{};
     plan.block = block;
@@ -81,7 +82,7 @@ inline Status plan_block(const MatrixInfo &info, Block block, uint64_t entries, 
         const Range minor = major == Axis::row ? block.columns : block.rows;
         const uint64_t extent = major == Axis::row ? info.columns : info.rows;
         const uint64_t groups = major == Axis::row ? block.rows.count : block.columns.count;
-        if (minor.first || minor.count != extent) return Status::unsupported;
+        if (!allow_sparse_minor && (minor.first || minor.count != extent)) return Status::unsupported;
         const uint64_t index_limit = detail::index_limit(info.index), offset_limit = detail::index_limit(info.offset);
         if (!index_limit || !offset_limit) return Status::invalid_argument;
         if ((!groups || !extent) && entries) return Status::invalid_data;
@@ -97,10 +98,10 @@ inline Status plan_block(const MatrixInfo &info, Block block, uint64_t entries, 
 }
 
 inline Status check_destination(const MatrixInfo &info, const ReadPlan &plan,
-                                const Destination &destination) noexcept {
+                                const Destination &destination, bool allow_sparse_minor = false) noexcept {
     if (plan.generation != info.generation) return Status::stale;
     ReadPlan exact;
-    auto result = plan_block(info, plan.block, plan.entries, &exact);
+    auto result = plan_block(info, plan.block, plan.entries, &exact, allow_sparse_minor);
     if (result != Status::ok) return result;
     if (exact.entries != plan.entries || exact.value_bytes != plan.value_bytes ||
         exact.index_bytes != plan.index_bytes || exact.offset_bytes != plan.offset_bytes)
@@ -169,6 +170,22 @@ inline Status check_axis_buffers(AxisRequirements required, const AxisBuffers &o
         !detail::span(out.text, required.text_bytes, 1, &text) ||
         detail::overlap(rows, fields) || detail::overlap(rows, text) || detail::overlap(fields, text))
         return Status::invalid_argument;
+    return Status::ok;
+}
+
+inline Status check_annotation_buffers(AnnotationRequirements req, const AnnotationBuffers &out) noexcept {
+    size_t offsets = 0;
+    const bool text = req.kind == AnnotationKind::text;
+    if (text && (req.rows == SIZE_MAX || !detail::bytes_for(req.rows+1, sizeof(uint64_t), &offsets)))
+        return Status::capacity;
+    if (out.value_capacity < req.value_bytes || out.validity_capacity < req.rows ||
+        (text && out.offset_capacity <= req.rows)) return Status::capacity;
+    detail::Span values, validity, positions;
+    if (!detail::span(out.values, req.value_bytes, 1, &values) ||
+        !detail::span(out.validity, req.rows, 1, &validity) ||
+        !detail::span(out.offsets, offsets, alignof(uint64_t), &positions) ||
+        detail::overlap(values, validity) || detail::overlap(values, positions) ||
+        detail::overlap(validity, positions)) return Status::invalid_argument;
     return Status::ok;
 }
 

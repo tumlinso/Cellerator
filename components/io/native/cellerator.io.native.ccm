@@ -1,0 +1,48 @@
+module;
+
+#include <Cellerator/io/native.hh>
+#include <Cellerator/io/autoload_providers.hh>
+
+export module cellerator.io.native;
+export import cellerator.io;
+
+export namespace cellerator::io::native {
+using ::cellerator::io::native::PartLayout;
+using ::cellerator::io::native::PartInfo;
+using ::cellerator::io::native::PackRequirements;
+using ::cellerator::io::native::ManifestEntry;
+using ::cellerator::io::native::part_alignment;
+using ::cellerator::io::native::manifest_path_capacity;
+using ::cellerator::io::native::pack_requirements;
+using ::cellerator::io::native::pack;
+using ::cellerator::io::native::seal_part;
+using ::cellerator::io::native::part_file_budget;
+using ::cellerator::io::native::write_part;
+using ::cellerator::io::native::read_part_info;
+using ::cellerator::io::native::read_part;
+using ::cellerator::io::native::copy_part;
+using ::cellerator::io::native::bind_sell;
+using ::cellerator::io::native::read_rows_requirements;
+using ::cellerator::io::native::read_rows;
+using ::cellerator::io::native::write_manifest;
+using ::cellerator::io::native::append_manifest;
+using ::cellerator::io::native::manifest_file_budget;
+using ::cellerator::io::native::read_manifest;
+using ::cellerator::io::native::CollectionRequirements;
+using ::cellerator::io::native::CollectionSource;
+using ::cellerator::io::native::collection_requirements;
+using ::cellerator::io::native::read_collection;
+using ::cellerator::io::native::write_collection_sources;
+}
+
+export namespace cellerator::layout {
+using ::cellerator::layout::SlicedEllPackOptions;
+}
+
+export namespace cellerator::tensor::base::device {
+using ::cellerator::tensor::base::device::SlicedEllView;
+}
+
+export namespace cellerator::io::autoload {
+using ::cellerator::io::autoload::native_provider;
+}

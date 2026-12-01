@@ -11,7 +11,7 @@ def main():
         native = importlib.import_module("cellerator._conditional_native")
     except ModuleNotFoundError:
         native = importlib.import_module("_conditional_native")
-    path = Path(__file__).resolve().parents[3] / "examples/framework/scheduled_native_experts.py"
+    path = Path(__file__).resolve().parents[1] / "scenarios/scheduled_native_experts.py"
     spec = importlib.util.spec_from_file_location("scheduled_native_experts", path)
     example = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(example)

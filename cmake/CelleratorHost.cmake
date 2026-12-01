@@ -55,6 +55,10 @@ install(FILES "${CELLERATOR_HOST_CONFIG}"
 # Import optional providers after the core build has registered its own exports.
 function(cellerator_append_optional_component_config)
     file(APPEND "${CELLERATOR_HOST_CONFIG}" [=[
+if(("knowledge" IN_LIST Cellerator_FIND_COMPONENTS OR "knowledge_catalog" IN_LIST Cellerator_FIND_COMPONENTS)
+   AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/KnowledgeComponent.cmake")
+    include("${CMAKE_CURRENT_LIST_DIR}/KnowledgeComponent.cmake")
+endif()
 if(("annotation" IN_LIST Cellerator_FIND_COMPONENTS OR "tokenization" IN_LIST Cellerator_FIND_COMPONENTS)
    AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/AnnotationComponent.cmake")
     include("${CMAKE_CURRENT_LIST_DIR}/AnnotationComponent.cmake")
@@ -79,7 +83,7 @@ endif()
 ]=])
     if(TARGET Cellerator::io)
         file(APPEND "${CELLERATOR_HOST_CONFIG}" [=[
-if("io" IN_LIST Cellerator_FIND_COMPONENTS AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/IoComponent.cmake")
+if(Cellerator_FIND_COMPONENTS MATCHES "(^|;)io($|_|;)" AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/IoComponent.cmake")
     include("${CMAKE_CURRENT_LIST_DIR}/IoComponent.cmake")
 endif()
 ]=])
@@ -112,10 +116,11 @@ foreach(name IN ITEMS generic_cpu_relation_apply cpu_transpose_and_contraction
         add_test(NAME cellerator_${name}_test COMMAND cellerator_${name}_test)
     endif()
 endforeach()
+include("${PROJECT_SOURCE_DIR}/tests/relation_algebra/biological_relations.cmake")
 foreach(example event_forward multimodal)
     set(target "cellerator_cell_${example}_example")
     add_executable(${target} ${CELLERATOR_CHECK_EXCLUDE_FROM_ALL}
-        "${PROJECT_SOURCE_DIR}/examples/native_cell/${example}.cc")
+        "${PROJECT_SOURCE_DIR}/tests/cell/${example}.cc")
     target_link_libraries(${target} PRIVATE Cellerator::headers)
     if(CELLERATOR_BUILD_TESTS)
         add_test(NAME ${target} COMMAND ${target})

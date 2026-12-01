@@ -130,6 +130,14 @@ class IntegrityTests(unittest.TestCase):
         for entry in load(PACKAGE/'machine/delivery_files.json')['files']:
             src=PACKAGE.parents[1]/entry['path'];dst=repo/entry['path'];dst.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(src,dst)
         return destination
+
+    def refresh_manifest(self, package):
+        manifest = package / 'MANIFEST.sha256'
+        files = sorted(path for path in package.rglob('*') if path.is_file() and path != manifest)
+        manifest.write_text(''.join(
+            f'{vp.digest(path)}  {path.relative_to(package).as_posix()}\n'
+            for path in files))
+
     def test_36_delivered_integrity(self):vp.validate(PACKAGE)
     def test_37_manifest_tampering(self):
         with tempfile.TemporaryDirectory() as td:
@@ -142,10 +150,12 @@ class IntegrityTests(unittest.TestCase):
     def test_39_delivery_tampering(self):
         with tempfile.TemporaryDirectory() as td:
             p=self.copied(td);f=p.parents[1]/load(p/'machine/delivery_files.json')['files'][0]['path'];f.write_text(f.read_text()+'tamper')
+            self.refresh_manifest(p)
             with self.assertRaisesRegex(ValueError,'delivery mismatch'):vp.validate(p)
     def test_40_extra_example_file(self):
         with tempfile.TemporaryDirectory() as td:
             p=self.copied(td);d=load(p/'machine/delivery_files.json');f=p.parents[1]/d['roots'][0]/'unlisted.cc';f.write_text('unlisted')
+            self.refresh_manifest(p)
             with self.assertRaisesRegex(ValueError,'delivery membership'):vp.validate(p)
 
 if __name__=='__main__':unittest.main(verbosity=2)

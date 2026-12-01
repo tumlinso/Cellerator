@@ -60,5 +60,6 @@ if(NOT CELLERATOR_ENABLE_CUDA STREQUAL "OFF")
         CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED YES)
 
     cellerator_include_checks(tests/semantic_spine/CMakeLists.txt)
-    cellerator_include_checks(examples/semantic_spine_v1/CMakeLists.txt)
 endif()
+
+cellerator_include_checks(tests/semantic_spine/regulatory_reuse/CMakeLists.txt)

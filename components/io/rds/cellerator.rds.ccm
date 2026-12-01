@@ -3,10 +3,15 @@ module;
 #include <stddef.h>
 #include <stdint.h>
 #include <Cellerator/execution/streaming/source.hh>
+#include <Cellerator/io/autoload_providers.hh>
 #include <Cellerator/memory/view.hh>
 #include <Cellerator/tensor/base/compressed.hh>
 
 export module cellerator.io.rds;
+
+export namespace cellerator::io::autoload {
+using ::cellerator::io::autoload::rds_provider;
+}
 
 namespace cellerator::io::rds::detail {
 struct IndexedFile;
@@ -76,6 +81,12 @@ public:
     // false cancels the scan and removes its incomplete index.
     [[nodiscard]] Status scan(const char* index_path, uint64_t checkpoint_spacing_bytes,
                               IoStats&, bool (*continue_scan)(void*) noexcept = nullptr,
+                              void* context = nullptr) noexcept;
+    // The durable budget includes temporary index files. When it cannot hold an
+    // index, the scan keeps validating and readers replay from the source.
+    [[nodiscard]] Status scan(const char* index_path, uint64_t checkpoint_spacing_bytes,
+                              uint64_t index_budget_bytes, IoStats&,
+                              bool (*continue_scan)(void*) noexcept = nullptr,
                               void* context = nullptr) noexcept;
     [[nodiscard]] Status info(FileInfo&, Validation&) const noexcept;
     [[nodiscard]] Status requirements(const ColumnRange*, size_t, ReadRequirements&,

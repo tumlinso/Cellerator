@@ -1,4 +1,5 @@
 # Model compatibility
 
-Research workload headers live under [examples/models](../../../examples/models)
-and install under `Cellerator/examples/models`.
+The developmental-time headers live under [examples/models](../../../examples/models/).
+The StateReduce headers live with the [regression workload](../../../tests/workloads/state_reduce/).
+Both install under `Cellerator/examples/models`.

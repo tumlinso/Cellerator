@@ -101,10 +101,10 @@ st::shared_ptr<int> p;
         base = self.commit()
         self.git("mv", "src/old.cc", "src/renamed.cc")
         self.git("rm", "-q", "src/deleted.cc")
-        self.write("examples/native_cell/new.cc", "std::span<int> x;\n")
+        self.write("examples/new.cc", "std::span<int> x;\n")
         result = self.check("--base", base)
         self.assertEqual(result.returncode, 1)
-        self.assertIn("examples/native_cell/new.cc", result.stderr)
+        self.assertIn("examples/new.cc", result.stderr)
         self.assertNotIn("renamed.cc", result.stderr)
         self.assertNotIn("deleted.cc", result.stderr)
 
@@ -122,13 +122,33 @@ st::shared_ptr<int> p;
 
     def test_authored_boundaries_digit_separators_and_alias(self):
         base = self.commit()
-        for path in ("src/interop/native.cc", "examples/experimental/example.cc", "examples/torch/example.cc"):
+        for path in ("src/interop/native.cc", "examples/experimental/example.cc", "examples/models/example.cc"):
             self.write(path, "auto n = 1'000; std::tuple<int> forbidden;\n")
         self.write("modules/alias.cppm", "namespace s = std;\ns::pair<int, int> p;\n")
         result = self.check("--base", base)
         self.assertEqual(result.returncode, 1)
-        for name in ("src/interop/native.cc", "examples/experimental/example.cc", "examples/torch/example.cc", "standard namespace alias", "s::pair"):
+        for name in ("src/interop/native.cc", "examples/experimental/example.cc", "examples/models/example.cc", "standard namespace alias", "s::pair"):
             self.assertIn(name, result.stderr)
+
+    def test_relocated_sources_keep_patch_coverage(self):
+        paths = (
+            ("examples/trajectory/trajectory_query.cuh", "tests/workloads/trajectory/trajectory_query.cuh"),
+            ("examples/native_neighborhood_moments/main.cc", "examples/rna_velocity/main.cc"),
+        )
+        source = "int keep;\nstd::vector<int> existing;\nint another_existing_value;\n"
+        for old_path, _ in paths:
+            self.write(old_path, source)
+        base = self.commit()
+        for old_path, new_path in paths:
+            (self.repo / old_path).unlink()
+            self.write(new_path, source + "std::pair<int, int> added;\n")
+            self.git("add", "-A", "--", old_path, new_path)
+        result = self.check("--base", base)
+        self.assertEqual(result.returncode, 1)
+        for _, new_path in paths:
+            self.assertNotIn(new_path + ":1:", result.stderr)
+            self.assertNotIn(new_path + ":2:", result.stderr)
+            self.assertIn(new_path + ":4:", result.stderr)
 
     def test_native_modules_and_included_sources(self):
         self.write("modules/existing.ccm", "int old;\n")

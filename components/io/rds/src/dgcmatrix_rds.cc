@@ -278,6 +278,7 @@ XdrStatus scan_dgcmatrix(XdrInput &in, const DgcMatrixSink &sink, DgcMatrixLayou
             status = read_vector(in, integer, np);
             if (status == S::ok) {
                 if (!np || np > uint32_t(INT32_MAX) + 1u) return S::invalid;
+                layout.column_offset = in.position;
                 layout.offsets_count = np;
                 if (!publish(dgc_offsets)) return S::io_error;
                 status = read_offsets(in, sink, np, terminal);

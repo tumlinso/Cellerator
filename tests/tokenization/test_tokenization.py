@@ -34,6 +34,34 @@ def make_vocab(identities, tokens=None, policy=tok.UnknownIdentityPolicy.error):
 
 
 class TokenizationCpuTests(unittest.TestCase):
+    def test_ranked_counts_and_appended_event_history_use_same_vocabulary(self):
+        identities = cpu_tensor([100, 200, 300], torch.int64)
+        vocab = make_vocab(identities, [10, 20, 30])
+        counts = cpu_tensor([[20., 100., 0.], [0., 4., 8.]], torch.float64)
+        medians = cpu_tensor([2., 200., 4.], torch.float64)
+        ranked = tok.geneformer_style(
+            counts, counts.sum(1), medians, identities, vocab, max_per_row=2,
+        )
+        self.assertEqual(ragged(ranked), [[10, 20], [30, 20]])
+
+        history = tok.SequenceBuffer.create([8, 4], {"time": cpu_tensor([])})
+        events = tok.event_stream(
+            cpu_tensor([100, 200, 100, 300]), cpu_tensor([0, 3, 4]), vocab,
+            {"time": cpu_tensor([0.1, 0.2, 0.8, 0.3])},
+        )
+        history.append_checked(cpu_tensor([0, 1]), events)
+        injected = tok.event_stream(
+            cpu_tensor([200]), cpu_tensor([0, 1]), vocab,
+            {"time": cpu_tensor([1.0])},
+        )
+        history.append_checked(cpu_tensor([0]), injected)
+
+        packed = history.compact()
+        self.assertEqual(ragged(packed), [[10, 20, 10, 20], [30]])
+        torch.testing.assert_close(
+            packed.attributes["time"], cpu_tensor([0.1, 0.2, 0.8, 1.0, 0.3]),
+        )
+
     def test_gene_vocabulary_gtf_build_aliases_and_roundtrip(self):
         with tempfile.TemporaryDirectory(prefix="cellerator-gene-vocabulary-") as directory:
             annotation = Path(directory) / "genes.gtf"

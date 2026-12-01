@@ -44,6 +44,7 @@ requests `spmm_reference` and `physical_projection` by component name.
 
 | Work | Build choice and guide |
 |---|---|
+| Bind curated regulation or protein complexes to model features | Enable `CELLERATOR_ENABLE_KNOWLEDGE`. The [knowledge component](../components/knowledge/) covers acquisition, offline C++ generation and native bindings. |
 | Author a native model | Ordinary typed C++ models can share parameters and borrow views. Enable `CELLERATOR_ENABLE_NN=ON` for the optional LibTorch-backed neural component. [Native model authoring](native_nn.qmd) |
 | Import C++ modules | Enable `CELLERATOR_ENABLE_MODULES=ON` for the primary native interfaces and the NN interface when selected. Supply a matching `clang-scan-deps` and use strict C++20 or C++23 in importing targets. CUDA translation units use headers. [Native authoring](native_nn.qmd) |
 | Use Python or Torch | The Python distribution builds the host Product2 extension. Compiled Torch adapters, tokenization and CUDA-backed operations have separate options and dependencies. [Package and build choices](development/python-bindings.md) · [Model authoring and training](nn_foundation.qmd) |

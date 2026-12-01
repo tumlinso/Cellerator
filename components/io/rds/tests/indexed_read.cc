@@ -162,7 +162,8 @@ struct ScanPause {
     }
 };
 
-void live(const char* source, const fs::path& path, bool corrupted) {
+void live(const char* source, const fs::path& path, bool corrupted,
+          uint64_t budget = UINT64_MAX, bool durable_index = true) {
     LiveFile file;
     LiveReadContext context;
     IoStats scan_stats;
@@ -176,7 +177,7 @@ void live(const char* source, const fs::path& path, bool corrupted) {
     std::atomic<bool> finished{false};
     Status result = Status::not_ready;
     std::thread scan([&] {
-        result = file.scan(path.c_str(), 32, scan_stats, ScanPause::gate, &pause);
+        result = file.scan(path.c_str(), 32, budget, scan_stats, ScanPause::gate, &pause);
         finished.store(true);
     });
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -218,7 +219,7 @@ void live(const char* source, const fs::path& path, bool corrupted) {
           file.stats().decoded_bytes == scan_stats.decoded_bytes &&
           scan_stats.decoded_bytes >= early_work.decoded_bytes,
           "live sequential work reconciles with final scan totals");
-    if (!corrupted) {
+    if (!corrupted && durable_index) {
         RdsFile durable;
         ReadContext indexed;
         PreparedRead prepared;
@@ -232,9 +233,17 @@ void live(const char* source, const fs::path& path, bool corrupted) {
                                 {offsets, 3, host}, view) == Status::ok &&
               live_decoded < indexed.stats().decoded_bytes,
               "upcoming live value span captured without a checkpoint replay");
-    } else {
+    } else if (corrupted) {
         check(result != Status::ok && file.info(info, validated) == result && !fs::exists(path),
               "corrupt suffix invalidates source and prevents publication");
+    } else {
+        check(result == Status::ok && file.info(info, validated) == Status::ok &&
+              validated == Validation::source_verified && !info.index_bytes && !fs::exists(path),
+              "budget-limited scan verifies the source without a durable index");
+        check(context.read_names_into(Axis::cells, {2, 1}, {names, 1, host},
+                                      {bytes, sizeof(bytes), host}, needed) == Status::ok &&
+              needed == 7 && std::string_view(names[0].text, names[0].size) == "cell-c",
+              "name selection replays from the source after quota overflow");
     }
 }
 }
@@ -266,6 +275,8 @@ int main(int argc, char** argv) {
     check(fetch(file), "source adapter lengths, typed payload and read statistics");
 
     live(argv[1], dir / "live.index", false);
+    live(argv[1], dir / "live-no-index", false, 0, false);
+    live(argv[1], dir / "live-budget-overflow", false, 33003, false);
     const auto broken_source = dir / "broken.rds";
     fs::copy_file(argv[1], broken_source);
     {
@@ -278,6 +289,7 @@ int main(int argc, char** argv) {
         check(bool(bytes.put(static_cast<char>(crc ^ 1))), "corrupt gzip trailer CRC");
     }
     live(broken_source.c_str(), dir / "broken.index", true);
+    live(broken_source.c_str(), dir / "broken-no-index", true, 0, false);
     {
         LiveFile cancelled;
         Validation validation;

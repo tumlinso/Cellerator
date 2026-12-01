@@ -1,56 +1,130 @@
 include("${PROJECT_SOURCE_DIR}/cmake/CelleratorModuleInterfaces.cmake")
+include("${CMAKE_CURRENT_SOURCE_DIR}/IoPrebuiltModules.cmake")
 cellerator_require_module_scanner()
 set(CMAKE_CXX_SCAN_FOR_MODULES ON)
 
 option(CELLERATOR_IO_ENABLE_ANNDATA "Include the AnnData++ provider in native I/O" ON)
 option(CELLERATOR_IO_ENABLE_RDS "Include the indexed RDS provider in native I/O" ON)
 option(CELLERATOR_IO_ENABLE_MATRIX_MARKET "Include the Matrix Market and MEX provider in native I/O" ON)
+option(CELLERATOR_IO_ENABLE_NATIVE "Include the CPU CellShard provider in native I/O" OFF)
+option(CELLERATOR_IO_ENABLE_AUTOLOAD "Build the progressive I/O session" ON)
+option(CELLERATOR_IO_INSTALL_BMI "Install prebuilt Clang I/O interfaces for matching consumers" ON)
 
-add_library(cellerator_io STATIC cellerator.io.cc)
-add_library(Cellerator::io ALIAS cellerator_io)
-set_target_properties(cellerator_io PROPERTIES
-    EXPORT_NAME io_binary CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES ON)
-target_compile_features(cellerator_io PUBLIC cxx_std_20)
-target_sources(cellerator_io PUBLIC FILE_SET CXX_MODULES FILES cellerator.io.ccm)
-target_link_libraries(cellerator_io PUBLIC Cellerator::headers)
-target_compile_definitions(cellerator_io PRIVATE
-    CELLERATOR_IO_RDS=$<BOOL:${CELLERATOR_IO_ENABLE_RDS}>
-    CELLERATOR_IO_ANNDATA=$<BOOL:${CELLERATOR_IO_ENABLE_ANNDATA}>
-    CELLERATOR_IO_MATRIX_MARKET=$<BOOL:${CELLERATOR_IO_ENABLE_MATRIX_MARKET}>)
+set(CELLERATOR_IO_BMI_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cellerator/io/bmi")
+if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang" OR NOT CMAKE_GENERATOR STREQUAL "Ninja")
+    set(CELLERATOR_IO_INSTALL_BMI OFF)
+endif()
+
+function(cellerator_io_archive component interface)
+    set(target cellerator_${component})
+    set(export CelleratorIo_${component}Targets)
+    add_library(${target} STATIC ${ARGN})
+    add_library(Cellerator::${component} ALIAS ${target})
+    set_target_properties(${target} PROPERTIES EXPORT_NAME ${component}_binary
+        CXX_EXTENSIONS OFF CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_SCAN_FOR_MODULES ON)
+    target_compile_features(${target} PUBLIC cxx_std_20)
+    target_link_libraries(${target} PUBLIC Cellerator::headers)
+    if(interface)
+        target_sources(${target} PUBLIC FILE_SET CXX_MODULES FILES "${interface}")
+        set(_bmi_destination "")
+        if(CELLERATOR_IO_INSTALL_BMI)
+            set(_bmi_destination "${CELLERATOR_IO_BMI_DESTINATION}")
+        endif()
+        install(TARGETS ${target} EXPORT ${export}
+            ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+            FILE_SET CXX_MODULES DESTINATION "${CMAKE_INSTALL_DATADIR}/Cellerator/modules/io"
+            CXX_MODULES_BMI DESTINATION "${_bmi_destination}")
+        install(EXPORT ${export} NAMESPACE Cellerator::
+            CXX_MODULES_DIRECTORY ${component}-cxx-modules
+            DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/Cellerator")
+    else()
+        install(TARGETS ${target} EXPORT ${export} ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
+        install(EXPORT ${export} NAMESPACE Cellerator:: DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/Cellerator")
+    endif()
+endfunction()
+
+cellerator_io_archive(io_common cellerator.io.ccm matrix.cc)
+if(CELLERATOR_IO_ENABLE_AUTOLOAD OR CELLERATOR_IO_ENABLE_NATIVE)
+    target_sources(cellerator_io_common PRIVATE autoload/catalog.cc autoload/annotation_store.cc)
+endif()
+cellerator_io_archive(io "" cellerator.io.cc)
+target_link_libraries(cellerator_io PUBLIC Cellerator::io_common)
+foreach(provider IN ITEMS RDS ANNDATA MATRIX_MARKET NATIVE)
+    target_compile_definitions(cellerator_io PRIVATE CELLERATOR_IO_${provider}=$<BOOL:${CELLERATOR_IO_ENABLE_${provider}}>)
+endforeach()
 
 if(CELLERATOR_IO_ENABLE_RDS OR CELLERATOR_IO_ENABLE_MATRIX_MARKET)
     find_package(ZLIB REQUIRED)
-    target_sources(cellerator_io PRIVATE gzip_seek.cc)
-    target_link_libraries(cellerator_io PRIVATE ZLIB::ZLIB)
+    cellerator_io_archive(io_gzip "" gzip_seek.cc)
+    target_link_libraries(cellerator_io_gzip PRIVATE ZLIB::ZLIB)
+endif()
+if(CELLERATOR_IO_ENABLE_RDS OR CELLERATOR_IO_ENABLE_AUTOLOAD OR CELLERATOR_IO_ENABLE_NATIVE)
+    find_package(Threads REQUIRED)
 endif()
 if(CELLERATOR_IO_ENABLE_RDS)
-    find_package(Threads REQUIRED)
-    target_sources(cellerator_io
-        PRIVATE rds/source.cc rds/src/cellerator.rds.cc rds/src/dgcmatrix_rds.cc rds/src/rds_index.cc
-        PUBLIC FILE_SET CXX_MODULES FILES rds/cellerator.rds.ccm)
-    target_link_libraries(cellerator_io PRIVATE Threads::Threads)
+    cellerator_io_archive(io_rds rds/cellerator.rds.ccm
+        rds/source.cc rds/src/cellerator.rds.cc rds/src/dgcmatrix_rds.cc rds/src/rds_index.cc)
+    target_sources(cellerator_io_rds PRIVATE autoload/rds_provider.cc)
+    target_link_libraries(cellerator_io_rds PRIVATE Cellerator::io_gzip Threads::Threads)
+    target_link_libraries(cellerator_io PUBLIC Cellerator::io_rds)
     add_subdirectory(rds)
 endif()
-if(CELLERATOR_IO_ENABLE_ANNDATA)
+if(CELLERATOR_IO_ENABLE_ANNDATA OR CELLERATOR_IO_ENABLE_NATIVE)
     if(NOT TARGET anndatapp::anndatapp)
         if(NOT EXISTS "${PROJECT_SOURCE_DIR}/packages/anndatapp/CMakeLists.txt")
-            message(FATAL_ERROR "Initialize packages/anndatapp or configure with CELLERATOR_IO_ENABLE_ANNDATA=OFF.")
+            message(FATAL_ERROR "Initialize packages/anndatapp to enable the AnnData or CellShard provider.")
         endif()
         add_subdirectory("${PROJECT_SOURCE_DIR}/packages/anndatapp" "${PROJECT_BINARY_DIR}/packages/anndatapp")
     endif()
-    target_sources(cellerator_io
-        PRIVATE anndata/source.cc anndata/cellerator.anndata.cc
-        PUBLIC FILE_SET CXX_MODULES FILES anndata/cellerator.anndata.cppm)
-    target_link_libraries(cellerator_io PUBLIC
-        $<BUILD_INTERFACE:anndatapp::anndatapp> $<INSTALL_INTERFACE:anndatapp::anndatapp>)
+    if(CELLERATOR_IO_INSTALL_BMI AND TARGET anndatapp AND TARGET anndatapp_core)
+        cellerator_install_io_dependency_bmis(anndatapp anndatapp_core)
+    endif()
+endif()
+if(CELLERATOR_IO_ENABLE_ANNDATA)
+    cellerator_io_archive(io_anndata anndata/cellerator.anndata.cppm
+        anndata/source.cc anndata/cellerator.anndata.cc autoload/anndata_provider.cc)
+    target_link_libraries(cellerator_io_anndata PUBLIC anndatapp::anndatapp)
+    target_link_libraries(cellerator_io PUBLIC Cellerator::io_anndata)
 endif()
 if(CELLERATOR_IO_ENABLE_MATRIX_MARKET)
-    target_sources(cellerator_io PRIVATE
-        matrix_market/text.cc
-        matrix_market/coordinate.cc
-        matrix_market/index.cc
-        matrix_market/mex.cc
-        matrix_market/matrix_market.cc)
+    cellerator_io_archive(io_matrix_market matrix_market/cellerator.io.matrix_market.ccm
+        matrix_market/text.cc matrix_market/coordinate.cc matrix_market/index.cc
+        matrix_market/mex.cc matrix_market/matrix_market.cc autoload/matrix_market_provider.cc)
+    target_link_libraries(cellerator_io_matrix_market PRIVATE Cellerator::io_gzip)
+    target_link_libraries(cellerator_io PUBLIC Cellerator::io_matrix_market)
+endif()
+if(CELLERATOR_IO_ENABLE_NATIVE)
+    enable_language(C)
+    function(cellerator_add_cellshard_inspect)
+        if(NOT EXISTS "${PROJECT_SOURCE_DIR}/packages/CellShard/CMakeLists.txt")
+            message(FATAL_ERROR "Initialize packages/CellShard to enable the native CellShard provider.")
+        endif()
+        foreach(feature ENABLE_CUDA ENABLE_PYTHON BUILD_EXPORT BUILD_INGEST BUILD_APPS BUILD_TESTS
+                BUILD_SERVE BUILD_RDS_SERVE BUILD_PRELOADED_SERVE INSTALL_PREPROCESS)
+            set(CELLSHARD_${feature} OFF)
+        endforeach()
+        set(CELLSHARD_CELLERATOR_SOURCE_DIR "${PROJECT_SOURCE_DIR}")
+        add_subdirectory("${PROJECT_SOURCE_DIR}/packages/CellShard" "${PROJECT_BINARY_DIR}/packages/CellShard")
+    endfunction()
+    if(NOT TARGET CellShard::inspect)
+        cellerator_add_cellshard_inspect()
+    endif()
+    cellerator_io_archive(io_native native/cellerator.io.native.ccm
+        native/parts.cc native/manifest.cc native/pack.cc native/bundle.cc native/csh5.cc
+        native/collection.cc autoload/native_provider.cc)
+    target_link_libraries(cellerator_io_native PUBLIC Cellerator::io_common PRIVATE CellShard::inspect Threads::Threads)
+    target_link_libraries(cellerator_io PUBLIC Cellerator::io_native)
+endif()
+if(CELLERATOR_IO_ENABLE_AUTOLOAD)
+    cellerator_io_archive(io_autoload autoload/cellerator.io.autoload.ccm
+        autoload/session.cc autoload/tuning.cc autoload/cell_sparse.cc
+        autoload/collection_read.cc)
+    target_link_libraries(cellerator_io_autoload PUBLIC Cellerator::io_common PRIVATE Threads::Threads)
+    if(CELLERATOR_IO_ENABLE_NATIVE)
+        target_sources(cellerator_io_autoload PRIVATE autoload/bundle_repack.cc)
+        target_compile_definitions(cellerator_io_autoload PRIVATE CELLERATOR_AUTOLOAD_NATIVE=1)
+        target_link_libraries(cellerator_io_autoload PRIVATE Cellerator::io_native)
+    endif()
 endif()
 
 # CellShard can reuse the RDS BMI from a matching host build.
@@ -66,20 +140,17 @@ set(Cellerator_RDS_HOST_VERSION [==[${CMAKE_CXX_COMPILER_VERSION}]==])
 set(Cellerator_RDS_HOST_CONFIG [==[$<CONFIG>]==])
 set(Cellerator_RDS_HOST_FLAGS [==[${CMAKE_CXX_FLAGS}]==])
 set(Cellerator_RDS_HOST_CONFIG_FLAGS [==[${CMAKE_CXX_FLAGS_${_rds_host_config}}]==])
-set(Cellerator_RDS_HOST_BMI [==[${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/cellerator_io.dir/cellerator.io.rds.pcm]==])
-set(Cellerator_RDS_HOST_LIBRARY [==[$<TARGET_FILE:cellerator_io>]==])
+set(Cellerator_RDS_HOST_BMI [==[${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/cellerator_io_rds.dir/cellerator.io.rds.pcm]==])
+set(Cellerator_RDS_HOST_LIBRARY [==[$<TARGET_FILE:cellerator_io_rds>]==])
+set(Cellerator_RDS_HOST_DEPENDENCIES [==[$<TARGET_FILE:cellerator_io_gzip>]==])
 ")
 elseif(EXISTS "${_rds_host_manifest}")
     file(REMOVE "${_rds_host_manifest}")
 endif()
 
-install(TARGETS cellerator_io EXPORT CelleratorIoTargets
-    ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
-    FILE_SET CXX_MODULES DESTINATION "${CMAKE_INSTALL_DATADIR}/Cellerator/modules/io")
-install(EXPORT CelleratorIoTargets NAMESPACE Cellerator::
-    CXX_MODULES_DIRECTORY io-cxx-modules DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/Cellerator")
 configure_file(IoComponent.cmake.in IoComponent.cmake @ONLY)
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/IoComponent.cmake"
+    "${CMAKE_CURRENT_SOURCE_DIR}/IoPrebuiltModules.cmake"
     "${PROJECT_SOURCE_DIR}/cmake/CelleratorModuleInterfaces.cmake"
     DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/Cellerator")
 
@@ -117,4 +188,43 @@ if(CELLERATOR_BUILD_TESTS AND CELLERATOR_IO_ENABLE_MATRIX_MARKET)
         CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES ON)
     target_link_libraries(cellerator_io_matrix_market_test PRIVATE Cellerator::io ZLIB::ZLIB)
     add_test(NAME cellerator-io-matrix-market COMMAND cellerator_io_matrix_market_test)
+endif()
+
+if(CELLERATOR_BUILD_TESTS AND CELLERATOR_IO_ENABLE_NATIVE)
+    add_executable(cellerator_io_csh5_test native/csh5_test.cc
+        "${PROJECT_SOURCE_DIR}/packages/CellShard/tests/serve_archive_fixture.cc")
+    set_target_properties(cellerator_io_csh5_test PROPERTIES CXX_EXTENSIONS OFF)
+    target_link_libraries(cellerator_io_csh5_test PRIVATE Cellerator::io_native CellShard::inspect)
+    add_test(NAME cellerator-io-csh5 COMMAND cellerator_io_csh5_test)
+    add_executable(cellerator_io_native_parts_test native/parts_test.cc)
+    target_link_libraries(cellerator_io_native_parts_test PRIVATE Cellerator::io_native)
+    add_test(NAME cellerator-io-native-parts COMMAND cellerator_io_native_parts_test)
+    add_executable(cellerator_io_collection_test native/collection_test.cc)
+    target_link_libraries(cellerator_io_collection_test PRIVATE Cellerator::io_native)
+    add_test(NAME cellerator-io-collection COMMAND cellerator_io_collection_test)
+endif()
+
+if(CELLERATOR_BUILD_TESTS AND CELLERATOR_IO_ENABLE_AUTOLOAD)
+    add_executable(cellerator_io_catalog_test autoload/tests/catalog.cc)
+    target_link_libraries(cellerator_io_catalog_test PRIVATE Cellerator::io_common)
+    add_test(NAME cellerator-io-catalog COMMAND cellerator_io_catalog_test
+        "${CMAKE_CURRENT_BINARY_DIR}/autoload-catalog-test.bin")
+    add_executable(cellerator_io_tuning_test autoload/tests/tuning_test.cc)
+    target_link_libraries(cellerator_io_tuning_test PRIVATE Cellerator::io_autoload)
+    if(CELLERATOR_IO_ENABLE_NATIVE)
+        target_compile_definitions(cellerator_io_tuning_test PRIVATE CELLERATOR_TEST_NATIVE_TUNING=1)
+        target_link_libraries(cellerator_io_tuning_test PRIVATE Cellerator::io_native)
+        add_executable(cellerator_io_autoload_bundle_repack_test autoload/tests/bundle_repack_test.cc)
+        target_link_libraries(cellerator_io_autoload_bundle_repack_test PRIVATE Cellerator::io_autoload Cellerator::io_native)
+        add_test(NAME cellerator-io-bundle-repack COMMAND cellerator_io_autoload_bundle_repack_test)
+        add_executable(cellerator_io_autoload_assembly_session_test autoload/tests/assembly_session_test.cc)
+        target_link_libraries(cellerator_io_autoload_assembly_session_test PRIVATE
+            Cellerator::io_autoload Cellerator::io_native)
+        add_test(NAME cellerator-io-assembly-session COMMAND cellerator_io_autoload_assembly_session_test)
+        add_executable(cellerator_io_runtime_schedule_test autoload/tests/runtime_schedule_test.cc)
+        target_link_libraries(cellerator_io_runtime_schedule_test PRIVATE
+            Cellerator::io_autoload Cellerator::io_native)
+        add_test(NAME cellerator-io-runtime-schedule COMMAND cellerator_io_runtime_schedule_test)
+    endif()
+    add_test(NAME cellerator-io-tuning COMMAND cellerator_io_tuning_test)
 endif()
