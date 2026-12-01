@@ -24,6 +24,14 @@ for the full embryo 13 and prefix embryo 25 workloads. Supply the original
 RDS directory with `--root`, and optionally pass a fingerprint file from
 [`embryo_oracle.py`](embryo_oracle.py) with `--oracle`.
 
+For `--mode indexed`, build the `cellerator_rds_access_bench` CMake target
+and pass the executable with `--index-builder`. The cold indexed route
+charges the builder subprocesses and sidecar creation before the first read.
+It also reports that time separately as `index_build_s`. The warm route
+reuses the sidecars. Both indexed sessions read with a zero cache budget.
+The earlier receipt measured first availability during an in-session scan,
+so its indexed first-read time has a different boundary.
+
 Add `--same-handle --require-idle-resume` to replay the cached prefix on
 the original open dataset and check that its unfinished tail progresses
 after the read burst. Repeat with `--manifest-first` to reverse the

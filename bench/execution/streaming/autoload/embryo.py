@@ -8,6 +8,8 @@ import os
 from pathlib import Path
 import random
 import resource
+import shutil
+import subprocess
 import tempfile
 import time
 
@@ -15,7 +17,7 @@ import numpy as np
 
 
 MODES = {
-    "indexed": {"packing": "csr", "tune": False, "allow_fp16_conversion": False},
+    "indexed": {"packing": "csr", "tune": False, "cache_bytes": 0},
     "csr": {"packing": "csr", "tune": False},
     "sorted-sell": {"packing": "sliced_ell", "tune": False, "slice_rows": 16, "sort_window": 256},
     "adaptive": {"packing": "auto", "tune": True},
@@ -214,20 +216,31 @@ def run(paths, directory, mode, args, fingerprints):
     from cellerator import io
 
     options = dict(cache_directory=directory, workers=4, workspace_bytes=512 << 20,
-                   cache_bytes=4 << 30, **MODES[mode])
+                   cache_bytes=4 << 30)
+    options.update(MODES[mode])
     if args.compact_columns is not None:
         options["compact_columns"] = args.compact_columns
     start = time.monotonic()
-    with io.autoload(paths, **options) as dataset:
+    inputs = paths
+    index_build = None
+    if mode == "indexed":
+        inputs = []
+        for source, path in enumerate(paths):
+            sidecar = directory / f"source-{source}.rdsidx"
+            subprocess.run([args.index_builder, "build", path, sidecar, "as-is"],
+                           check=True, timeout=args.timeout, stdout=subprocess.DEVNULL)
+            inputs.append({"path": path, "index_path": sidecar})
+        index_build = time.monotonic() - start
+    with io.autoload(inputs, **options) as dataset:
         first = dataset.read(0, 0, args.batch, source_precision=True, timeout=args.timeout)
         initial = time.monotonic() - start
         validation = first.validation
         del first
         if mode == "indexed":
-            # The direct comparison uses a completed index and charges this step.
+            # Verification and preparation of the explicit sidecars are timed.
             index = wait_coverage(dataset, [], args.timeout, full=True)
-            if not all(s["validation"] == "source_verified" for s in index["inputs"]):
-                raise ValueError("the direct route did not finish source verification")
+            if index["parts"] or not all(s["validation"] == "source_verified" for s in index["inputs"]):
+                raise ValueError("the indexed route must verify every source without publishing parts")
             index_ready = time.monotonic() - start
         else:
             index_ready = None
@@ -268,9 +281,9 @@ def run(paths, directory, mode, args, fingerprints):
     manifest = None
     for route in order:
         if route == "manifest" and status["manifest"]:
-            manifest, _ = reopen(paths, options, mode, shuffled, fingerprints, args, status["manifest"])
+            manifest, _ = reopen(inputs, options, mode, shuffled, fingerprints, args, status["manifest"])
         if route == "original":
-            warm, warm_status = reopen(paths, options, mode, shuffled, fingerprints, args, None)
+            warm, warm_status = reopen(inputs, options, mode, shuffled, fingerprints, args, None)
     idle_tuning = None
     if args.observe_idle_tuning and mode == "adaptive":
         with io.autoload(paths, **options) as dataset:
@@ -278,7 +291,7 @@ def run(paths, directory, mode, args, fingerprints):
             idle_tuning = observe_idle_tuning(dataset, args.idle_timeout)
     return {"mode": mode, "compressed_bytes": [path.stat().st_size for path in paths],
             "shapes": shapes, "selected_cells": cells, "first_use_s": initial,
-            "first_use_validation": validation, "index_ready_s": index_ready,
+            "first_use_validation": validation, "index_build_s": index_build, "index_ready_s": index_ready,
             "first_pass": first_pass, "first_pass_wall_s": first_pass_wall,
             "cold_ready_wall_s": cold_ready, "cold_status": status, "alignment": alignment,
             "same_handle": live, "reopen_order": order, "manifest_replay": manifest,
@@ -299,6 +312,8 @@ def main():
     parser.add_argument("--batch", type=int, default=1024)
     parser.add_argument("--timeout", type=float, default=180)
     parser.add_argument("--mode", choices=MODES, action="append")
+    parser.add_argument("--index-builder", type=Path, default=shutil.which("cellerator_rds_access_bench"),
+                        help="path to the CMake-built cellerator_rds_access_bench for the indexed route")
     parser.add_argument("--same-handle", action="store_true", help="replay on the cold handle before closing")
     parser.add_argument("--manifest-first", action="store_true", help="reopen manifest before original paths")
     parser.add_argument("--idle-timeout", type=float, default=3, help="seconds allowed to observe tail progress")
@@ -311,6 +326,11 @@ def main():
     parser.add_argument("--oracle", type=Path, help="reference array from embryo_oracle.py")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    modes = args.mode or MODES
+    if "indexed" in modes:
+        if args.index_builder is None or not os.access(args.index_builder, os.X_OK):
+            parser.error("the indexed route requires --index-builder with a built cellerator_rds_access_bench")
+        args.index_builder = args.index_builder.resolve()
     if args.require_idle_resume and not args.same_handle:
         parser.error("--require-idle-resume requires --same-handle")
     from cellerator import _io
@@ -320,7 +340,7 @@ def main():
                "affinity": sorted(os.sched_getaffinity(0)),
                "io_extension_sha256": hashlib.sha256(Path(_io.__file__).read_bytes()).hexdigest(),
                "cases": [], "fingerprints": {}}
-    for mode in args.mode or MODES:
+    for mode in modes:
         print(f"Starting embryo {args.embryo} {mode}", flush=True)
         with tempfile.TemporaryDirectory(prefix=f"cellerator-embryo-{args.embryo}-{mode}-") as cache:
             case = run(paths, Path(cache), mode, args, results["fingerprints"])
