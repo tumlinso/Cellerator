@@ -62,8 +62,8 @@ The recorded Milestone 2 stochastic comparison used raw-moment
 and a `1e-4` normalized objective limit. Use these as the terms of that
 comparison. The receipt documents a narrow source-initialization intercept
 exception and retains the strict diagnostic result.
-[Stochastic numerical comparison](../../../components/velocity/tests/results/milestone-2.json) ·
-[Independent solver review](../../../components/velocity/tests/results/milestone-2-solver-review.json)
+[Stochastic numerical comparison](../../../examples/rna_velocity/reference/tests/results/milestone-2.json) ·
+[Independent solver review](../../../examples/rna_velocity/reference/tests/results/milestone-2-solver-review.json)
 
 In three paired fresh-process runs of the recorded stochastic workload
 (4,096 cells, 2,048 genes, about 32 neighbors per cell, FP32 expression at 1%
@@ -73,7 +73,7 @@ Both computed velocities and second-order residuals for the same 2,048
 refined genes. Cold load through output consumption took a median 2.278 s
 and 1.966 s, respectively, with overlapping sample ranges. Normalization,
 neighbor discovery, interpreter startup, and imports were outside the timed
-comparison. [Stochastic memory and runtime receipt](../../../components/velocity/benchmarks/results/milestone-2.json)
+comparison. [Stochastic memory and runtime receipt](../../../examples/rna_velocity/reference/benchmarks/results/milestone-2.json)
 
 The earlier Milestone 3 campaign compared scalar, AVX2 and CUDA on matched
 stored data, with per-type tolerances and per-gene scaling. The strict source
@@ -82,9 +82,9 @@ an absolute limit of 0.0002. That report and the separate promotion study
 also retain source rounding, original-column choice, and measured cost.
 The device and package results apply to the earlier source and toolchain
 identified by their receipts. Current velocity provides the portable CPU
-component. [Precision matrix](../../../components/velocity/tests/results/precision-errors.json) ·
-[Selective-precision study](../../../components/velocity/tests/results/selective-precision.json) ·
-[Device and package receipt](../../../components/velocity/tests/results/milestone-3.json)
+reference. [Precision matrix](../../../examples/rna_velocity/reference/tests/results/precision-errors.json) ·
+[Selective-precision study](../../../examples/rna_velocity/reference/tests/results/selective-precision.json) ·
+[Device and package receipt](../../../examples/rna_velocity/reference/tests/results/milestone-3.json)
 
 ## Earlier validation details
 

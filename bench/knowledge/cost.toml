@@ -1,13 +1,15 @@
 [benchmark]
 name = "cellerator-knowledge-relation-cost"
-revision = 1
+revision = 2
 
 [source]
 include = [
   "bench/knowledge/cost.cc",
-  "components/knowledge/include/Cellerator/knowledge/*.hh",
-  "components/knowledge/src/binding.cc",
+  "components/knowledge/perturbation/include/Cellerator/knowledge/perturbation/*.hh",
+  "components/knowledge/perturbation/src/binding.cc",
   "include/Cellerator/common/compiler_annotations.hh",
+  "components/knowledge/perturbation/src/projection.cc",
+  "include/Cellerator/geometry/discovery/gene_candidate_hash.cuh",
   "include/Cellerator/execution/*.hh",
   "include/Cellerator/execution/preparation/operation_core.hh",
   "include/Cellerator/execution/preparation/operation_core_v2/schema.hh",
@@ -30,10 +32,11 @@ paths = [
 [build]
 argv = [
   "/usr/bin/clang++-18", "-std=c++20", "-O3", "-DNDEBUG",
-  "-I{snapshot}/include", "-I{snapshot}/components/knowledge/include",
+  "-I{snapshot}/include", "-I{snapshot}/components/knowledge/perturbation/include",
   "-I{data}/.autobench/data/knowledge-cost",
   "{snapshot}/bench/knowledge/cost.cc",
-  "{snapshot}/components/knowledge/src/binding.cc",
+  "{snapshot}/components/knowledge/perturbation/src/binding.cc",
+  "{snapshot}/components/knowledge/perturbation/src/projection.cc",
   "{snapshot}/src/ops/relation/cpu/cpu_transpose_and_contraction.cc",
   "{snapshot}/src/ops/relation/cpu/generic_cpu_relation_apply.cc",
   "{data}/.autobench/data/knowledge-cost/catalog.cc",

@@ -1,4 +1,4 @@
-#include <Cellerator/knowledge/binding.hh>
+#include <Cellerator/knowledge/perturbation/binding.hh>
 #include <Cellerator/knowledge/generated.hh>
 
 #include <stdint.h>
@@ -7,7 +7,7 @@
 
 namespace {
 
-namespace k = cellerator::knowledge;
+namespace k = cellerator::knowledge::perturbation;
 
 constexpr char tal1_complex[] = "R-HSA-8956524";
 constexpr uint32_t groups = 5, features = 9;

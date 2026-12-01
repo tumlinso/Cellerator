@@ -7,8 +7,8 @@
 #include <Cellerator/tensor/base/compressed.hh>
 
 import cellerator.io.anndata;
-import cellerator.preprocess;
-import cellerator.velocity;
+import cellerator.example.preprocessing;
+import cellerator.examples.rna_velocity;
 
 #include "modeling.hh"
 

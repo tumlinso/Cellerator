@@ -1,0 +1,7 @@
+add_executable(cellerator_knowledge_nn relation_attention.cc)
+target_compile_features(cellerator_knowledge_nn PRIVATE cxx_std_20)
+set_target_properties(cellerator_knowledge_nn PROPERTIES CXX_EXTENSIONS OFF)
+target_link_libraries(cellerator_knowledge_nn PRIVATE
+    Cellerator::knowledge_perturbation Cellerator::nn)
+add_test(NAME cellerator_knowledge_nn COMMAND cellerator_knowledge_nn)
+set_tests_properties(cellerator_knowledge_nn PROPERTIES LABELS "knowledge;nn;host_only")

@@ -2,7 +2,7 @@
 #include "pbmc_fixture.hh"
 
 #include <Cellerator/geometry/discovery/gene_candidate_hash.cuh>
-#include <Cellerator/knowledge/binding.hh>
+#include <Cellerator/knowledge/perturbation/projection.hh>
 #include <Cellerator/knowledge/generated.hh>
 #include <Cellerator/memory/workspace.hh>
 
@@ -11,6 +11,7 @@
 #include <time.h>
 
 namespace cellerator::example::pbmc {
+namespace knowledge = cellerator::knowledge::perturbation;
 namespace {
 
 using geometry::discovery::gene_candidates::detail::splitmix64_v1;
@@ -158,9 +159,8 @@ struct BoundRelation {
 };
 
 bool prepare_relation(const knowledge::KnowledgeCatalogView &catalog,
-                      const SelectedAxes &axes, BoundRelation &out) noexcept {
-    const knowledge::FeatureAxis source{catalog, axes.source_entities, axes.source_count};
-    const knowledge::FeatureAxis target{catalog, axes.target_entities, axes.target_count};
+                      const SelectedAxes &axes, knowledge::FeatureAxis source,
+                      knowledge::FeatureAxis target, BoundRelation &out) noexcept {
     auto sizes = knowledge::regulatory_requirements(catalog, source, target);
     sizes.edges = sizes.assertions = sizes.candidates = axes.supported_assertions;
     sizes.edge_assertion_offsets = uint64_t(axes.supported_assertions) + 1;
@@ -249,45 +249,21 @@ unsigned shuffle_sources(const knowledge::RegulatoryView &view, uint64_t *contro
     return added;
 }
 
-execution::persistent_axis_identity axis_identity(knowledge::FeatureAxis axis, uint64_t revision,
-                                                   uint64_t role) noexcept {
-    uint64_t order = splitmix64_v1(revision ^ role);
-    for (uint32_t i = 0; i < axis.count; ++i)
-        order = splitmix64_v1(order ^ axis.entities[i]);
-    return {{execution::biological_abi_version,
-             execution::serialized_record_kind::persistent_axis_identity,
-             sizeof(execution::persistent_axis_identity)},
-        {revision, role}, {order, role}, {order, 1}, {order, 2}};
-}
-
-family::forward_relation_apply_view_v1 projection(
-    const knowledge::RegulatoryView &bound, const uint64_t *sources, uint64_t use) noexcept {
-    uint64_t revision = 0;
-    for (const char *c = bound.catalog.revision; *c; ++c)
-        revision = splitmix64_v1(revision ^ uint8_t(*c));
-    const auto source_axis = axis_identity(bound.source_axis, revision, 1);
-    const auto target_axis = axis_identity(bound.target_axis, revision, 2);
-    uint64_t support = splitmix64_v1(source_axis.order.low ^ target_axis.order.low);
-    for (uint32_t i = 0; i <= bound.target_axis.count; ++i)
-        support = splitmix64_v1(support ^ bound.target_offsets[i]);
-    for (uint32_t i = 0; i < bound.edge_count; ++i) support = splitmix64_v1(support ^ sources[i]);
-    family::forward_relation_apply_view_v1 view{};
-    view.family.family_identity = {support, use};
-    view.family.exact_support_identity = {support, use};
-    view.family.structure_identity = {support, use};
-    view.family.structure_epoch = {revision | 1u};
-    view.family.source_axis = source_axis;
-    view.family.destination_axis = target_axis;
-    view.family.logical_edge_order = {support, use};
-    view.family.logical_edge_count = bound.edge_count;
-    view.projection_identity = {support, use};
-    view.physical_edge_order = {support, use};
-    view.destination_offsets = bound.target_offsets;
+family::forward_relation_apply_view_v1 shuffled_projection(
+    family::forward_relation_apply_view_v1 view, const uint64_t *sources) noexcept {
+    // The control shares endpoint order and degree counts with the curated
+    // branch. Its local edge slots refer to the rewired pairs.
+    constexpr uint64_t domain = 0x50424d4353485546ULL;
+    uint64_t support = splitmix64_v1(view.family.exact_support_identity.low ^ domain);
+    for (uint64_t k = 0; k < view.logical_edge_count; ++k)
+        support = splitmix64_v1(support ^ sources[k]);
+    view.family.family_identity = {domain, 1};
+    view.family.exact_support_identity = {support, domain};
+    view.family.structure_identity = {domain, 1};
+    view.family.logical_edge_order = {support, domain};
+    view.projection_identity = {splitmix64_v1(support ^ view.projection_identity.low), domain};
+    view.physical_edge_order = view.family.logical_edge_order;
     view.source_indices = sources;
-    view.logical_edge_ids = bound.logical_edge_ids;
-    view.source_count = bound.source_axis.count;
-    view.destination_count = bound.target_axis.count;
-    view.logical_edge_count = bound.edge_count;
     return view;
 }
 
@@ -366,7 +342,9 @@ bool train(const char *label, const family::forward_relation_apply_view_v1 &view
 
 int run(const char *path) {
     const auto &catalog = knowledge::generated::catalog();
+    constexpr uint64_t domain = 0x50424d4354525255ULL;
     SelectedAxes axes;
+    knowledge::FeatureAxis model_source, model_target;
     BoundRelation relation;
     Storage batches;
     Batch training{}, validation{}, testing{};
@@ -384,9 +362,18 @@ int run(const char *path) {
         using memory::status;
         if (memory::take(&slots, fixture.columns, &source_slot) != status::success
             || memory::take(&slots, fixture.columns, &target_slot) != status::success
-            || !select_axes(catalog, fixture, rows, source_slot, target_slot, axes)
-            || !prepare_relation(catalog, axes, relation)) {
+            || !select_axes(catalog, fixture, rows, source_slot, target_slot, axes)) {
             fputs("No usable human regulator-target binding for this PBMC fixture.\n", stderr);
+            return 1;
+        }
+        // The two axes are defined by the pinned fixture order and the
+        // documented training-only selection, with separate model roles.
+        model_source = {catalog, axes.source_entities, axes.source_count, nullptr,
+            {{domain, 1}, {domain, 1}, axes.source_count}};
+        model_target = {catalog, axes.target_entities, axes.target_count, nullptr,
+            {{domain, 2}, {domain, 2}, axes.target_count}};
+        if (!prepare_relation(catalog, axes, model_source, model_target, relation)) {
+            fputs("Could not bind the curated PBMC assertions to the model axes.\n", stderr);
             return 1;
         }
         const double prepared = seconds();
@@ -421,8 +408,24 @@ int run(const char *path) {
         fputs("Could not make a distinct degree-preserving support control.\n", stderr);
         return 1;
     }
-    const auto curated = projection(relation.view, relation.view.source_indices, 1);
-    const auto shuffled = projection(relation.view, control, 2);
+    // Both operands use the complete feature order as one dense CPU axis.
+    constexpr execution::serialized_record_header axis_header{
+        execution::biological_abi_version, execution::serialized_record_kind::persistent_axis_identity,
+        sizeof(execution::persistent_axis_identity)};
+    constexpr structure::geometry_id dense_feature_axis{domain, 4};
+    constexpr structure::partition_id single_partition{domain, 5};
+    const knowledge::ProjectionAxes projection_axes{model_source, model_target,
+        {axis_header, model_source.model_axis.domain, model_source.model_axis.logical_order,
+            dense_feature_axis, single_partition},
+        {axis_header, model_target.model_axis.domain, model_target.model_axis.logical_order,
+            dense_feature_axis, single_partition}};
+    family::forward_relation_apply_view_v1 curated;
+    if (knowledge::project_regulatory(relation.view, projection_axes, {{domain, 3}, {1}}, curated)
+        != knowledge::ProjectionStatus::success) {
+        fputs("Could not project the curated PBMC support onto the model axes.\n", stderr);
+        return 1;
+    }
+    const auto shuffled = shuffled_projection(curated, control);
     const double control_ready = seconds();
     const size_t parameters = parameter_count(curated);
     const size_t workspace = 5*parameters + f + t + (t + rank)*train_cells;

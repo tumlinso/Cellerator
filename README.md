@@ -77,6 +77,10 @@ boundaries and evidence.
   routing, layout, preparation, and runtime boundaries.
 - [Native sequence](docs/development/sequence.md) covers packed sequence,
   predicate operations, and regulatory execution.
+- [Biological knowledge](components/knowledge/) covers reference annotation
+  and source-backed structure for model construction.
+- [Scientific examples](examples/README.md) include preprocessing and RNA
+  velocity reference workflows.
 - [Experiments and history](docs/experiments_and_history.qmd): execution-field,
   tokenization, and source-bound records.
 - [Python bindings](docs/development/python-bindings.md): import surfaces and

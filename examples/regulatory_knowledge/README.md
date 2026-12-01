@@ -30,10 +30,14 @@ are excluded from the target axis.
 
 The model predicts `bias + W*x + U*(V*x)`. TRRUST fixes the coordinates of the
 structured matrix `W`. Its weights and the rank-four residual are trainable.
+The model declares its ordered regulator and target axes. A checked projection
+borrows the bound relation for forward application and both gradients. Each
+curated weight index also identifies the source assertions for that pair.
 Source modes stay attached to the assertions. Expression across cells also
 reflects cell state and unobserved factors, so the fitted weights describe the
 prediction objective. The control rewires the same numbers of incoming and
-outgoing links and trains on the same cells. Its held-out error measures how
+outgoing links under a separate support identity and trains on the same cells.
+Its held-out error measures how
 much the identities of the linked partners help on this particular panel.
 
 With the April 2018 TRRUST release, 755 assertions bind to **653 distinct

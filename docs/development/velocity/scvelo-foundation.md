@@ -90,7 +90,7 @@ to recover the upstream fallback, while preserving any explicit gene filter.
 If rows are insufficient, scales vanish or become nonfinite, or the joint
 fit is singular, keep a usable deterministic estimate and report the reason.
 An invalid initial estimate retains its invalid status.
-[Reference implementation](../../../components/velocity/src/detail/scientific.hh) ·
+[Reference implementation](../../../examples/rna_velocity/reference/src/detail/scientific.hh) ·
 [Upstream generalized least squares](https://github.com/theislab/scvelo/blob/f63c0e70596ced2f1bee8cf07e8ab66037cf86b2/scvelo/tools/optimization.py#L123)
 
 ## Concrete memory opportunities

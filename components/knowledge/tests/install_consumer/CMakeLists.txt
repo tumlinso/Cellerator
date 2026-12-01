@@ -1,8 +1,0 @@
-cmake_minimum_required(VERSION 3.28)
-project(KnowledgeConsumer LANGUAGES CXX)
-find_package(Cellerator CONFIG REQUIRED COMPONENTS knowledge knowledge_catalog)
-add_executable(knowledge_consumer main.cc second.cc)
-target_link_libraries(knowledge_consumer PRIVATE Cellerator::knowledge_catalog)
-set_target_properties(knowledge_consumer PROPERTIES CXX_EXTENSIONS OFF)
-enable_testing()
-add_test(NAME installed_knowledge_catalog COMMAND knowledge_consumer)

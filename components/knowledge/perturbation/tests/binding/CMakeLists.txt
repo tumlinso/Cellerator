@@ -1,0 +1,14 @@
+add_executable(cellerator_knowledge_binding_test binding.cc)
+target_link_libraries(cellerator_knowledge_binding_test PRIVATE Cellerator::knowledge_perturbation)
+add_test(NAME cellerator_knowledge_binding COMMAND cellerator_knowledge_binding_test)
+set_tests_properties(cellerator_knowledge_binding PROPERTIES LABELS "knowledge;host_only")
+
+add_executable(cellerator_knowledge_crosswalk_test annotation_crosswalk.cc)
+target_link_libraries(cellerator_knowledge_crosswalk_test PRIVATE Cellerator::knowledge_perturbation)
+if(CELLERATOR_ENABLE_MODULES)
+    target_compile_definitions(cellerator_knowledge_crosswalk_test PRIVATE CELLERATOR_KNOWLEDGE_TEST_MODULE)
+    set_target_properties(cellerator_knowledge_crosswalk_test PROPERTIES CXX_SCAN_FOR_MODULES ON CXX_EXTENSIONS OFF)
+endif()
+add_test(NAME cellerator_knowledge_crosswalk COMMAND cellerator_knowledge_crosswalk_test
+    "${PROJECT_SOURCE_DIR}/components/knowledge/annotation/tests/catalog/reference.gff3")
+set_tests_properties(cellerator_knowledge_crosswalk PROPERTIES LABELS "knowledge;host_only")

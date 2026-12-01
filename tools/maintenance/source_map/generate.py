@@ -126,7 +126,7 @@ def classify(p):
                 'active source migration closure and focused owner checks',
                 'preserve historical bytes and qualification in Git and source-bound evidence')
     if p == 'src/compute/tokenization/gene_annotation.cc':
-        return ('former annotation reader path', 'components/annotation/src/gene_annotation.cc',
+        return ('former annotation reader path', 'components/knowledge/annotation/src/gene_annotation.cc',
                 'route format parsing to Annotation and vocabulary construction to Tokenization',
                 'record_canonical_native_source_move', 'historical source path', 'annotation reader and GeneVocabulary',
                 'annotation and vocabulary format tests', 'retain source-linked behavior and format evidence')
@@ -167,19 +167,20 @@ def classify(p):
         return ('pinned AnnData++ source dependency', 'AnnData++ upstream repository', 'bundle the indexed gitlink revision for the optional AnnData adapter', 'retain_pinned_anndatapp', 'standard native build includes H5AD and Zarr when their backends are enabled', 'anndatapp::anndatapp and Cellerator::io', 'pinned source archive and installed H5AD/Zarr consumer checks', 'keep upstream module and package names and update the pin explicitly')
     if p == 'packages/CellShard':
         return ('pinned CellShard application and libraries', 'CellShard upstream repository', 'retain the pinned native I/O consumer', 'retain_pinned_cellshard', 'optional preloaded and indexed RDS serving', 'CellShard application and client', 'CellShard serving and installed consumer checks', 'keep the process boundary and update the pin explicitly')
-    if p.startswith('components/annotation/'):
-        return ('native annotation catalog and GTF/GFF3 I/O', 'components/annotation', 'optional host annotation component', 'retain_reference_annotation', 'plain-text annotation input', 'Cellerator::annotation and GeneVocabulary', 'component annotation format checks', 'preserve identifiers, aliases, format selection and diagnostics')
+    if p.startswith('components/knowledge/annotation/'):
+        return ('native reference identity and GTF/GFF3 input', 'components/knowledge/annotation', 'prepare ordered reference bindings for model axes', 'retain_reference_annotation', 'reference annotations and release-aware identity', 'Cellerator::knowledge_annotation and GeneVocabulary', 'annotation format and axis tests', 'preserve identifiers, aliases, format selection and diagnostics')
+    if p.startswith('components/knowledge/'):
+        return ('native biological evidence and model structure', 'components/knowledge', 'bind selected source evidence to ordered model axes', 'retain_biological_knowledge', 'source-backed catalogs and caller-supplied mechanism declarations', 'Cellerator::knowledge_perturbation and Cellerator::knowledge_catalog', 'offline catalog and routing checks', 'preserve source identity, condition reads and evidence scope')
     if p.startswith('components/io/anndata/'):
         return ('AnnData++ backed reads into native views', 'components/io/anndata', 'optional native acquisition adapter', 'retain_anndata_adapter', 'AnnData++ backed array reads', 'Cellerator::io', 'component read and installed consumer checks', 'preserve native buffer ownership and the AnnData++ package boundary')
     if p.startswith(('components/io/', 'include/Cellerator/io/')):
         return ('native matrix I/O', 'components/io', 'retain the common source and format providers together', 'retain_native_matrix_io', 'optional C++20 module and enabled format providers', 'Cellerator::io', 'native I/O tests and installed consumer checks', 'preserve borrowed matrix views, source identity, and caller-owned buffers')
     if p in ('src/cellerator.ccm', 'src/tensor/cellerator.tensor-partition.ccm', 'cmake/CelleratorPrimaryModule.cmake'):
         return ('native primary C++ module interface', 'Cellerator::cellerator', 'export canonical tensor declarations through the primary module', 'retain_primary_module', 'host C++20 module frontend', 'import cellerator', 'tests/tensor/modules', 'preserve type identity with native headers')
-    for component in ('velocity', 'preprocess', 'neighbors'):
-        if p.startswith(f'components/{component}/'):
-            return ('native numerical component', f'Cellerator::{component}', 'use the component target and its native interfaces', 'retain_native_method_component', 'host methods or CUDA routed search; imported evidence retains its original source identity', f'Cellerator::{component}', 'component regression and server validation', 'preserve borrowed layouts, ordering, and caller storage')
+    if p.startswith('components/neighbors/'):
+        return ('native routed neighbor search', 'Cellerator::neighbors', 'use bounded native search operations', 'retain_native_method_component', 'CUDA routed search', 'Cellerator::neighbors', 'component regression and server validation', 'preserve borrowed layouts, ordering, and caller storage')
     if p.startswith('tests/single_cell/'):
-        return ('single-cell component composition checks', 'tests/single_cell', 'exercise the direct native method targets together', 'retain_single_cell_composition_checks', 'build-tree, installed, and optional file-backed checks', 'Cellerator::preprocess and Cellerator::velocity', 'server validation', 'preserve independent AnnData discovery')
+        return ('single-cell operation and workflow checks', 'tests/single_cell', 'exercise native operations and the example recipes', 'retain_single_cell_composition_checks', 'build-tree examples, installed numerics and optional file-backed checks', 'Cellerator::cpu_numerics and native examples', 'single-cell workflow validation', 'preserve independent AnnData discovery')
     if p == '.vscode/settings.json':
         return ('local editor configuration', '.vscode/settings.json', 'retain developer editor preferences without treating paths as package dependency authority', 'retain_editor_configuration', 'editor metadata only', 'local development tools', 'preserve existing preferences; builds use maintained CMake contracts', 'do not rewrite local developer settings as part of component detachment')
     if p.startswith(('components/CellShard/', 'src/preprocess/', 'src/ops/velocity/', 'tests/velocity/', 'include/Cellerator/interop/cellshard/')) or p in {'cmake/CelleratorVelocity.cmake', 'cmake/CelleratorVelocityModule.cmake'}:

@@ -1,84 +1,76 @@
-# Native single-cell methods
+# Native single-cell workflows
 
-Build the methods you need from the Cellerator root. Each method takes native
-views over caller-owned data. Supply result and scratch buffers explicitly.
-Use a separate native I/O component when materializing a file-backed selection.
+Build preprocessing and RNA velocity as scientific examples from the
+Cellerator root. They use native views over caller-owned data and take
+explicit result and scratch buffers. Native I/O can materialize file-backed
+selections into those views.
 
-| Method | Build selection | Installed target and interface |
-| --- | --- | --- |
-| CPU preprocessing | `CELLERATOR_ENABLE_PREPROCESS=ON` | `Cellerator::preprocess`, `import cellerator.preprocess;` |
-| CPU RNA velocity | `CELLERATOR_ENABLE_VELOCITY=ON` | `Cellerator::velocity`, `import cellerator.velocity;` |
-| CUDA routed exact search | `CELLERATOR_ENABLE_CUDA=ON` and the chosen `CMAKE_CUDA_ARCHITECTURES` | `Cellerator::neighbors`, `<Cellerator/neighbors/exact_search.hh>` |
-| Optional backed AnnData | `CELLERATOR_ENABLE_IO=ON`, the AnnData provider, and an AnnData++ storage backend | `Cellerator::io`, `import cellerator.io.anndata;` |
+| Work | Build selection and entry point |
+| --- | --- |
+| Reuse host count reductions, feature statistics and transforms | Link `Cellerator::cpu_numerics` from the installed package and include the operation headers. |
+| Run a CPU preprocessing workflow | Set `CELLERATOR_BUILD_PREPROCESS_EXAMPLES=ON` and build the preprocessing examples. [Reference recipes](../../examples/preprocessing/) |
+| Run CPU RNA velocity | Set `CELLERATOR_BUILD_VELOCITY_EXAMPLE=ON` and build the steady-state, stochastic and selective-precision examples. [CPU reference](../../examples/rna_velocity/reference/) |
+| Run the CUDA neighborhood-moments probe | Select CUDA and the target architecture. [Moments example](../../examples/rna_velocity/) |
+| Run CUDA routed exact search | Select CUDA and the target architecture before building `Cellerator::neighbors`. [Routed search](../../components/neighbors/README.md) |
+| Read backed AnnData | Enable `CELLERATOR_ENABLE_IO`, the AnnData provider and an AnnData++ storage backend. [Native matrix I/O](io.md) |
 
-An installed C++20 consumer requests its components by name. The example
-below uses both CPU method modules. Set a compatible compiler and module scanner
-in the consumer build.
-[Installed consumer](../../tests/single_cell/consumer/CMakeLists.txt)
+Use the installed numerical target from a native C++20 consumer:
 
 ```cmake
-find_package(Cellerator CONFIG REQUIRED COMPONENTS preprocess velocity)
+find_package(Cellerator CONFIG REQUIRED)
 add_executable(my_app main.cc)
-target_link_libraries(my_app PRIVATE Cellerator::preprocess Cellerator::velocity)
-set_target_properties(my_app PROPERTIES CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES ON)
+target_link_libraries(my_app PRIVATE Cellerator::cpu_numerics)
 ```
 
-```cpp
-import cellerator.preprocess;
-import cellerator.velocity;
-
-int main() { return 0; }
-```
-
-Preprocessing covers QC, filtering, statistics, normalization, log transforms,
-scaling, and Seurat or Cell Ranger highly variable gene selection. Velocity
-covers deterministic and stochastic steady-state estimation with explicit
-neighborhood and precision choices. [Preprocessing operations](preprocess/operations.md) ·
-[Velocity API](velocity/api.md) · [Routed search](../../components/neighbors/README.md) ·
-[Native matrix I/O](io.md)
+Include `<Cellerator/ops/reduction/count_statistics.hh>` to accumulate axis
+totals or calculate feature moments over dense or compressed views. Include
+`<Cellerator/ops/matrix/host_axis_transforms.hh>` for explicit scaling and
+log transforms. The recipes show QC filtering, automatic normalization and
+highly variable feature selection. Velocity uses explicit neighborhood and
+precision choices for its steady-state estimators.
+[Host reductions](../../include/Cellerator/ops/reduction/count_statistics.hh) ·
+[Host transforms](../../include/Cellerator/ops/matrix/host_axis_transforms.hh) ·
+[Preprocessing recipes](preprocess/operations.md) · [Velocity reference](velocity/api.md)
 
 ## Build and focused checks {#server-validation}
 
-Configure a clean tree with a Clang toolchain and its matching
-`clang-scan-deps`. The commands below assume those tools are on `PATH`.
-They exercise the CPU methods with the file adapter disabled.
-[Toolchain and build reference](../developer_reference.qmd)
+Use a Clang toolchain and its matching `clang-scan-deps`. The commands below
+exercise the CPU examples and check the installed numerical target.
 
 ```sh
-cmake -S . -B build/single-cell -G Ninja -DCMAKE_CXX_COMPILER=clang++ \
-  -DCELLERATOR_ENABLE_PREPROCESS=ON -DCELLERATOR_ENABLE_VELOCITY=ON \
+cmake -S . -B build/single-cell -G Ninja -DCMAKE_CXX_COMPILER=clang++-18 \
+  -DCELLERATOR_BUILD_PREPROCESS_EXAMPLES=ON \
+  -DCELLERATOR_BUILD_VELOCITY_EXAMPLE=ON \
   -DCELLERATOR_BUILD_TESTS=ON -DCELLERATOR_ENABLE_CUDA=OFF \
+  -DCELLERATOR_ENABLE_HARDWARE_PROBE=OFF \
   -DCELLERATOR_ENABLE_IO=OFF -DCMAKE_INSTALL_PREFIX="$PWD/build/methods-install"
 cmake --build build/single-cell
 ctest --test-dir build/single-cell --output-on-failure \
-  -R 'cellerator-(preprocess|velocity|single-cell)-'
+  -R 'cellerator[-_](preprocess|velocity|single-cell|count_statistics)'
 cmake --install build/single-cell
 cmake -S tests/single_cell/consumer -B build/method-consumer -G Ninja \
-  -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_PREFIX_PATH="$PWD/build/methods-install"
+  -DCMAKE_CXX_COMPILER=clang++-18 -DCMAKE_PREFIX_PATH="$PWD/build/methods-install"
 cmake --build build/method-consumer
 ctest --test-dir build/method-consumer --output-on-failure
 ```
 
-The installed consumer checks that importing both CPU methods leaves the AnnData
-dependency unloaded. For a separate backed-data check, enable AnnData++ with a
-storage backend and run `cellerator-single-cell-anndata` and
-`cellerator-anndata-read`. For routed search, use the CUDA configuration and
-run `cellerator-neighbors-exact-search` under the repository's GPU execution
-rules. `CELLERATOR_ENABLE_METHOD_SANITIZERS` enables instrumentation for the
-native methods and their build-tree consumers. Native qualification drivers
-are optional through `CELLERATOR_BUILD_METHOD_QUALIFICATION`. The Scanpy
-comparison driver also needs the AnnData adapter.
+For a backed-data check, enable AnnData++ with a storage backend and run
+`cellerator-single-cell-anndata` and `cellerator-anndata-read`. The
+`CELLERATOR_ENABLE_METHOD_SANITIZERS` option enables instrumentation for
+the workflow checks. `CELLERATOR_BUILD_METHOD_QUALIFICATION` selects native
+qualification drivers. The Scanpy comparison driver also needs the AnnData
+adapter.
 
-For dataset-backed tests or comparisons, use the documented manifests and
-`CELLERATOR_DATA_ROOT`. The original CCell comparison recipe and its source
-identities are available in the archive. [Local fixtures](data-fixtures.md) ·
+For dataset-backed checks, use the documented manifests under
+`CELLERATOR_DATA_ROOT`. The original CCell recipes and receipts retain
+their source identities. [Toolchain and build reference](../developer_reference.qmd) ·
+[Local fixtures](data-fixtures.md) ·
 [Original CCell comparison](../../planning/archive/docs/development/single-cell-methods.md) ·
 [Preprocessing evidence](../../planning/archive/docs/development/preprocess/validation.md) ·
 [Velocity validation](velocity/validation.md)
 
-Contributor boundaries and license notices live beside the components.
-[Preprocessing ownership](../../components/preprocess/AGENTS.md) ·
-[Velocity ownership](../../components/velocity/AGENTS.md) ·
+[Preprocessing contributor notes](../../examples/preprocessing/AGENTS.md) ·
+[RNA velocity contributor notes](../../examples/rna_velocity/reference/AGENTS.md) ·
 [CCell license](../licenses/ccell/LICENSE) ·
 [CCell third-party notices](../licenses/ccell/THIRD_PARTY_NOTICES.md) ·
 [Velocity third-party notices](../licenses/velocity/THIRD_PARTY_NOTICES.md)

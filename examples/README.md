@@ -1,6 +1,17 @@
 # Scientific examples
 
+## Preprocessing
+
+The [preprocessing workflows](preprocessing/) demonstrate QC filtering,
+normalization, scaling and Seurat or Cell Ranger feature selection.
+The recipes compose native views, caller-owned buffers and reusable numerical
+operations. [Build and validation](../docs/development/single-cell-methods.md)
+
 ## RNA velocity
+
+The [CPU RNA velocity reference](rna_velocity/reference/) implements
+deterministic and stochastic steady-state fits, with bounded feature blocks
+and selective precision. [Build and validation](../docs/development/single-cell-methods.md)
 
 How closely does a deterministic RNA velocity fit agree with scVelo when
 Cellerator computes the neighborhood moments? The [RNA velocity example](rna_velocity/)

@@ -1,6 +1,6 @@
 #pragma once
 
-#include <Cellerator/biology/gene_annotation.hh>
+#include <Cellerator/knowledge/annotation/gene_annotation.hh>
 #include <Cellerator/compute/tokenization/tokenization.hh>
 
 #include <cstdint>
@@ -41,13 +41,13 @@ public:
         std::optional<std::int64_t> unknown_token_id = {});
 
     static GeneVocabulary from_catalog(
-        const biology::GeneAnnotation& annotation,
+        const knowledge::annotation::GeneAnnotation& annotation,
         GeneVocabularyMetadata metadata = {},
         unknown_identity_policy unknown_policy = unknown_identity_policy::error,
         std::optional<std::int64_t> unknown_token_id = {});
 
     static GeneVocabulary from_catalog(
-        biology::GeneCatalog catalog,
+        knowledge::annotation::GeneCatalog catalog,
         GeneVocabularyMetadata metadata = {},
         unknown_identity_policy unknown_policy = unknown_identity_policy::error,
         std::optional<std::int64_t> unknown_token_id = {});

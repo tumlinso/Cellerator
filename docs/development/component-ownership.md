@@ -1,10 +1,10 @@
 # Cellerator component ownership
 
-Use the owner target for each component your application calls. Native
-single-cell methods use Cellerator views and caller-owned storage. AnnData++
-owns its file and array interfaces, while the Cellerator adapter delivers
-backed selections into native buffers. See the [method guides](single-cell-methods.md)
-and [native I/O guide](io.md).
+Use the owner target for each component your application calls. Single-cell
+examples compose native operations with explicit scientific choices.
+AnnData++ owns its file and array interfaces, while the Cellerator adapter
+delivers backed selections into native buffers.
+[Single-cell workflows](single-cell-methods.md) · [Native I/O](io.md)
 
 ## Native module hierarchy
 
@@ -12,14 +12,15 @@ and [native I/O guide](io.md).
 | --- | --- | --- |
 | `import cellerator;` | Primary module and its tensor partition | `Cellerator::cellerator` |
 | Compressed, COO and block-masked tensor headers | `include/Cellerator/tensor` | `Cellerator::tensor` |
-| `import cellerator.annotation;` | `components/annotation` | `Cellerator::annotation` |
+| `import cellerator.knowledge.annotation;` | `components/knowledge/annotation` | `Cellerator::knowledge_annotation` |
+| `import cellerator.knowledge.perturbation;` | `components/knowledge/perturbation` | `Cellerator::knowledge_perturbation` |
+| Generated biological catalog | `components/knowledge/perturbation` | `Cellerator::knowledge_catalog` |
 | `import cellerator.tokenizers;` | `components/tokenization` | `Cellerator::tokenization` |
 | `import cellerator.io;` | `components/io` | `Cellerator::io` |
 | `import cellerator.io.anndata;` | `components/io/anndata` | `Cellerator::io` |
 | `import cellerator.io.rds;` | `components/io/rds` | `Cellerator::io` |
 | `import cellerator.nn;` | `components/nn` | `Cellerator::nn` |
-| `import cellerator.preprocess;` | `components/preprocess` | `Cellerator::preprocess` |
-| `import cellerator.velocity;` | `components/velocity` | `Cellerator::velocity` |
+| Host count reductions, feature statistics and transforms | `src/ops/reduction` and `src/ops/matrix` | `Cellerator::cpu_numerics` |
 | Routed CUDA search headers | `components/neighbors` | `Cellerator::neighbors` |
 | `import anndatapp;` | `packages/anndatapp` | `anndatapp::anndatapp` |
 
@@ -37,10 +38,11 @@ operations and derivatives, reusable preparation, and execution lifetimes
 have shared native owners. Put acquisition, file formats, and tokenizer or
 framework integration with their component. Generic binary16 conversion
 is independently buildable as `CelleratorBinary16` with target
-`Cellerator::binary16`. Annotation owns reference annotation records and
-optional compiled catalogs. A tokenizer uses those identities to assign
-model-local token indices. See [contributor routing](routing.md) and the
-[annotation catalogs](../../components/annotation/catalogs/README.md).
+`Cellerator::binary16`. Knowledge annotation owns reference identities.
+Perturbation owns source evidence and the bindings that prepare supported
+structure on ordered model axes. A tokenizer uses reference identities
+to assign model-local token indices.
+[Contributor routing](routing.md) · [Biological knowledge](../../components/knowledge/)
 
 The pinned `packages/` submodules have their own repositories and build
 configurations. CellShard's standalone CPU CLI can consume compiled
@@ -54,9 +56,11 @@ component for new work. See the [retirement definitions](../../cmake/CelleratorR
 | Former entry | Maintained route or preserved source |
 | --- | --- |
 | `CELLERATOR_ENABLE_CELLSHARD`, `CELLERATOR_CELLSHARD_SOURCE_DIR`, and installed CellShard component requests | Build the pinned CellShard package independently. The old `include/Cellerator/interop/cellshard` source is excluded from native and SDK header installs. |
-| `CELLERATOR_VELOCITY_BUILD_TESTS`, `src/ops/velocity`, and the old `tests/velocity` suite | Link `Cellerator::velocity` and use the component's own tests. Former integration definitions remain historical. |
+| Installed `preprocess` and `velocity` components | Use installed numerical operations or build the scientific recipes from source. [Single-cell workflows](single-cell-methods.md) |
+| `CELLERATOR_VELOCITY_BUILD_TESTS`, `src/ops/velocity`, and the old `tests/velocity` suite | Use the CPU reference example and its tests. The Velocity++ integration remains historical. |
+| Former `annotation` and `knowledge` packages | Request `knowledge_annotation` or `knowledge_perturbation`. Request `knowledge_catalog` when using a generated catalog. [Biological knowledge](../../components/knowledge/) |
 | `CELLERATOR_BUILD_TORCH_EXAMPLES` | See the preserved [CellShard and LibTorch workloads](../history/interop/torch-examples/README.md) and [current binding guide](python-bindings.md). |
-| Former `src/preprocess` duplicate | Use `components/preprocess`, `Cellerator::preprocess`, and `import cellerator.preprocess;`. See the [duplicate-source retirement record](../../planning/archive/docs/development/preprocess/development.md). |
+| Former `src/preprocess` duplicate | Use the host operations and preprocessing examples. [Duplicate-source retirement record](../../planning/archive/docs/development/preprocess/development.md) |
 | Former `cellerator.adapters.anndata` | Use standalone AnnData++ or native `cellerator.io.anndata`. See the [AnnData buffer guide](anndata.md). |
 
 The original tracked CCell methods and umbrella remain in the CCell archive.

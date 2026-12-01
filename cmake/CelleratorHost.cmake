@@ -10,6 +10,8 @@ target_include_directories(cellerator_headers INTERFACE
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 target_compile_features(cellerator_headers INTERFACE cxx_std_20)
 add_library(cellerator_cpu_numerics STATIC
+    src/ops/reduction/count_statistics.cc
+    src/ops/matrix/host_axis_transforms.cc
     src/ops/relation/cpu/generic_cpu_relation_apply.cc
     src/ops/relation/cpu/cpu_transpose_and_contraction.cc
     src/layout/projection/cpu_projection_packing_and_order_transforms.cc
@@ -55,13 +57,14 @@ install(FILES "${CELLERATOR_HOST_CONFIG}"
 # Import optional providers after the core build has registered its own exports.
 function(cellerator_append_optional_component_config)
     file(APPEND "${CELLERATOR_HOST_CONFIG}" [=[
-if(("knowledge" IN_LIST Cellerator_FIND_COMPONENTS OR "knowledge_catalog" IN_LIST Cellerator_FIND_COMPONENTS)
-   AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/KnowledgeComponent.cmake")
-    include("${CMAKE_CURRENT_LIST_DIR}/KnowledgeComponent.cmake")
-endif()
-if(("annotation" IN_LIST Cellerator_FIND_COMPONENTS OR "tokenization" IN_LIST Cellerator_FIND_COMPONENTS)
+if(("knowledge_annotation" IN_LIST Cellerator_FIND_COMPONENTS OR "tokenization" IN_LIST Cellerator_FIND_COMPONENTS
+    OR "knowledge_perturbation" IN_LIST Cellerator_FIND_COMPONENTS OR "knowledge_catalog" IN_LIST Cellerator_FIND_COMPONENTS)
    AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/AnnotationComponent.cmake")
     include("${CMAKE_CURRENT_LIST_DIR}/AnnotationComponent.cmake")
+endif()
+if(("knowledge_perturbation" IN_LIST Cellerator_FIND_COMPONENTS OR "knowledge_catalog" IN_LIST Cellerator_FIND_COMPONENTS)
+   AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/KnowledgeComponent.cmake")
+    include("${CMAKE_CURRENT_LIST_DIR}/KnowledgeComponent.cmake")
 endif()
 if(("nn" IN_LIST Cellerator_FIND_COMPONENTS OR "nn_cuda" IN_LIST Cellerator_FIND_COMPONENTS)
    AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/NNComponent.cmake")
@@ -70,12 +73,6 @@ endif()
 if(("aten_ops" IN_LIST Cellerator_FIND_COMPONENTS OR "tokenization" IN_LIST Cellerator_FIND_COMPONENTS)
    AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/TokenizationComponent.cmake")
     include("${CMAKE_CURRENT_LIST_DIR}/TokenizationComponent.cmake")
-endif()
-if("velocity" IN_LIST Cellerator_FIND_COMPONENTS AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/VelocityComponent.cmake")
-    include("${CMAKE_CURRENT_LIST_DIR}/VelocityComponent.cmake")
-endif()
-if("preprocess" IN_LIST Cellerator_FIND_COMPONENTS AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/PreprocessComponent.cmake")
-    include("${CMAKE_CURRENT_LIST_DIR}/PreprocessComponent.cmake")
 endif()
 if("neighbors" IN_LIST Cellerator_FIND_COMPONENTS AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/NeighborsComponent.cmake")
     include("${CMAKE_CURRENT_LIST_DIR}/NeighborsComponent.cmake")

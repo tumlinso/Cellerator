@@ -1,12 +1,16 @@
-# Preprocessing operations and buffer contracts
+# Preprocessing reference recipes and buffer contracts
 
-Use `import cellerator.preprocess;` with typed Cellerator views. Choose a
-checked entry point when establishing a buffer or numerical contract.
+The preprocessing examples use `import cellerator.example.preprocessing;`
+with typed Cellerator views. For independent axis and group reductions or
+feature moments, use the [host count statistics header](../../../include/Cellerator/ops/reduction/count_statistics.hh)
+and link `Cellerator::cpu_numerics`.
+
+Choose a checked entry point when establishing a buffer or numerical contract.
 `QcStatus` reports the failure code, its location, and any required capacity.
 Trusted entry points require validated shapes, data, strides, alignment,
 sparse structure, capacity, and aliasing. The standard numerical reference
 uses supplied storage for sizing, validation, preparation, and execution.
-[Module interface](../../../components/preprocess/src/cellerator.preprocess.cppm)
+[Module interface](../../../examples/preprocessing/src/cellerator.example.preprocessing.cppm)
 
 Capacity and shape checks run before numerical writes when determinable at
 entry. A later data-dependent failure can leave outputs and scratch partly
@@ -50,7 +54,7 @@ a subsequent selection. Feature statistics return per-feature means and
 sample variances over the observation mask. An empty selection produces NaNs.
 One observation has zero sample variance by the reference convention.
 For staged calculations, initialize partials explicitly and merge them in the
-caller's chosen order. [QC interface](../../../components/preprocess/src/qc.cppm)
+caller's chosen order. [QC interface](../../../examples/preprocessing/src/qc.cppm)
 
 ## Highly variable features
 
@@ -68,10 +72,10 @@ merge worker-local moments, and score the merged result. Each worker owns its
 mutable scratch and outputs. Score scratch is a transient byte buffer aligned
 for `size_t` and `double`. Keep input, output, and scratch regions disjoint for
 the duration of scoring. Combined calls use the same calculation for a single
-invocation. [HVG interface](../../../components/preprocess/src/hvg.cppm)
+invocation. [HVG interface](../../../examples/preprocessing/src/hvg.cppm)
 
 The numerical tests cover dense, strided, CSR, and CSC traversal and include
 empty inputs, masks, excluded features, and tie ordering. The original
 Scanpy 1.11.5 comparison and timing results identify their earlier sources
-and tolerance rules. [Native tests](../../../components/preprocess/tests/) ·
+and tolerance rules. [Native tests](../../../examples/preprocessing/tests/) ·
 [Historical qualification](../../../planning/archive/docs/development/preprocess/validation.md)

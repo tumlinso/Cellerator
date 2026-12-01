@@ -14,9 +14,9 @@
 
 namespace {
 
-using cellerator::biology::GeneAnnotation;
-using cellerator::biology::GeneAnnotationFormat;
-using cellerator::biology::read_gene_annotation;
+using cellerator::knowledge::annotation::GeneAnnotation;
+using cellerator::knowledge::annotation::GeneAnnotationFormat;
+using cellerator::knowledge::annotation::read_gene_annotation;
 using cellerator::tokenization::EventStreamGeneTokenizer;
 using cellerator::tokenization::GeneTokenizer;
 using cellerator::tokenization::GeneVocabulary;

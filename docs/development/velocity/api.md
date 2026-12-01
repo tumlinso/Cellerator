@@ -5,7 +5,7 @@ gene order. For a small check, use one gene with spliced values `[1, 2, 3]`,
 unspliced values `[2, 4, 6]`, and identity weights. A through-origin fit with
 trimming disabled returns a rate ratio of 2 and zero first-order residuals.
 The runnable example shows the complete sizing, preparation, result binding,
-and status checks. [Steady-state example](../../../components/velocity/examples/steady_state.cpp)
+and status checks. [Steady-state example](../../../examples/rna_velocity/reference/examples/steady_state.cpp)
 
 ## Acquisition, lifetime and validation
 
@@ -35,7 +35,7 @@ binary16 bits, including raw `uint16_t` buffers and AnnData++ `Float16`.
 reports execution success. Result arrays separately record scientific outcomes
 such as insufficient data, singularity, a constant response, or no signal.
 A caller supplies the actual allocation extents and enforces nonaliasing.
-[Public types and routines](../../../components/velocity/src/cellerator.velocity.cppm)
+[Public types and routines](../../../examples/rna_velocity/reference/src/cellerator.examples.rna_velocity.cppm)
 
 ## Neighborhood construction
 
@@ -99,7 +99,7 @@ documented boundaries.
 
 Match the coordinator's `unspliced_second` setting across workers. Rebinding
 preserves shared results. Each worker needs an independent sink context or
-synchronized access to a shared sink. [Worker block tests](../../../components/velocity/tests/test_blocks.cpp)
+synchronized access to a shared sink. [Worker block tests](../../../examples/rna_velocity/reference/tests/test_blocks.cpp)
 
 ## Custom operations
 
@@ -113,15 +113,15 @@ Keep intermediates required by retained stages compatible with those stages.
 Callbacks declare usable output on failure and own work completion and
 resource lifetimes. Preserve an independently callable `reference::` path
 for tests and fallback, with the same input view, method options and ordering.
-The caller chooses when to invoke it. [Replacement tests](../../../components/velocity/tests/test_stochastic_customization.cpp) ·
+The caller chooses when to invoke it. [Replacement tests](../../../examples/rna_velocity/reference/tests/test_stochastic_customization.cpp) ·
 [Validation](validation.md)
 
 ## Includes and build boundary
 
-The installed C++20 interface is `import cellerator.velocity;` with
-`Cellerator::velocity`. The current component uses the portable CPU reference
-and compiled CPU helpers. AnnData acquisition is optional. Kinetic recovery,
+Build the reference with `CELLERATOR_BUILD_VELOCITY_EXAMPLE=ON`. Its
+in-tree module is `cellerator.examples.rna_velocity` and the target
+is `cellerator_velocity_reference`. AnnData acquisition is optional. Kinetic recovery,
 Bayesian fitting, and velocity-graph construction are scientific work outside
 the implemented steady-state methods. Device and AVX2 reports in the source
-archive describe earlier velocity builds. [Build and installed consumer](../single-cell-methods.md) ·
+archive describe earlier velocity builds. [Build and run the reference](../single-cell-methods.md) ·
 [Source relocation and historical segmentation](../../../planning/archive/docs/development/velocity/segmentation.md)

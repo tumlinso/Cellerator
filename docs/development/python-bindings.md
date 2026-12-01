@@ -82,8 +82,9 @@ variances, with zero variance for one cell and NaNs for an empty cell axis.
 
 In a direct CMake build, enable `CELLERATOR_ENABLE_IO` and
 `CELLERATOR_ENABLE_IO_PYTHON` for the backed matrix binding. Enable
-`CELLERATOR_ENABLE_PREPROCESS` to include the preliminary consumers. See
-[Native matrix I/O](io.md) for provider options.
+`CELLERATOR_ENABLE_PREPROCESS` to include the preliminary consumers through
+the binding's private native adapter. See [native matrix I/O](io.md) for
+provider options.
 
 ## Host Python and Product2
 

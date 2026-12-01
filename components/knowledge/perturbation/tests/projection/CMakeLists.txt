@@ -1,0 +1,5 @@
+add_executable(cellerator_knowledge_projection_test projection.cc)
+target_link_libraries(cellerator_knowledge_projection_test PRIVATE
+    Cellerator::knowledge_perturbation Cellerator::cpu_numerics)
+add_test(NAME cellerator_knowledge_projection COMMAND cellerator_knowledge_projection_test)
+set_tests_properties(cellerator_knowledge_projection PROPERTIES LABELS "knowledge;host_only")

@@ -1,13 +1,15 @@
 # Cellerator components
 
-The [biological knowledge component](knowledge/) compiles source-backed
-regulatory and complex relationships into reusable native model inputs.
+The [biological knowledge component](knowledge/) binds reference identities
+and source-backed regulatory and complex relationships to a model's
+ordered features. The prepared bindings can guide model construction
+before training.
 
-Cellerator gives each optional native component an explicit build owner.
-For example, an application using preprocessing and RNA velocity links
-`Cellerator::preprocess` and `Cellerator::velocity`. Both operate on
-Cellerator views and caller-owned storage. Acquiring a backed H5AD or Zarr
-selection uses a separately enabled provider. [Component ownership](../docs/development/component-ownership.md) · [Native matrix I/O](../docs/development/io.md)
+Preprocessing and RNA velocity are [scientific examples](../examples/README.md).
+They use native views and caller-owned storage. Reusable reductions, transforms,
+and relation operations live with their numerical owners. Acquiring a backed
+H5AD or Zarr selection uses a separately enabled provider.
+[Component ownership](../docs/development/component-ownership.md) · [Native matrix I/O](../docs/development/io.md)
 
 The optional Torch adapters use the same numerical contracts. Python modules
 live under `python/cellerator/torch/` with compiled entry points under

@@ -1,4 +1,4 @@
-#include <Cellerator/knowledge/binding.hh>
+#include <Cellerator/knowledge/perturbation/projection.hh>
 #include <Cellerator/knowledge/generated.hh>
 #include <Cellerator/ops/relation/cpu/cpu_transpose_and_contraction_v1.hh>
 #include <Cellerator/ops/relation/cpu/generic_cpu_relation_apply_v1.hh>
@@ -10,8 +10,9 @@
 #include <string.h>
 #include <time.h>
 
-namespace k = cellerator::knowledge;
+namespace k = cellerator::knowledge::perturbation;
 namespace ex = cellerator::execution;
+namespace structure = cellerator::structure;
 namespace op = ex::operation;
 namespace cpu = cellerator::ops::relation::cpu::v1;
 namespace proj = cellerator::layout::projection::family;
@@ -40,12 +41,6 @@ float signal(uint64_t i, uint64_t salt) {
     h = (h ^ (h >> 30))*0xbf58476d1ce4e5b9ull;
     h = (h ^ (h >> 27))*0x94d049bb133111ebull;
     return float(int(h >> 40) - 8388608)*0x1p-23f;
-}
-
-ex::persistent_axis_identity identity(uint64_t seed) {
-    return {{ex::biological_abi_version, ex::serialized_record_kind::persistent_axis_identity,
-             sizeof(ex::persistent_axis_identity)},
-            {seed, 1}, {seed + 1, 1}, {seed + 2, 1}, {seed + 3, 1}};
 }
 
 struct Axes {
@@ -95,22 +90,15 @@ bool prepare(const k::KnowledgeCatalogView& catalog, k::FeatureAxis sources, k::
 }
 
 struct SparseProvider {
-    explicit SparseProvider(const k::RegulatoryView& relation, const float* weights) {
-        projection.destination_offsets = relation.target_offsets;
-        projection.source_indices = relation.source_indices;
-        projection.logical_edge_ids = relation.logical_edge_ids;
-        projection.source_count = relation.source_axis.count;
-        projection.destination_count = relation.target_axis.count;
-        projection.logical_edge_count = relation.edge_count;
+    SparseProvider(proj::forward_relation_apply_view_v1 view, const float* weights)
+        : projection(view) {
         forward.projection = projection;
         forward.relation_values = weights;
+        const auto& id = projection.family;
         auto& p = forward.problem;
-        p.operation_identity = {1, 2};
-        p.relation.structure = {3, 4};
-        p.relation.epoch = {1};
-        p.relation.source_axis = identity(10);
-        p.relation.destination_axis = identity(20);
-        p.relation.logical_edge_count = relation.edge_count;
+        p.operation_identity = {0x5452525553544f50ULL, 1};
+        p.relation = {id.structure_identity, id.structure_epoch,
+                      id.source_axis, id.destination_axis, id.logical_edge_count};
         constexpr auto f32 = ex::numeric_type::f32;
         p.numeric = {f32, f32, f32, f32, f32, f32, op::core::rounding_policy::nearest_even,
                      op::core::saturation_policy::none, op::nan_policy_v1::propagate, {}};
@@ -314,8 +302,11 @@ int main(int argc, char** argv) {
     const double start = verify_only ? 0 : seconds();
     Axes axes(catalog.entity_count);
     select_human_axes(catalog, axes);
-    k::FeatureAxis sources{catalog, axes.sources.p, axes.source_count};
-    k::FeatureAxis targets{catalog, axes.targets.p, axes.target_count};
+    constexpr uint64_t domain = 0x545252555354ULL;
+    const k::FeatureAxis sources{catalog, axes.sources.p, axes.source_count, nullptr,
+        {{domain, 1}, {domain, 1}, axes.source_count}};
+    const k::FeatureAxis targets{catalog, axes.targets.p, axes.target_count, nullptr,
+        {{domain, 2}, {domain, 2}, axes.target_count}};
     if (!sources.count || !targets.count || sources.count > INT32_MAX || targets.count > INT32_MAX) {
         fprintf(stderr, "human TRRUST axes are unavailable or exceed OpenBLAS integer dimensions\n");
         return 1;
@@ -328,7 +319,23 @@ int main(int argc, char** argv) {
     }
     Array<float> weights(binding.view.edge_count);
     for (uint32_t i = 0; i < binding.view.edge_count; ++i) weights.p[i] = signal(i, 1);
-    const SparseProvider provider(binding.view, weights.p);
+    // Each CPU operand covers one complete dense feature axis in catalog order.
+    constexpr ex::serialized_record_header axis_header{ex::biological_abi_version,
+        ex::serialized_record_kind::persistent_axis_identity, sizeof(ex::persistent_axis_identity)};
+    constexpr structure::geometry_id dense_feature_axis{domain, 4};
+    constexpr structure::partition_id single_partition{domain, 5};
+    const k::ProjectionAxes projection_axes{sources, targets,
+        {axis_header, sources.model_axis.domain, sources.model_axis.logical_order,
+            dense_feature_axis, single_partition},
+        {axis_header, targets.model_axis.domain, targets.model_axis.logical_order,
+            dense_feature_axis, single_partition}};
+    proj::forward_relation_apply_view_v1 view;
+    if (k::project_regulatory(binding.view, projection_axes, {{domain, 3}, {1}}, view)
+        != k::ProjectionStatus::success) {
+        fprintf(stderr, "human TRRUST projection failed\n");
+        return 1;
+    }
+    const SparseProvider provider(view, weights.p);
     const double sparse_prepared = verify_only ? 0 : seconds();
     const uint64_t dense_count = uint64_t(sources.count)*targets.count;
     Array<float> dense(dense_count);
