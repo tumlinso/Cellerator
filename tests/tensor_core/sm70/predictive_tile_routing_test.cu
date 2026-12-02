@@ -273,6 +273,81 @@ void test_routing(int device, const gpu::Stream& stream) {
     check_run(false,visited_sentinel,{0,0,0},{0,0,0},false,0);
 }
 
+void test_contiguous_route(int device, const gpu::Stream& stream) {
+    constexpr uint32_t genes = width + 1, tiles = 2, budget = 2;
+    std::array<rt::TileMembers, tiles> members{};
+    for (unsigned r = 0; r < width; ++r) {
+        members[0].gene[r] = r + 1;
+        members[1].gene[r] = rt::no_tile_gene;
+    }
+    members[1].gene[0] = 0;
+    std::array<rt::TileMenu, tiles> menus{};
+    edge(menus[0], 1, 0, 1);
+    std::array<__half, genes*width> features{};
+    for (uint32_t g = 0; g < genes; ++g)
+        for (unsigned c = 0; c < width; ++c)
+            features[g*width + c] = __float2half_rn(float(g + c));
+    std::array<uint8_t, genes> observed{};
+    observed.fill(1);
+    observed[1] = 0;
+    std::array<Tile, tiles> left{identity(), identity()}, right{identity(), identity()};
+    set(right[0], 0, 0, 0); set(right[0], 0, 1, 1);
+    set(right[0], 1, 0, 1); set(right[0], 1, 1, 0);
+
+    DeviceArray<rt::TileMembers, tiles> members_gpu(device);
+    DeviceArray<rt::TileMenu, tiles> menus_gpu(device);
+    DeviceArray<__half, features.size()> features_gpu(device);
+    DeviceArray<uint8_t, genes> observed_gpu(device);
+    DeviceArray<Tile, tiles> left_gpu(device), right_gpu(device);
+    DeviceArray<uint32_t, 1> seed_gpu(device);
+    DeviceArray<uint32_t, budget> visited_gpu(device);
+    DeviceArray<rt::TileCandidate, budget> candidates_gpu(device);
+    DeviceArray<rt::TileRouteCounts, 1> counts_gpu(device);
+    DeviceArray<Tile, budget> states_gpu(device);
+    members_gpu.upload(members, stream);
+    menus_gpu.upload(menus, stream);
+    features_gpu.upload(features, stream);
+    observed_gpu.upload(observed, stream);
+    left_gpu.upload(left, stream);
+    right_gpu.upload(right, stream);
+    seed_gpu.upload({0}, stream);
+    rt::TileRouteCudaInput input{1, width, members_gpu.read(), menus_gpu.read(), genes,
+        features_gpu.read(), {}, 1, 0, seed_gpu.read()};
+    const rt::TileRouteCudaExperts experts{left_gpu.read(), right_gpu.read()};
+    const rt::TileRouteCudaStorage outputs{
+        visited_gpu.write(), counts_gpu.write(), candidates_gpu.write(), states_gpu.write()};
+
+    const auto run = [&](bool masked) {
+        gpu::check(rt::enqueue_tile_routes(input, experts, budget, 0.5f, outputs, stream.get()),
+            "route contiguous or indexed operand");
+        const auto counts = counts_gpu.download(stream);
+        check(counts[0].opened == (masked ? 1u : 2u) && counts[0].scored == 1,
+            "direct and gathered operands changed gate semantics");
+        const auto visited = visited_gpu.download(stream);
+        check(visited[0] == 0 && (masked || visited[1] == 1), "wrong route for full-width operand");
+        const auto actual = states_gpu.download(stream);
+        Tile expected = filled(0);
+        for (unsigned r = 0; r < width; ++r) {
+            const uint32_t g = members[0].gene[r];
+            if (g >= genes || (masked && !observed[g])) continue;
+            set(expected, r, 0, float(g + 1));
+            set(expected, r, 1, float(g));
+            for (unsigned c = 2; c < width; ++c) set(expected, r, c, float(g + c));
+        }
+        check_tile(actual[0], expected);
+    };
+
+    run(false);
+    input.observed = observed_gpu.read();
+    run(true);
+    input.observed = {};
+    members[0].gene[1] = members[0].gene[0];
+    members[0].gene[2] = genes;
+    members[0].gene[3] = rt::no_tile_gene;
+    members_gpu.upload(members, stream);
+    run(false);
+}
+
 int find_volta() {
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess) return -1;
@@ -407,6 +482,7 @@ int main() try {
     const gpu::DeviceGuard guard(device);
     const gpu::Stream stream(device);
     test_routing(device,stream);
+    test_contiguous_route(device,stream);
     test_learned_route(device,stream);
     return 0;
 } catch (const std::exception& e) {

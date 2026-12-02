@@ -278,6 +278,142 @@ adapter exposes FP16 values only.
 [Compressed bridge](../include/Cellerator/interop/torch/compressed.hh) ·
 [COO bridge](../include/Cellerator/interop/torch/coo.hh)
 
+### SELL tensors in Torch {#torch-sell}
+
+`cellerator.tensor` exposes a rank-two, fixed Sliced-ELL matrix to eager
+Torch. Each slice gives its rows the same number of slots. A padding column
+marks the unused slots. For example, the following packet represents the
+matrix `[[1, 0, 3], [0, 2, 0]]` using one slice of width two.
+
+```python
+import torch
+import cellerator.tensor as ct
+
+packet = ct.prepare_sell(
+    torch.tensor([0, 2], dtype=torch.int32),   # row boundaries of the slice
+    torch.tensor([2], dtype=torch.int32),      # slots per row
+    torch.tensor([0], dtype=torch.int32),      # first slot in the slice
+    torch.tensor([0, 2, 1, -1], dtype=torch.int32),
+    torch.tensor([1, 3, 2, 0], dtype=torch.float32),
+    size=(2, 3), nnz=3,
+)
+A = ct.sparse_sell_tensor(packet, device="cuda:0")
+W = torch.ones(3, 2, device=A.device, dtype=A.dtype, requires_grad=True)
+Y = torch.mm(A, W)
+Y.sum().backward()
+```
+
+`Y` is a dense tensor containing `[[4, 4], [2, 2]]`. The two columns of
+`W.grad` both contain `[1, 2, 3]`. `A.mm(W)` and `A @ W` use the same
+operation. The operands have the same FP16 or FP32 dtype and reductions
+accumulate in FP32. A row permutation supplied at construction maps packed
+rows back to logical output positions. Use `to_dense()` for an explicit dense
+copy and `value_slots()` for the physical values, including padding.
+Use `isinstance(A, ct.SellTensor)` to identify this representation. The
+wrapper routes supported operations on stock PyTorch, whose built-in layout
+enum has no SELL member.
+
+Standalone C++ uses `cellerator::tensor::sparse_sell_tensor(packet, device)`
+and `A.mm(W)`. Link `Cellerator::torch_sell`, available with
+`CELLERATOR_ENABLE_TORCH_SELL=ON`, and include
+`<Cellerator/tensor/torch_sell.hh>`. The Python extension uses
+`CELLERATOR_ENABLE_TORCH_SELL_PYTHON=ON` and the selected Python
+interpreter's CUDA-enabled Torch installation.
+
+For a standalone installation, configure and install the full Cellerator
+package with a CUDA compiler and CUDA-enabled LibTorch.
+
+```sh
+cmake -S . -B build/sell -G Ninja \
+  -DCMAKE_CXX_COMPILER=clang++-18 \
+  -DCELLERATOR_ENABLE_CUDA=ON \
+  -DCELLERATOR_ENABLE_TORCH_SELL=ON \
+  -DCELLERATOR_BUILD_TESTS=OFF \
+  -DCELLERATOR_LIBTORCH_ROOT=/path/to/libtorch \
+  -DCMAKE_INSTALL_PREFIX=/path/to/cellerator
+cmake --build build/sell --target install
+```
+
+In the consuming project, put the installation prefix on
+`CMAKE_PREFIX_PATH` and select the same LibTorch installation.
+
+```cmake
+find_package(Cellerator CONFIG REQUIRED COMPONENTS torch_sell)
+target_link_libraries(my_target PRIVATE Cellerator::torch_sell)
+```
+
+The `TorchSell` install component carries the LibTorch adapter archive and
+its target export. The full install also supplies the core headers, native
+SELL operations, and CUDA streaming and memory targets required by that export.
+
+To build a SELL-enabled Python wheel, use an environment with CUDA-enabled
+Torch and the Python build requirements in `pyproject.toml`. This recipe builds
+the SELL extension with the dataset reader options disabled.
+
+```sh
+python -m pip wheel . --no-build-isolation --no-deps \
+  -Ccmake.define.CMAKE_CXX_COMPILER=clang++-18 \
+  -Ccmake.define.CELLERATOR_ENABLE_CUDA=ON \
+  -Ccmake.define.CELLERATOR_ENABLE_TORCH_SELL_PYTHON=ON \
+  -Ccmake.define.CELLERATOR_ENABLE_IO_PYTHON=OFF \
+  -Ccmake.define.CELLERATOR_ENABLE_IO=OFF \
+  -Ccmake.define.CELLERATOR_ENABLE_PREPROCESS=OFF
+```
+
+Set `CMAKE_CUDA_ARCHITECTURES` for the deployment GPU. For a nondefault CUDA
+installation, point `CUDAToolkit_ROOT` and LibTorch's `CUDA_TOOLKIT_ROOT_DIR` at
+the same toolkit.
+
+For an existing CUDA `StripedBuffer`, move its owner into the packet. Supply
+the aligned byte offset, the shape that was used to pack it, and the producer
+stream. The producer must have written a valid packet with those exact index
+and value widths. This overload retains the allocation and records a ready
+event on the producer stream. It binds the original CUDA address.
+
+```cpp
+namespace ct = cellerator::tensor;
+auto packet = ct::prepare_sell(static_cast<cellerator::memory::StripedBuffer &&>(buffer),
+                               offset, shape, at::kFloat, at::kUInt32, producer);
+auto A = ct::sparse_sell_tensor(packet);
+at::Tensor Y = A.mm(W);
+```
+
+Use `ct.batches(packets, device=W.device)` for a sequence or generator of
+prepared packets. Each iteration yields the same kind of tensor used above.
+An optional `arena_bytes` bounds the reusable GPU input arena. The bound covers
+staged input bytes. Retained host backing, the model's dense weights, results,
+and gradient workspace have their own lifetimes. Saving a tensor or an
+autograd graph keeps the original packet available for subsequent reads.
+
+For a finite sequence with known packet sizes, pass a fixed `arena_bytes`
+and opt into grouped uploads with `lookahead`. Pin the CPU packet storage
+before iteration. The planner uses actual packed bytes, including slice
+padding, column indices, row maps, and alignment. The loop retains its
+original logical batch order and weight updates.
+
+```python
+pinned = [packet.pin_memory() for packet in prepared_packets]
+for A in ct.batches(pinned, device=W.device, arena_bytes=input_budget, lookahead=3):
+    optimizer.zero_grad(set_to_none=True)
+    Y = torch.mm(A, W)
+    Y.square().mean().backward()
+    optimizer.step()
+```
+
+In this mode, advancing the iterator declares that the previous occurrence's
+final reads have been enqueued, including backward. An operation that later
+tries to read its staged packet raises an error. Close on an early exit to drain
+queued work. The budget covers the single CUDA input arena. Pinning, packet
+references, and the per-occurrence plan and events are provisioned separately.
+
+C++ callers can use `cellerator::tensor::SellPlannedBatches` from
+`<Cellerator/tensor/torch_planned_batches.hh>`. Pass the device, arena bytes,
+lookahead, pinned packet array, and count. Call `next()` after the preceding
+tensor's final readers have been enqueued. An undefined tensor marks the end.
+Operation-specific whole-slice cuts are available through the native execution
+planner when the operation preserves logical output, reduction, and update
+boundaries. [Native staging and cut contract](../include/Cellerator/execution/README.md#fixed-budget-uploads-for-prepared-packets)
+
 ### Optional ggml quantization {#optional-ggml-quantization}
 
 `CELLERATOR_ENABLE_GGML=ON` enables the CPU bridge, disabled by default.

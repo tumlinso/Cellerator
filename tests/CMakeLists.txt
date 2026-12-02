@@ -355,7 +355,7 @@ add_library(cellerator_state_reduce_cuda STATIC
     tests/workloads/state_reduce/state_reduce.cu
 )
 target_include_directories(cellerator_state_reduce_cuda PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(cellerator_state_reduce_cuda PRIVATE cellerator_compute_sparse_project cellerator_compute_sparse_ops Cellerator::runtime_fleet Cellerator::memory_cuda CUDA::cudart CUDA::cusparse CUDA::cublas)
+target_link_libraries(cellerator_state_reduce_cuda PRIVATE cellerator_compute_sparse_project cellerator_compute_sparse_ops Cellerator::sliced_ell_multiply Cellerator::runtime_fleet Cellerator::memory_cuda CUDA::cudart CUDA::cusparse CUDA::cublas)
 set_target_properties(cellerator_state_reduce_cuda PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED YES)
 cellerator_enable_perf(cellerator_state_reduce_cuda)
 

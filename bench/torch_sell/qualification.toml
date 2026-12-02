@@ -1,0 +1,37 @@
+[benchmark]
+name = "cellerator-torch-sell"
+revision = 1
+
+[source]
+include = ["bench/torch_sell/benchmark.py", "bench/torch_sell/direct_mm.cc", "python/cellerator/**",
+           "include/Cellerator/tensor/torch*.hh", "include/Cellerator/tensor/base/sliced_ell_binding.cuh",
+           "include/Cellerator/ops/matrix/sparse/sliced_ell.cuh", "include/Cellerator/execution/streaming/cuda_staging.cuh",
+           "src/interop/torch/sell*.cc", "src/interop/torch/sell_packet.hh", "src/interop/torch/batches.cc",
+           "src/execution/streaming/cuda_staging.cu",
+           "src/ops/matrix/sparse/sliced_ell.cu", "cmake/CelleratorTorchSell.cmake"]
+
+[data]
+paths = [".autobench/data/torch-sell/cellerator_sell_direct_bench",
+         ".autobench/data/torch-sell/_torch_sell.cpython-313-x86_64-linux-gnu.so"]
+
+[[packet]]
+name = "resident-and-streamed-training"
+kind = "timing"
+argv = ["bash", "/home/tumlinson/.agents/skills/cuda/scripts/with_benchmark_mutex.sh",
+        "--lock-file", "/tmp/cuda_v100_benchmark.lock", "--label", "torch-sell", "--",
+        "/home/tumlinson/Software/miniconda3/bin/python",
+        "{snapshot}/bench/torch_sell/benchmark.py",
+        "--module-dir", "{snapshot}/.autobench/data/torch-sell",
+        "--direct", "{snapshot}/.autobench/data/torch-sell/cellerator_sell_direct_bench",
+        "--expected-uuid", "GPU-cf22c41f-5b58-77b1-3535-8fadd1ca6505", "--output-dir", "{output}"]
+expected_seconds = 20
+kill_seconds = 90
+resources = { scheduler = [
+  { kind = "gpu", quantities = { memory_bytes = 1073741824 }, mode = "exclusive", selectors = { uuid = "GPU-cf22c41f-5b58-77b1-3535-8fadd1ca6505" } },
+  { kind = "cpu", quantities = { cores = 2 }, mode = "shared" },
+  { kind = "memory", quantities = { bytes = 4294967296 }, mode = "shared" },
+], tags = ["gpu.exclusive"] }
+
+[packet.environment]
+PYTHONPATH = "{snapshot}/python"
+CUDA_VISIBLE_DEVICES = "GPU-cf22c41f-5b58-77b1-3535-8fadd1ca6505"

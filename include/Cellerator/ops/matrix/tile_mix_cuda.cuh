@@ -14,6 +14,29 @@ struct TileMixIdentity {
     CELLERATOR_HOST_DEVICE float derivative(__half) const noexcept { return 1.0f; }
 };
 
+// Load the active requests into a caller-owned tile bank in request order.
+// Rows may repeat or cross physical tiles. Missing/padding rows, channel
+// tails, and out-of-range request coordinates load zero. Indexed maps with
+// an out-of-range row span load an all-zero tile. An oversized active count
+// writes nothing. The unused bank suffix is untouched. Pass this bank to
+// the mixer or cross product. Already contiguous banks can go straight to
+// those consumers.
+// Views must be on the current device. Reads may alias, writes are disjoint.
+// Publish any active count on this stream or before its dependency event.
+// Retain the list, source data, and output through their last stream use.
+cudaError_t enqueue_tile_operands(TileOperandSource source, TileOperandList list,
+    memory::array_view<MixHalfTile> output, cudaStream_t stream) noexcept;
+
+// Add the FP32 tile gradients [request][lane][channel within block] into a
+// tight FP32 [cell][canonical row][channel] output. The mask, row tables,
+// active requests, and shape must match forward. Aliases and duplicate rows
+// accumulate. Inputs and outputs are disjoint. The caller initializes the
+// gradient, and inactive entries are untouched. Concurrent contributions
+// use atomic addition, so their FP32 rounding order can vary between runs.
+cudaError_t enqueue_tile_operand_adjoint(TileOperandSource source, TileOperandList list,
+    memory::const_array_view<float> tile_gradient, memory::array_view<float> state_gradient,
+    cudaStream_t stream) noexcept;
+
 // X can hold one cell's selected features, with one 16-channel embedding per row.
 // X*R mixes channels within each feature. L*H mixes features at a fixed channel.
 // R can itself be built by summing K^T*Q over the tiles selected for this cell.

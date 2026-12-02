@@ -121,6 +121,61 @@ void scenario(bool split) {
                 "current and successor values");
 }
 
+void prepared_packets() {
+    constexpr size_t packet_bytes = 128;
+    gpu::PinnedBuffer first(packet_bytes), second(packet_bytes), output(3*packet_bytes);
+    auto *dest = static_cast<unsigned char *>(output.data());
+    for (size_t i = 0; i < packet_bytes; ++i) {
+        static_cast<unsigned char *>(first.data())[i] = static_cast<unsigned char>(i);
+        static_cast<unsigned char *>(second.data())[i] = static_cast<unsigned char>(i+packet_bytes);
+    }
+    unsigned released[2]{};
+    const auto release = [](void *p) noexcept { ++*static_cast<unsigned *>(p); };
+
+    memory::StripedBuffer arena(200);
+    gpu::Stream copy, reader1, reader2;
+    gpu::Event ready[2], last[2], reclaimed;
+    const StageEvents events[2]{{&ready[0],&last[0]},{&ready[1],&last[1]}};
+    CudaStaging staging;
+    require(staging.prepare(arena,copy,events,32,48) == status::invalid_alignment,
+            "reject non-power-of-two staging alignment");
+    require(staging.prepare(arena,copy,events,32,64) == status::success, "prepare raw staging");
+    DeviceTicket a{}, b{};
+    require(staging.stage({first.data(),packet_bytes-32,&released[0],release},&a) ==
+            status::invalid_alignment && !a.owner && !released[0], "rejection leaves raw host lease with caller");
+    require(staging.stage({first.data(),packet_bytes,&released[0],release},&a) == status::success &&
+            staging.stage({second.data(),packet_bytes,&released[1],release},&b) == status::success,
+            "admit raw packets");
+    const auto packet_a = staging.poll_prepared(a);
+    require(packet_a.state == FetchState::ready && packet_a.batch.bytes.bytes == packet_bytes &&
+            staging.poll_prepared(b).state == FetchState::pending && !released[1], "split packet and host lease");
+
+    auto consume = [&](DeviceTicket ticket, const PreparedDevicePacket &packet,
+                       const gpu::Stream &reader, size_t output_offset) {
+        require(staging.wait_reader(ticket,reader) == status::success, "order prepared reader");
+        gpu::check(cudaMemcpyAsync(dest+output_offset,packet.bytes.data,packet.bytes.bytes,
+                                   cudaMemcpyDeviceToHost,reader.get()), "read raw staged bytes");
+        require(staging.note_reader(ticket,reader) == status::success, "record prepared reader");
+    };
+    consume(a,packet_a.batch,reader1,0);
+    consume(a,packet_a.batch,reader2,packet_bytes);
+    require(staging.release(a,nullptr) == status::success, "retire after recorded readers");
+    const auto signaled = staging.signal_reclaim(reclaimed);
+    if (signaled == status::success) reclaimed.synchronize();
+    else require(signaled == status::capacity_exceeded && staging.can_stage(), "slot already reclaimed");
+    require(staging.progress() == status::success && staging.can_stage(), "retired slot became available");
+    const auto packet_b = staging.poll_prepared(b);
+    require(packet_b.state == FetchState::ready && packet_b.batch.placement.offset == 64 &&
+            packet_b.batch.placement.deferred_bytes == 64, "aligned deferred half admitted after final reader");
+    consume(b,packet_b.batch,reader1,2*packet_bytes);
+    require(staging.release(b,nullptr) == status::success && staging.drain() == status::success,
+            "drain raw packets and readers");
+    require(released[0] == 1 && released[1] == 1, "raw host leases released exactly once");
+    for (size_t i = 0; i < packet_bytes; ++i)
+        require(dest[i] == i && dest[packet_bytes+i] == i && dest[2*packet_bytes+i] == i+packet_bytes,
+                "readers retain exact packet values");
+}
+
 } // namespace
 
 int main() try {
@@ -128,6 +183,7 @@ int main() try {
     if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 77;
     scenario(false);
     scenario(true);
+    prepared_packets();
 } catch (const std::exception &error) {
     std::fprintf(stderr, "fetch CUDA staging: %s\n", error.what());
     return 1;

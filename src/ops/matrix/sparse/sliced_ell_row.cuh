@@ -9,20 +9,27 @@ struct sliced_ell_row {
     unsigned int width;
 };
 
+__host__ __device__ __forceinline__ sliced_ell_row locate_sliced_ell_row(
+    unsigned slice_count, unsigned slice_rows, const unsigned *row_offsets,
+    const unsigned *widths, const unsigned *slot_offsets, unsigned row) noexcept {
+    unsigned slice = slice_rows ? row / slice_rows : 0u;
+    while (slice + 1u < slice_count && row >= row_offsets[slice + 1u]) {
+        ++slice;
+    }
+    if (slice >= slice_count) return {0u, 0u};
+
+    const unsigned width = widths[slice];
+    const unsigned long offset = static_cast<unsigned long>(slot_offsets[slice])
+        + static_cast<unsigned long>(row - row_offsets[slice]) * width;
+    return {offset, width};
+}
+
 // An empty slice lookup yields zero slots. A nonzero slice_rows supplies the
 // starting slice for uniform batches.
 __device__ __forceinline__ sliced_ell_row locate_sliced_ell_row(
-    const tensor::base::device::SlicedEllView &matrix, unsigned int row) noexcept {
-    unsigned int slice = matrix.slice_rows != 0u ? row / matrix.slice_rows : 0u;
-    while (slice + 1u < matrix.slice_count && row >= matrix.slice_row_offsets[slice + 1u]) {
-        ++slice;
-    }
-    if (slice >= matrix.slice_count) return {0u, 0u};
-
-    const unsigned int width = matrix.slice_widths[slice];
-    const unsigned long offset = static_cast<unsigned long>(matrix.slice_slot_offsets[slice])
-        + static_cast<unsigned long>(row - matrix.slice_row_offsets[slice]) * width;
-    return {offset, width};
+    const tensor::base::device::SlicedEllView &matrix, unsigned row) noexcept {
+    return locate_sliced_ell_row(matrix.slice_count, matrix.slice_rows,
+        matrix.slice_row_offsets, matrix.slice_widths, matrix.slice_slot_offsets, row);
 }
 
 } // namespace cellerator::ops::matrix::sparse::detail

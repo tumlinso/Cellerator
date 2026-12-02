@@ -39,7 +39,8 @@ struct TileRouteCudaStorage {
 //
 // Experts with both views empty score the gathered tile directly. Supplying
 // both views (one FP16 tile per logical ID) scores the result of L*(X*R),
-// using the existing mixer. The rank-one gate readout accumulates in FP32.
+// using the existing mixer. An aligned full-width contiguous input without an
+// observation mask is loaded directly. The rank-one gate readout accumulates in FP32.
 // Nominate only finite scores strictly above min_gain, using the maximum for
 // repeated destinations. Equal scores favor the lower destination ID.
 //

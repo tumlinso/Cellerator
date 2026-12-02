@@ -1,12 +1,13 @@
 #pragma once
 
+#include <Cellerator/tensor/tile_access.hh>
 #include <stddef.h>
 #include <stdint.h>
 
 namespace cellerator::ops::routing {
 
-inline constexpr uint32_t tile_route_width = 16;
-inline constexpr uint32_t no_tile_gene = UINT32_MAX;
+inline constexpr uint32_t tile_route_width = tensor::tile_width;
+inline constexpr uint32_t no_tile_gene = tensor::no_tile_row;
 
 // A source pays for these sixteen feature occurrences together. A canonical
 // gene can occur in several sources. A no_tile_gene row is padding.

@@ -22,7 +22,7 @@ from .biology import (
 
 _FRAMEWORK_PACKAGES = frozenset({
     "modeling", "state", "events", "interactions", "dynamics", "execution",
-    "inference", "adapters", "spatial", "experimental",
+    "inference", "adapters", "spatial", "experimental", "tensor",
 })
 
 

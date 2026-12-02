@@ -128,6 +128,139 @@ HalfTile reference_cross(const HalfTile *keys, const HalfTile *queries,
     return result;
 }
 
+void test_operand_access(int device, const gpu::Stream &stream) {
+    constexpr unsigned cells = 2, rows = 4, channels = 17;
+    constexpr size_t row_stride = 20, channel_block_stride = 90, cell_stride = 180;
+    constexpr unsigned active = 5, capacity = active + 1;
+    constexpr size_t canonical_size = cells*rows*channels;
+    std::array<__half, cells*cell_stride> values{};
+    values.fill(__float2half_rn(canary));
+    for (unsigned cell = 0; cell < cells; ++cell)
+        for (unsigned row = 0; row < rows; ++row)
+            for (unsigned c = 0; c < channels; ++c)
+                values[cell*cell_stride + row*row_stride + (c/width)*channel_block_stride + c%width]
+                    = __float2half_rn(float(int((5*cell + 3*row + c)%11) - 5)/4);
+    const std::array<uint8_t, cells*rows> observed{1, 1, 0, 1, 1, 1, 1, 0};
+    const std::array<uint32_t, width> row_slots{
+        1, 0, 1, 2, 3, bad_slot, bad_slot, bad_slot, bad_slot, bad_slot, bad_slot, bad_slot,
+        bad_slot, bad_slot, bad_slot, bad_slot};
+    const std::array<matrix::TileOperandRows, 3> maps{{{0, 0}, {bad_slot, 0}, {1, 0}}};
+    const std::array<matrix::TileOperandRequest, capacity> requests{{
+        {0, 0, 0}, {0, 1, 1}, {0, 0, 1}, {1, 0, 0}, {0, 2, 0}, {1, 1, 0}}};
+    const std::array<TileMixJob, 2> jobs{{{0, 0, 0}, {3, 1, 1}}};
+    const std::array<TileCrossPair, 3> pairs{{{0, 1}, {3, 0}, {1, 2}}};
+    const std::array<uint32_t, 3> offsets{0, 2, 3};
+    const std::array<HalfTile, 2> l{asymmetric(3), asymmetric(4)}, r{asymmetric(5), asymmetric(6)};
+
+    DeviceArray<__half, values.size()> values_gpu(device);
+    DeviceArray<uint8_t, observed.size()> observed_gpu(device);
+    DeviceArray<uint32_t, row_slots.size()> row_slots_gpu(device), count_gpu(device);
+    DeviceArray<matrix::TileOperandRows, maps.size()> maps_gpu(device);
+    DeviceArray<matrix::TileOperandRequest, capacity> requests_gpu(device);
+    DeviceArray<HalfTile, capacity> operands_gpu(device);
+    DeviceArray<HalfTile, 2> left_gpu(device), right_gpu(device), mixed_gpu(device), cross_gpu(device);
+    DeviceArray<TileMixJob, jobs.size()> jobs_gpu(device);
+    DeviceArray<TileCrossPair, pairs.size()> pairs_gpu(device);
+    DeviceArray<uint32_t, offsets.size()> offsets_gpu(device);
+    // The active-count view holds one entry even with a larger allocation.
+    const std::array<uint32_t, width> live_count{active}, invalid_count{capacity + 1};
+    const HalfTile sentinel = filled(canary);
+    std::array<HalfTile, capacity> initial{};
+    initial.fill(sentinel);
+    values_gpu.upload(values, stream);
+    observed_gpu.upload(observed, stream);
+    row_slots_gpu.upload(row_slots, stream);
+    maps_gpu.upload(maps, stream);
+    requests_gpu.upload(requests, stream);
+    count_gpu.upload(live_count, stream);
+    operands_gpu.upload(initial, stream);
+    left_gpu.upload(l, stream);
+    right_gpu.upload(r, stream);
+    jobs_gpu.upload(jobs, stream);
+    pairs_gpu.upload(pairs, stream);
+    offsets_gpu.upload(offsets, stream);
+    const matrix::TileOperandSource source{values_gpu.read(), observed_gpu.read(), maps_gpu.read(),
+        row_slots_gpu.read(), cells, rows, channels, cell_stride, row_stride, channel_block_stride};
+    const matrix::TileOperandList list{requests_gpu.read(), count_gpu.read(1)};
+
+    require(matrix::enqueue_tile_operands(source, list, operands_gpu.write(capacity - 1), stream.get())
+        == cudaErrorInvalidValue, "operand loader accepted a short bank");
+    auto invalid_source = source;
+    invalid_source.cell_stride = 1;
+    require(matrix::enqueue_tile_operands(invalid_source, list, operands_gpu.write(), stream.get())
+        == cudaErrorInvalidValue, "operand loader accepted overlapping cells");
+
+    gpu::check(matrix::enqueue_tile_operands(source, list, operands_gpu.write(), stream.get()),
+        "assemble matrix operands");
+    const matrix::TileMixBanks mix_banks{operands_gpu.read(active), left_gpu.read(), right_gpu.read()};
+    const matrix::TileCrossBanks cross_banks{operands_gpu.read(active), operands_gpu.read(active)};
+    gpu::check(matrix::enqueue_tile_mix(mix_banks, {jobs_gpu.read()}, mixed_gpu.write(), stream.get()),
+        "mix assembled operands");
+    gpu::check(matrix::enqueue_tile_cross_products(cross_banks,
+        {offsets_gpu.read(), pairs_gpu.read()}, cross_gpu.write(), stream.get()),
+        "cross assembled operands");
+
+    std::array<float, capacity*elements> upstream{};
+    std::array<float, canonical_size> baseline{}, expected_gradient{};
+    baseline.fill(7.0f);
+    expected_gradient = baseline;
+    std::array<HalfTile, capacity> expected{};
+    expected.fill(filled(0));
+    expected.back() = sentinel;
+    for (unsigned i = 0; i < upstream.size(); ++i) upstream[i] = float(i%7 + 1);
+    for (unsigned n = 0; n < active - 1; ++n) {
+        const auto request = requests[n];
+        for (unsigned lane = 0; lane < width; ++lane) {
+            const uint32_t row = request.map == 0 ? row_slots[lane] : lane;
+            if (row >= rows || !observed[request.cell*rows + row]) continue;
+            for (unsigned c = 0; c < width; ++c) {
+                const unsigned channel = request.channel_block*width + c;
+                if (channel >= channels) continue;
+                const size_t physical = request.cell*cell_stride + row*row_stride
+                    + request.channel_block*channel_block_stride + c;
+                expected[n].data()[lane*width + c] = values[physical];
+                const size_t canonical = (request.cell*rows + row)*channels + channel;
+                expected_gradient[canonical] += upstream[n*elements + lane*width + c];
+            }
+        }
+    }
+    const auto operands = operands_gpu.download(stream);
+    for (unsigned n = 0; n < capacity; ++n) check_tile(operands[n], expected[n], "assembled tile");
+    const auto mixed = mixed_gpu.download(stream);
+    for (unsigned n = 0; n < jobs.size(); ++n) {
+        const auto job = jobs[n];
+        const auto projected = reference_product(expected[job.x], r[job.r]);
+        check_tile(mixed[n], reference_product(l[job.l], projected), "assembled operand mixer");
+    }
+    const auto cross = cross_gpu.download(stream);
+    for (unsigned n = 0; n < cross.size(); ++n)
+        check_tile(cross[n], reference_cross(expected.data(), expected.data(), pairs.data(),
+            offsets[n], offsets[n + 1]), "assembled operand cross-product");
+
+    DeviceArray<float, upstream.size()> upstream_gpu(device);
+    DeviceArray<float, canonical_size> gradient_gpu(device);
+    upstream_gpu.upload(upstream, stream);
+    gradient_gpu.upload(baseline, stream);
+    require(matrix::enqueue_tile_operand_adjoint(source, list, upstream_gpu.read(),
+        gradient_gpu.write(canonical_size - 1), stream.get()) == cudaErrorInvalidValue,
+        "operand adjoint accepted short canonical storage");
+    gpu::check(matrix::enqueue_tile_operand_adjoint(source, list, upstream_gpu.read(),
+        gradient_gpu.write(), stream.get()), "reduce operand gradients");
+    require(gradient_gpu.download(stream) == expected_gradient, "canonical gradient with aliases and masks");
+
+    count_gpu.upload(invalid_count, stream);
+    gpu::check(matrix::enqueue_tile_operands(source, list, operands_gpu.write(), stream.get()),
+        "ignore oversized active operand count");
+    gpu::check(matrix::enqueue_tile_operand_adjoint(source, list, upstream_gpu.read(),
+        gradient_gpu.write(), stream.get()), "ignore oversized active adjoint count");
+    const auto after_invalid = operands_gpu.download(stream);
+    for (unsigned n = 0; n < capacity; ++n)
+        check_tile(after_invalid[n], expected[n], "oversized active count changed an operand");
+    require(gradient_gpu.download(stream) == expected_gradient, "oversized active count changed a gradient");
+    gpu::check(matrix::enqueue_tile_operands({}, {}, {}, stream.get()), "empty operand list");
+    gpu::check(matrix::enqueue_tile_operand_adjoint({}, {}, {}, {}, stream.get()), "empty operand adjoint");
+}
+
 __global__ void warp_cross_then_mix(const HalfTile *keys, const HalfTile *queries,
     const TileCrossPair *pairs, const HalfTile *x, const HalfTile *l, HalfTile *y) {
     __shared__ __align__(32) __half r[elements], scratch[elements];
@@ -453,6 +586,7 @@ int main() try {
     test_mixer_rounding(device, stream);
     test_fp32_within_dot(device, stream);
     test_cross_and_compose(device, stream);
+    test_operand_access(device, stream);
     test_live(device, stream);
 } catch (const std::exception &error) {
     std::fprintf(stderr, "tile mix forward test: %s\n", error.what());

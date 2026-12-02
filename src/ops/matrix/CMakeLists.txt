@@ -104,5 +104,26 @@ if(CELLERATOR_HAS_CUDA)
     set_target_properties(cellerator_csr_multiply PROPERTIES
         CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES
         CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED YES)
+
+    add_library(cellerator_sliced_ell_multiply STATIC sparse/sliced_ell.cu)
+    add_library(Cellerator::sliced_ell_multiply ALIAS cellerator_sliced_ell_multiply)
+    target_link_libraries(cellerator_sliced_ell_multiply PUBLIC
+        Cellerator::headers CUDA::cudart)
+    set_target_properties(cellerator_sliced_ell_multiply PROPERTIES
+        EXPORT_NAME sliced_ell_multiply POSITION_INDEPENDENT_CODE ON
+        CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED YES)
+    install(TARGETS cellerator_sliced_ell_multiply EXPORT CelleratorCoreTargets
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
+
+    if(CELLERATOR_BUILD_TESTS)
+        add_executable(cellerator_sliced_ell_test
+            ${PROJECT_SOURCE_DIR}/tests/ops/matrix/sliced_ell_test.cu)
+        target_link_libraries(cellerator_sliced_ell_test PRIVATE
+            Cellerator::sliced_ell_multiply Cellerator::memory_cuda)
+        set_target_properties(cellerator_sliced_ell_test PROPERTIES
+            CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED YES)
+        add_test(NAME cellerator_sliced_ell COMMAND cellerator_sliced_ell_test)
+        set_tests_properties(cellerator_sliced_ell PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
 endif()
 unset(_ce_ops_root)

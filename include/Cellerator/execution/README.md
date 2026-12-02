@@ -39,6 +39,37 @@ Pass the source, its index, packet count, cells per packet, and first cell.
 It compares serial and fixed eager execution over the same warmed ranges and
 checks column moments and row maps against a host reference.
 
+## Fixed-budget uploads for prepared packets
+
+[Plan uploads](planning/packet_upload.hh) for a known compute order using each
+packet's complete aligned byte span. The bounded search compares placements
+for several upcoming packets in one arena. Copies for the next consumer
+have priority within each epoch. Each segment goes to its final offset.
+An epoch becomes eligible after the final reader that protects its ranges
+has been enqueued. The solver estimates copy and reader times on one lane
+each. Supply reader durations scaled by copy bandwidth when available.
+
+[CudaUploads](streaming/cuda_uploads.cuh) executes the plan using a caller-owned
+`StripedBuffer`, copy stream, pinned sources and event storage. Call `submit`
+for the startup group. Bracket every device read with `wait_reader` and
+`note_reader`. Retire the occurrence after enqueuing its final reader,
+including any backward use. This submits the next group with the required
+stream dependency. The ready event follows the packet's last copy.
+`progress` can return a pinned upload lease as soon as its ready event
+completes. Explicitly drain before releasing the plan, arena, or events.
+
+An operation that can consume a logical batch in independently executable
+row ranges can offer [whole-slice alternatives](planning/packet_upload_cut.hh).
+[Prepared SELL partitioning](../layout/sliced_ell_partition.hh) derives legal
+boundaries from the existing slice and logical row maps. Each selected shard
+keeps the original slice widths and padded slots and carries a rebased row
+map. The original slice widths follow the longest row in each slice.
+Use the shard's logical start to place its output and account for all shard
+contributions at the original batch's reduction and update boundary. The
+cut selector compares the unsplit batch and each approved cut against its
+neighbors, including the actual aligned sizes of both children. Pack only
+the selected shards into supplied pinned storage.
+
 ## Operand and identity contracts
 
 `biological_abi.hh` defines the Cellerator-owned CPU/CUDA operand and identity

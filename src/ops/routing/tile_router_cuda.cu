@@ -117,6 +117,10 @@ __global__ void route_cells(TileRouteCudaInput input, TileRouteCudaExperts exper
     __shared__ __align__(32) __half tiles[warps][(Mix ? 3 : 1)*elements];
     __half *gathered = tiles[warp];
     const size_t gene_base = cell*input.gene_count;
+    const tensor::TileStateView<__half> features{
+        input.gene_count ? input.features.data + gene_base*input.channel_count : nullptr,
+        input.observed.count && input.gene_count ? input.observed.data + gene_base : nullptr,
+        input.gene_count, input.channel_count, input.channel_count, width};
     uint32_t opened = 0, queued = 0;
     uint64_t scored = 0;
     for (uint32_t visit = 0; visit < budget; ++visit) {
@@ -131,20 +135,28 @@ __global__ void route_cells(TileRouteCudaInput input, TileRouteCudaExperts exper
         }
         tile = __shfl_sync(warp_mask, tile, 0);
         if (tile == no_tile_gene) break;
-        const TileMembers &members = input.members.data[tile];
-        for (unsigned i = lane; i < elements; i += warp_size) {
-            const unsigned col = i%width;
-            const uint32_t gene = members.gene[i/width];
-            const size_t g = gene_base + gene;
-            const bool present = col < input.channel_count && gene < input.gene_count
-                && (!input.observed.count || input.observed.data[g]);
-            gathered[i] = present ? input.features.data[g*input.channel_count + col] : __float2half_rn(0.0f);
+        const tensor::TileRowMap rows{input.members.data[tile].gene, 0};
+        const __half *state = nullptr;
+        if constexpr (Mix) {
+            if (features.channel_count == width && !features.observed) {
+                const uint32_t first = rows.rows[0];
+                const __half *direct = tensor::tile_direct_operand(features, {nullptr, first}, 0);
+                if (direct) {
+                    const bool ordered = lane >= width
+                        || tensor::tile_row_matches_contiguous(rows, lane, first, features.row_count);
+                    if (__all_sync(warp_mask, ordered)) state = direct;
+                }
+            }
         }
-        __syncwarp();
-        const __half *state = gathered;
+        // Raw gates can read a state repeatedly. Keep its gathered rows in shared memory.
+        if (!state) {
+            tensor::tile_load_operand(features, rows, 0, gathered, lane, warp_size);
+            __syncwarp();
+            state = gathered;
+        }
         if constexpr (Mix) {
             __half *mixed = gathered + elements;
-            matrix::mix_tile(gathered, experts.left.data[tile].data(), experts.right.data[tile].data(),
+            matrix::mix_tile(state, experts.left.data[tile].data(), experts.right.data[tile].data(),
                              mixed, mixed + elements);
             __syncwarp();
             state = mixed;

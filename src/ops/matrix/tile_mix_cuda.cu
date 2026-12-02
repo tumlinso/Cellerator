@@ -1,4 +1,5 @@
 #include <Cellerator/ops/matrix/tile_mix_cuda.cuh>
+#include <Cellerator/tensor/tile_access.hh>
 #include "tile_mix_host.hh"
 
 namespace cellerator::ops::matrix {
@@ -9,6 +10,92 @@ using tile_mix_host::bytes;
 using tile_mix_host::device_view;
 using tile_mix_host::disjoint;
 using tile_mix_host::valid_span;
+
+constexpr unsigned operand_width = tensor::tile_width;
+constexpr unsigned operand_elements = tensor::tile_elements;
+static_assert(MixHalfTile::rows == operand_width && MixHalfTile::columns == operand_width);
+
+bool operand_extents(TileOperandSource source, size_t &value_count,
+    size_t &observation_count, size_t &gradient_count) noexcept {
+    value_count = observation_count = gradient_count = 0;
+    if (!source.cell_count) return true;
+    size_t cell_span;
+    if (!tensor::tile_state_value_count(source.row_count, source.channel_count,
+        source.row_stride, source.block_stride, &cell_span)
+        || __builtin_mul_overflow(size_t(source.cell_count), source.row_count, &observation_count)
+        || __builtin_mul_overflow(observation_count, source.channel_count, &gradient_count)) return false;
+    if (!cell_span) return true;
+    return (source.cell_count == 1 || source.cell_stride >= cell_span)
+        && !__builtin_mul_overflow(size_t(source.cell_count - 1), source.cell_stride, &value_count)
+        && !__builtin_add_overflow(value_count, cell_span, &value_count);
+}
+
+bool valid_operand_views(TileOperandSource source, TileOperandList list, int device,
+    size_t &gradient_count) noexcept {
+    size_t value_count, observation_count;
+    return device >= 0 && list.requests.count <= UINT32_MAX && list.active_count.count <= 1
+        && operand_extents(source, value_count, observation_count, gradient_count)
+        && device_view(source.values, device, value_count)
+        && device_view(source.observed, device, source.observed.count ? observation_count : 0)
+        && device_view(source.maps, device) && device_view(source.row_slots, device)
+        && device_view(list.requests, device) && device_view(list.active_count, device);
+}
+
+__device__ bool bind_operand(TileOperandSource source, TileOperandRequest request,
+    tensor::TileStateView<__half> &state, tensor::TileRowMap &rows) noexcept {
+    if (!source.row_count || request.cell >= source.cell_count || request.map >= source.maps.count
+        || !tensor::tile_block_channels(source.channel_count, request.channel_block)) return false;
+    const TileOperandRows map = source.maps.data[request.map];
+    const uint32_t *slots = nullptr;
+    if (map.row_offset != UINT32_MAX) {
+        if (map.row_offset > source.row_slots.count
+            || source.row_slots.count - map.row_offset < operand_width) return false;
+        slots = source.row_slots.data + map.row_offset;
+    }
+    const uint8_t *observed = source.observed.count
+        ? source.observed.data + size_t(request.cell)*source.row_count : nullptr;
+    state = {source.values.data + size_t(request.cell)*source.cell_stride, observed,
+        source.row_count, source.channel_count, source.row_stride, source.block_stride};
+    rows = {slots, map.first_row};
+    return true;
+}
+
+template<bool Adjoint>
+__global__ void tile_operand_kernel(TileOperandSource source, TileOperandList list,
+    MixHalfTile *output, const float *tile_gradient, float *state_gradient) {
+    constexpr unsigned warps = tile_mix_detail::warps_per_block;
+    const uint32_t index = blockIdx.x*warps + threadIdx.x/32;
+    const unsigned lane = threadIdx.x%32;
+    const size_t count = list.active_count.count ? *list.active_count.data : list.requests.count;
+    if (index >= count || count > list.requests.count) return;
+
+    const TileOperandRequest request = list.requests.data[index];
+    tensor::TileStateView<__half> state{};
+    tensor::TileRowMap rows{};
+    const bool valid = bind_operand(source, request, state, rows);
+    if constexpr (Adjoint) {
+        if (!valid) return;
+        const unsigned first_channel = request.channel_block*operand_width;
+        const float *upstream = tile_gradient + size_t(index)*operand_elements;
+        for (unsigned i = lane; i < operand_elements; i += 32) {
+            const uint32_t row = tensor::tile_live_row(state, rows, i/operand_width);
+            const unsigned channel = first_channel + i%operand_width;
+            if (row != tensor::no_tile_row && channel < source.channel_count) {
+                const size_t owner = size_t(request.cell)*source.row_count + row;
+                atomicAdd(state_gradient + owner*source.channel_count + channel, upstream[i]);
+            }
+        }
+    } else {
+        __half *tile = output[index].data();
+        if (valid) tensor::tile_load_operand(state, rows, request.channel_block, tile, lane, 32);
+        else for (unsigned i = lane; i < operand_elements; i += 32) tile[i] = __float2half_rn(0);
+    }
+}
+
+unsigned operand_grid(size_t capacity) noexcept {
+    constexpr unsigned warps = tile_mix_detail::warps_per_block;
+    return (capacity + warps - 1)/warps;
+}
 
 template<bool Live>
 __global__ void tile_cross_products_kernel(TileCrossBanks banks, const uint32_t *offsets,
@@ -54,6 +141,47 @@ cudaError_t launch_cross(TileCrossBanks banks, TileCrossList list, const TileMix
 }
 
 } // namespace
+
+cudaError_t enqueue_tile_operands(TileOperandSource source, TileOperandList list,
+    memory::array_view<MixHalfTile> output, cudaStream_t stream) noexcept {
+    const size_t capacity = list.requests.count;
+    if (!capacity) return cudaSuccess;
+    const int device = output.where.device_ordinal;
+    size_t gradient_count;
+    if (!valid_operand_views(source, list, device, gradient_count)
+        || !device_view(output, device, capacity)) return cudaErrorInvalidValue;
+    const ByteRange writes[] = {bytes(output)};
+    const ByteRange reads[] = {bytes(source.values), bytes(source.observed), bytes(source.maps),
+        bytes(source.row_slots), bytes(list.requests), bytes(list.active_count)};
+    if (!disjoint(writes, reads)) return cudaErrorInvalidValue;
+
+    constexpr unsigned threads = 32*tile_mix_detail::warps_per_block;
+    tile_operand_kernel<false><<<operand_grid(capacity), threads, 0, stream>>>(
+        source, list, output.data, nullptr, nullptr);
+    return cudaPeekAtLastError();
+}
+
+cudaError_t enqueue_tile_operand_adjoint(TileOperandSource source, TileOperandList list,
+    memory::const_array_view<float> tile_gradient, memory::array_view<float> state_gradient,
+    cudaStream_t stream) noexcept {
+    const size_t capacity = list.requests.count;
+    if (!capacity) return cudaSuccess;
+    const int device = tile_gradient.where.device_ordinal;
+    size_t gradient_count, tile_gradient_count;
+    if (!valid_operand_views(source, list, device, gradient_count)
+        || __builtin_mul_overflow(capacity, operand_elements, &tile_gradient_count)
+        || !device_view(tile_gradient, device, tile_gradient_count)
+        || !device_view(state_gradient, device, gradient_count)) return cudaErrorInvalidValue;
+    const ByteRange writes[] = {bytes(state_gradient)};
+    const ByteRange reads[] = {bytes(source.values), bytes(source.observed), bytes(source.maps),
+        bytes(source.row_slots), bytes(list.requests), bytes(list.active_count), bytes(tile_gradient)};
+    if (!disjoint(writes, reads)) return cudaErrorInvalidValue;
+
+    constexpr unsigned threads = 32*tile_mix_detail::warps_per_block;
+    tile_operand_kernel<true><<<operand_grid(capacity), threads, 0, stream>>>(
+        source, list, nullptr, tile_gradient.data, state_gradient.data);
+    return cudaPeekAtLastError();
+}
 
 cudaError_t tile_mix_detail::check_mix_launch(TileMixBanks banks, TileMixList list,
     const TileMixCount *published, bool live, memory::array_view<MixHalfTile> output,

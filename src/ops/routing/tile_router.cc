@@ -9,8 +9,7 @@ bool contains(const uint32_t *ids, uint32_t n, uint32_t id) noexcept {
 }
 
 bool valid_members(const TileMembers &members, uint32_t genes) noexcept {
-    for (uint32_t g : members.gene) if (g != no_tile_gene && g >= genes) return false;
-    return true;
+    return tensor::validate_tile_rows({members.gene, 0}, genes);
 }
 
 bool valid_gate(const TileGate &g) noexcept {
@@ -48,9 +47,10 @@ bool gather_tile_route_state(void *context, uint32_t cell, uint32_t, const TileM
     float *state, uint32_t *observed_rows) noexcept {
     auto *genes = static_cast<TileGeneReader *>(context);
     if (!state || !observed_rows || !genes || !genes->read) return false;
+    const tensor::TileRowMap rows{members.gene, 0};
     uint32_t count = 0;
     for (unsigned r = 0; r < tile_route_width; ++r) {
-        const uint32_t gene = members.gene[r];
+        const uint32_t gene = tensor::tile_row_slot(rows, r, no_tile_gene);
         float *row = state + r*tile_route_width;
         bool observed = false;
         if (gene != no_tile_gene && !genes->read(genes->context, cell, gene, row, &observed))

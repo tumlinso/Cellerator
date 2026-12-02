@@ -1,5 +1,6 @@
 #include "developmental_time/dT_model.hh"
 #include <Cellerator/ops/matrix/sparse/project/project.hh>
+#include <Cellerator/ops/matrix/sparse/sliced_ell.cuh>
 #include <Cellerator/tensor/base/device_views.cuh>
 
 #include <cuda_runtime.h>
@@ -16,6 +17,7 @@ namespace cellerator::models::developmental_time {
 namespace {
 
 namespace css = ::cellerator::tensor::base;
+namespace sparse = ::cellerator::ops::matrix::sparse;
 namespace sparse_project = ::cellerator::ops::matrix::sparse::project;
 namespace memory = ::cellerator::memory;
 
@@ -133,44 +135,6 @@ __global__ void dense_right_grad_kernel_(
     grad_rhs[static_cast<std::size_t>(row) * cols + col] = accum;
 }
 
-__global__ void sliced_ell_spmm_fwd_kernel_(
-    csv::SlicedEllView src,
-    const float *rhs,
-    std::uint32_t rhs_cols,
-    float *out) {
-    const std::uint32_t row = static_cast<std::uint32_t>(blockIdx.y) * static_cast<std::uint32_t>(blockDim.y)
-        + static_cast<std::uint32_t>(threadIdx.y);
-    const std::uint32_t col = static_cast<std::uint32_t>(blockIdx.x) * static_cast<std::uint32_t>(blockDim.x)
-        + static_cast<std::uint32_t>(threadIdx.x);
-    if (row >= src.rows || col >= rhs_cols) return;
-
-    std::uint32_t slice = 0u, row_begin = 0u, width = 0u;
-    std::size_t slot_base = 0u;
-    if (src.slice_count != 0u) {
-        if (src.slice_rows == 32u) {
-            slice = row >> 5u;
-            if (slice >= src.slice_count) slice = src.slice_count - 1u;
-        } else if (src.slice_rows != 0u) {
-            slice = row / src.slice_rows;
-            if (slice >= src.slice_count) slice = src.slice_count - 1u;
-        } else {
-            while (slice + 1u < src.slice_count && row >= src.slice_row_offsets[slice + 1u]) ++slice;
-        }
-        row_begin = src.slice_row_offsets[slice];
-        width = src.slice_widths[slice];
-        slot_base = static_cast<std::size_t>(src.slice_slot_offsets[slice])
-            + static_cast<std::size_t>(row - row_begin) * width;
-    }
-
-    float accum = 0.0f;
-    for (std::uint32_t slot = 0u; slot < width; ++slot) {
-        const std::uint32_t gene = src.col_idx[slot_base + slot];
-        if (gene >= src.cols || gene == css::sliced_ell_invalid_col) continue;
-        accum += __half2float(src.val[slot_base + slot]) * rhs[static_cast<std::size_t>(gene) * rhs_cols + col];
-    }
-    out[static_cast<std::size_t>(row) * rhs_cols + col] = accum;
-}
-
 __global__ void silu_forward_kernel_(const float *src, float *dst, std::uint32_t count) {
     const std::uint32_t idx = static_cast<std::uint32_t>(blockIdx.x) * static_cast<std::uint32_t>(blockDim.x)
         + static_cast<std::uint32_t>(threadIdx.x);
@@ -237,43 +201,6 @@ __global__ void blocked_ell_encoder_grad_kernel_(
             : src.cols;
         if (gene >= src.cols) continue;
         const float value = __half2float(src.val[static_cast<std::size_t>(row) * src.ell_cols + ell_col]);
-        if (value == 0.0f) continue;
-        atomicAdd(grad_weight + static_cast<std::size_t>(gene) * latent_dim + dim, value * grad);
-    }
-}
-
-__global__ void sliced_ell_encoder_grad_kernel_(
-    csv::SlicedEllView src,
-    const float *grad_latent,
-    std::uint32_t latent_dim,
-    float *grad_weight) {
-    const std::uint32_t row = static_cast<std::uint32_t>(blockIdx.x);
-    const std::uint32_t dim = static_cast<std::uint32_t>(threadIdx.x);
-    if (row >= src.rows || dim >= latent_dim) return;
-    const float grad = grad_latent[static_cast<std::size_t>(row) * latent_dim + dim];
-
-    std::uint32_t slice = 0u, row_begin = 0u, width = 0u;
-    std::size_t slot_base = 0u;
-    if (src.slice_count != 0u) {
-        if (src.slice_rows == 32u) {
-            slice = row >> 5u;
-            if (slice >= src.slice_count) slice = src.slice_count - 1u;
-        } else if (src.slice_rows != 0u) {
-            slice = row / src.slice_rows;
-            if (slice >= src.slice_count) slice = src.slice_count - 1u;
-        } else {
-            while (slice + 1u < src.slice_count && row >= src.slice_row_offsets[slice + 1u]) ++slice;
-        }
-        row_begin = src.slice_row_offsets[slice];
-        width = src.slice_widths[slice];
-        slot_base = static_cast<std::size_t>(src.slice_slot_offsets[slice])
-            + static_cast<std::size_t>(row - row_begin) * width;
-    }
-
-    for (std::uint32_t slot = 0u; slot < width; ++slot) {
-        const std::uint32_t gene = src.col_idx[slot_base + slot];
-        if (gene >= src.cols || gene == css::sliced_ell_invalid_col) continue;
-        const float value = __half2float(src.val[slot_base + slot]);
         if (value == 0.0f) continue;
         atomicAdd(grad_weight + static_cast<std::size_t>(gene) * latent_dim + dim, value * grad);
     }
@@ -424,14 +351,11 @@ inline void encode_batch_(DevelopmentalTimeModel *model, const DevelopmentalTime
                 static_cast<std::int64_t>(model->config.stem_dim));
         }
     } else {
-        const dim3 block(16u, 16u);
-        const dim3 grid((model->config.stem_dim + block.x - 1u) / block.x, (batch.rows + block.y - 1u) / block.y);
-        sliced_ell_spmm_fwd_kernel_<<<grid, block, 0, model->ctx.stream>>>(
+        const unsigned n = model->config.stem_dim;
+        runtime::cuda_require(sparse::sliced_ell_mm(
             batch.sliced_ell,
-            model->encoder_weight.data(),
-            model->config.stem_dim,
-            stem_out);
-        runtime::cuda_require(cudaGetLastError(), "developmental_time sliced_ell_spmm_fwd_kernel");
+            {model->encoder_weight.data(), model->config.input_genes, n, n},
+            {stem_out, batch.rows, n, n}, model->ctx.stream), "developmental_time SELL multiply");
     }
     if (model->config.use_encoder_bias) launch_bias_(model->ctx, stem_out, model->encoder_bias.data(), batch.rows, model->config.stem_dim);
 }
@@ -717,10 +641,10 @@ DevelopmentalTimeMetrics train_step(
         model->ctx,
         model->config.use_hidden_bias ? model->config.hidden_dim : 0u,
         "cudaMemset(developmental_time grad_hidden_bias)");
-    memory::cuda::SharedDeviceBuffer<float> grad_encoder_weight = allocate_device_zeroed_<float>(
-        model->ctx,
-        static_cast<std::size_t>(model->config.input_genes) * model->config.stem_dim,
-        "cudaMemset(developmental_time grad_encoder_weight)");
+    const size_t encoder_weight_count = size_t(model->config.input_genes)*model->config.stem_dim;
+    auto grad_encoder_weight = batch.layout == DevelopmentalTimeLayout::blocked_ell
+        ? allocate_device_zeroed_<float>(model->ctx, encoder_weight_count, "cudaMemset(developmental_time grad_encoder_weight)")
+        : memory::cuda::SharedDeviceBuffer<float>::allocate(encoder_weight_count, model->ctx.device);
     memory::cuda::SharedDeviceBuffer<float> grad_encoder_bias = allocate_device_zeroed_<float>(
         model->ctx,
         model->config.use_encoder_bias ? model->config.stem_dim : 0u,
@@ -793,12 +717,11 @@ DevelopmentalTimeMetrics train_step(
             grad_encoder_weight.data());
         runtime::cuda_require(cudaGetLastError(), "developmental_time blocked_ell_encoder_grad_kernel");
     } else {
-        sliced_ell_encoder_grad_kernel_<<<batch.rows, model->config.stem_dim, 0, model->ctx.stream>>>(
-            batch.sliced_ell,
-            grad_stem_linear.data(),
-            model->config.stem_dim,
-            grad_encoder_weight.data());
-        runtime::cuda_require(cudaGetLastError(), "developmental_time sliced_ell_encoder_grad_kernel");
+        const unsigned n = model->config.stem_dim;
+        runtime::cuda_require(sparse::sliced_ell_mm_transpose(
+            batch.sliced_ell, {grad_stem_linear.data(), batch.rows, n, n},
+            {grad_encoder_weight.data(), model->config.input_genes, n, n},
+            model->ctx.stream), "developmental_time SELL transpose multiply");
     }
     if (model->config.use_encoder_bias) {
         const int blocks = static_cast<int>((model->config.stem_dim + kScalarThreads - 1u) / kScalarThreads);

@@ -23,6 +23,25 @@ inputs and checks in its record. For build and component selection, see the
 | Native I/O and single-cell workflows | Optional `Cellerator::io` presents backed AnnData, indexed RDS, or ordered Matrix Market/MEX through a shared selection and buffer interface. Host count and statistical reductions and matrix transforms are reusable operations. Preprocessing and CPU RNA velocity are scientific examples. CUDA routed search remains a selectable component. [Native I/O](development/io.md) · [Single-cell workflows](development/single-cell-methods.md) | Current I/O source fixtures cover [general reads](../components/io/tests/read.cc), [AnnData](../components/io/tests/anndata.cc), [RDS](../components/io/rds/tests/indexed_read.cc) and [Matrix Market/MEX](../components/io/matrix_market/tests/read.cc). See the [method validation guide](development/velocity/validation.md) for parity and hardware status. |
 | Experimental execution fields | `ExecutionField` composes prepared Product2 stages on the CPU and supports explicit structure rebinding. Language compilation and JIT integration are maintained in Texo. [Experimental fields](development/experimental-fields.md) · [Texo](https://github.com/tumlinso/Texo) | [Host framework delivery](../planning/framework-push-2026-10-29/DELIVERY.md) gives the dated scope of the experiment. |
 
+### Eager SELL tensors, 2026-12-02
+
+The optional SELL adapter exposes a fixed rank-two FP16 or FP32 matrix to
+Python `torch.mm` and native C++ `A.mm`. It computes the gradient for dense
+weights and can stage an in-memory sequence of matrices into a bounded CUDA
+arena. V100 tests cover saved tensors after arena reuse and the installed
+wheel and LibTorch consumer. On the synthetic training fixture serial SELL
+achieved higher throughput than background staging. [Usage and build](native_data.qmd#torch-sell)
+· [Qualification, timings and memory](../bench/torch_sell/README.md)
+
+Finite pinned SELL sequences can opt into a fixed-budget upload schedule.
+The planner compares future placements using each packet's aligned bytes.
+The CUDA executor releases pinned upload leases after the copy and holds the
+packet's device span through its final reader. Native operations can supply
+legal whole-slice cuts. A V100 test verified logical row output, the gradient
+for an original logical batch, and one SGD update across a selected cut.
+On the 6 MiB Torch fixture, traced input wait fell from 3.93 to 1.58 ms across
+47 handoffs. Warm throughput ranges overlapped. [Scheduled staging qualification](../bench/torch_sell/scheduled_staging.md)
+
 ## Native readers and component ownership
 
 The optional [knowledge component](../components/knowledge/) binds reference

@@ -49,6 +49,9 @@ cellerator_add_native_data_test(
     cellerator_native_data_block_masked_test block_masked
     tests/tensor/block_masked_test.cc Cellerator::block_masked 17)
 cellerator_add_native_data_test(
+    cellerator_tile_access_test tile_access
+    tests/tensor/tile_access_test.cc Cellerator::headers 17)
+cellerator_add_native_data_test(
     celleratorFeatureMajorTilesHostTest feature_major_tiles
     tests/tensor/feature_major_tiles_host_test.cc Cellerator::layout 20)
 cellerator_add_native_data_test(

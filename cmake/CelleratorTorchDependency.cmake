@@ -11,7 +11,7 @@ set(CELLERATOR_LIBTORCH_ROOT "" CACHE PATH
 
 # Prefer the Torch package belonging to the selected Python interpreter when
 # available, so pybind tensor casters and native ATen code share the same ABI.
-if(CELLERATOR_ENABLE_PYTHON)
+if(CELLERATOR_ENABLE_PYTHON OR CELLERATOR_ENABLE_TORCH_SELL_PYTHON)
     find_package(Python COMPONENTS Interpreter REQUIRED)
     execute_process(
         COMMAND "${Python_EXECUTABLE}" -c
@@ -30,7 +30,7 @@ if(CELLERATOR_ENABLE_PYTHON)
                 "${cellerator_torch_python_dir}" REALPATH)
             if(NOT cellerator_torch_requested_dir STREQUAL cellerator_torch_expected_dir)
                 message(FATAL_ERROR
-                    "CELLERATOR_ENABLE_PYTHON requires Torch_DIR to match the selected Python's Torch package. "
+                    "Python Torch bindings require Torch_DIR to match the selected Python's Torch package. "
                     "Python Torch_DIR is '${cellerator_torch_expected_dir}', "
                     "but Torch_DIR is '${cellerator_torch_requested_dir}'.")
             endif()
@@ -73,7 +73,7 @@ foreach(cellerator_torch_cache_var IN ITEMS
     unset(${cellerator_torch_cache_var} CACHE)
 endforeach()
 
-if(CELLERATOR_ENABLE_PYTHON AND cellerator_torch_python_prefix)
+if(cellerator_torch_python_prefix)
     get_filename_component(cellerator_torch_selected_root
         "${cellerator_torch_python_prefix}/../.." REALPATH)
 elseif(Torch_DIR)
@@ -112,8 +112,12 @@ if(CMAKE_CUDA_COMPILER_LOADED
     foreach(cellerator_torch_cuda_arch IN LISTS CMAKE_CUDA_ARCHITECTURES)
         set(cellerator_torch_cuda_arch_digits "${cellerator_torch_cuda_arch}")
         if(cellerator_torch_cuda_arch_digits MATCHES "^([0-9])([0-9])(-real|-virtual)?$")
-            list(APPEND cellerator_torch_arch_entries
-                "${CMAKE_MATCH_1}.${CMAKE_MATCH_2}${CMAKE_MATCH_3}")
+            # Caffe2 accepts dotted versions with an optional +PTX suffix.
+            set(cellerator_torch_arch_entry "${CMAKE_MATCH_1}.${CMAKE_MATCH_2}")
+            if(CMAKE_MATCH_3 STREQUAL "-virtual")
+                string(APPEND cellerator_torch_arch_entry "+PTX")
+            endif()
+            list(APPEND cellerator_torch_arch_entries "${cellerator_torch_arch_entry}")
         else()
             set(cellerator_torch_arch_entries)
             break()
@@ -148,7 +152,7 @@ else()
     set(CELLERATOR_TORCH_LINK_TARGETS ${TORCH_LIBRARIES})
 endif()
 
-if(CELLERATOR_ENABLE_PYTHON AND cellerator_torch_python_prefix)
+if(cellerator_torch_python_prefix)
     set(CELLERATOR_TORCH_LIB_DIR "${cellerator_torch_python_prefix}/../../lib")
     get_filename_component(CELLERATOR_TORCH_LIB_DIR
         "${CELLERATOR_TORCH_LIB_DIR}" REALPATH)
