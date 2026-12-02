@@ -16,7 +16,8 @@
 | CellShard archive and delivery | Independent package pinned at `packages/CellShard` | [CellShard server handoff](cellshard-server-handoff.md) |
 | LibTorch and Python adapters | `src/interop/torch`, `python/bindings`, `python/cellerator/adapters` | [Python bindings](python-bindings.md) and [component ownership](component-ownership.md) |
 | Compiler implementation and language tooling | Texo | [Texo source](https://github.com/tumlinso/Texo) |
-| Reference, experiments and examples | `components/reference`, `examples`, `tests/workloads` and `bench` | [Research and evidence](../experiments_and_history.qmd) |
+| Sparse matrix multiplication reference | [Matrix operations](../../src/ops/matrix/spmm_reference.cc) | [SpMM reference checks](../../tests/math_reference/CMakeLists.txt) |
+| Experiments and examples | `examples`, `tests/workloads` and `bench` | [Research and evidence](../experiments_and_history.qmd) |
 
 A model composes numerical operations and defines biological meaning. Reusable
 preparation preserves that model's support, identities and parameter

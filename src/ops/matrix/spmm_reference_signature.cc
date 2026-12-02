@@ -1,4 +1,4 @@
-#include <Cellerator/reference/operation.hh>
+#include "spmm_reference_operation.hh"
 
 namespace cellerator::layout::projection {
 

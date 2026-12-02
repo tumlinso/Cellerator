@@ -1,5 +1,5 @@
 #include <Cellerator/ops/relation/transpose_backward_candidate.hh>
-#include <Cellerator/reference/referee.hh>
+#include "spmm_reference.hh"
 
 #include <Cellerator/geometry/persistence/execution_image_v2.hh>
 

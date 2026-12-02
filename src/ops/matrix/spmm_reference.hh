@@ -2,14 +2,7 @@
 
 #include <Cellerator/common/real/format_codes.hh>
 #include <Cellerator/common/real/fp16.cuh>
-#include <Cellerator/reference/operation.hh>
-
-#include <cmath>
-#include <cstddef>
-#include <cstdint>
-#include <cstring>
-#include <limits>
-#include <type_traits>
+#include "spmm_reference_operation.hh"
 
 namespace cellerator::layout::projection {
 
@@ -149,7 +142,7 @@ inline referee_status compare_spmm_reference(
     const numerical_tolerance &tolerance,
     numerical_comparison *comparison) noexcept {
     if (candidate.rows != 0u
-        && candidate.columns > std::numeric_limits<u64>::max() / candidate.rows) {
+        && candidate.columns > UINT64_MAX / candidate.rows) {
         return {referee_status_code::overflow,
             "candidate element count overflows"};
     }
@@ -174,28 +167,28 @@ inline referee_status compare_spmm_reference(
                     "candidate value type is unsupported"};
             }
             const double expected = reference_row_major[logical];
-            if (!std::isfinite(expected)) {
+            if (!__builtin_isfinite(expected)) {
                 ++out.non_finite_reference_count;
                 out.within_tolerance = false;
                 continue;
             }
-            if (!std::isfinite(actual)) {
+            if (!__builtin_isfinite(actual)) {
                 ++out.non_finite_candidate_count;
                 out.within_tolerance = false;
                 continue;
             }
-            const double absolute = std::fabs(actual - expected);
+            const double absolute = __builtin_fabs(actual - expected);
             const double relative = absolute
-                / std::fmax(std::fabs(expected), tolerance.relative_floor);
+                / __builtin_fmax(__builtin_fabs(expected), tolerance.relative_floor);
             absolute_sum += absolute;
             squared_sum += static_cast<long double>(absolute) * absolute;
             if (absolute > out.max_absolute_error) {
                 out.max_absolute_error = absolute;
                 out.worst_index = logical;
             }
-            out.max_relative_error = std::fmax(out.max_relative_error, relative);
+            out.max_relative_error = __builtin_fmax(out.max_relative_error, relative);
             if (absolute > tolerance.absolute
-                    + tolerance.relative * std::fabs(expected)) {
+                    + tolerance.relative * __builtin_fabs(expected)) {
                 ++out.mismatch_count;
                 out.within_tolerance = false;
             }
@@ -204,7 +197,7 @@ inline referee_status compare_spmm_reference(
     if (reference_count != 0u) {
         out.mean_absolute_error = static_cast<double>(absolute_sum / reference_count);
         out.root_mean_square_error =
-            std::sqrt(static_cast<double>(squared_sum / reference_count));
+            __builtin_sqrt(static_cast<double>(squared_sum / reference_count));
     }
     *comparison = out;
     if (out.non_finite_reference_count != 0u) {
@@ -237,7 +230,7 @@ inline referee_status digest_logical_dense(
                     "digest value type is unsupported"};
             }
             u64 bits = 0u;
-            std::memcpy(&bits, &value, sizeof(bits));
+            __builtin_memcpy(&bits, &value, sizeof(bits));
             referee_detail::digest_mix(bits, &out);
         }
     }
@@ -251,7 +244,7 @@ constexpr bool same_digest(
     return lhs.low == rhs.low && lhs.high == rhs.high;
 }
 
-static_assert(std::is_trivially_copyable<numerical_comparison>::value,
+static_assert(__is_trivially_copyable(numerical_comparison),
     "numerical comparison must remain report-serializable");
 
 } // namespace cellerator::layout::projection

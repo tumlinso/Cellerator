@@ -14,6 +14,7 @@ namespace rt = cellerator::ops::routing;
 namespace packing = cellerator::geometry::packing;
 namespace mm = cellerator::ops::matrix;
 namespace mem = cellerator::memory;
+namespace tensor = cellerator::tensor;
 namespace gpu = mem::cuda;
 using Tile = mm::MixHalfTile;
 
@@ -273,7 +274,7 @@ void test_routing(int device, const gpu::Stream& stream) {
     check_run(false,visited_sentinel,{0,0,0},{0,0,0},false,0);
 }
 
-void test_contiguous_route(int device, const gpu::Stream& stream) {
+void test_prepared_route(int device, const gpu::Stream& stream) {
     constexpr uint32_t genes = width + 1, tiles = 2, budget = 2;
     std::array<rt::TileMembers, tiles> members{};
     for (unsigned r = 0; r < width; ++r) {
@@ -283,7 +284,7 @@ void test_contiguous_route(int device, const gpu::Stream& stream) {
     members[1].gene[0] = 0;
     std::array<rt::TileMenu, tiles> menus{};
     edge(menus[0], 1, 0, 1);
-    std::array<__half, genes*width> features{};
+    std::array<__half, genes*width + 1> features{};
     for (uint32_t g = 0; g < genes; ++g)
         for (unsigned c = 0; c < width; ++c)
             features[g*width + c] = __float2half_rn(float(g + c));
@@ -296,6 +297,8 @@ void test_contiguous_route(int device, const gpu::Stream& stream) {
 
     DeviceArray<rt::TileMembers, tiles> members_gpu(device);
     DeviceArray<rt::TileMenu, tiles> menus_gpu(device);
+    DeviceArray<tensor::TileOperandRows, tiles> maps_gpu(device);
+    DeviceArray<uint32_t, tiles*width> row_slots_gpu(device);
     DeviceArray<__half, features.size()> features_gpu(device);
     DeviceArray<uint8_t, genes> observed_gpu(device);
     DeviceArray<Tile, tiles> left_gpu(device), right_gpu(device);
@@ -316,20 +319,58 @@ void test_contiguous_route(int device, const gpu::Stream& stream) {
     const rt::TileRouteCudaExperts experts{left_gpu.read(), right_gpu.read()};
     const rt::TileRouteCudaStorage outputs{
         visited_gpu.write(), counts_gpu.write(), candidates_gpu.write(), states_gpu.write()};
+    std::array<tensor::TileOperandRows, tiles> maps{};
+    std::array<uint32_t, tiles*width> row_slots{};
+    const rt::TileRoutePreparedRows prepared{maps_gpu.read(), row_slots_gpu.read()};
+    const auto publish_maps = [&] {
+        for (uint32_t t = 0; t < tiles; ++t) {
+            tensor::TileRowMap rows;
+            check(tensor::prepare_tile_rows(members[t].gene, width, 0, genes, &rows),
+                "prepare ordered rows");
+            maps[t] = {rows.rows ? t*width : tensor::no_tile_row, rows.first_row};
+            if (rows.rows)
+                for (unsigned r = 0; r < width; ++r) row_slots[t*width + r] = rows.rows[r];
+        }
+        check(tensor::validate_tile_maps(maps.data(), maps.size(), row_slots.data(),
+            row_slots.size(), genes), "validate relocatable maps before publishing");
+        maps_gpu.upload(maps, stream);
+        row_slots_gpu.upload(row_slots, stream);
+    };
+    publish_maps();
+    check(maps[0].row_offset == tensor::no_tile_row && maps[0].first_row == 1
+        && maps[1].row_offset == width, "fixture did not prepare direct and indexed maps");
 
-    const auto run = [&](bool masked) {
-        gpu::check(rt::enqueue_tile_routes(input, experts, budget, 0.5f, outputs, stream.get()),
-            "route contiguous or indexed operand");
+    check(rt::enqueue_tile_routes(input, prepared, experts, budget, 0, outputs, stream.get())
+        == cudaErrorInvalidValue, "accepted both legacy and prepared rows");
+    auto short_maps = prepared;
+    --short_maps.maps.count;
+    auto no_members = input;
+    no_members.members = {};
+    check(rt::enqueue_tile_routes(no_members, short_maps, experts, budget, 0, outputs, stream.get())
+        == cudaErrorInvalidValue, "accepted mismatched prepared map and menu counts");
+
+    const auto run = [&](bool use_prepared, bool malformed_span = false) {
+        if (use_prepared) {
+            auto prepared_input = input;
+            prepared_input.members = {};
+            gpu::check(rt::enqueue_tile_routes(prepared_input, prepared, experts, budget, 0.5f,
+                outputs, stream.get()), "route a prepared operand");
+        } else {
+            gpu::check(rt::enqueue_tile_routes(input, experts, budget, 0.5f, outputs, stream.get()),
+                "route a legacy operand");
+        }
+        const bool masked = input.observed.count != 0;
+        const bool opens = !masked && !malformed_span;
         const auto counts = counts_gpu.download(stream);
-        check(counts[0].opened == (masked ? 1u : 2u) && counts[0].scored == 1,
+        check(counts[0].opened == (opens ? 2u : 1u) && counts[0].scored == 1,
             "direct and gathered operands changed gate semantics");
         const auto visited = visited_gpu.download(stream);
-        check(visited[0] == 0 && (masked || visited[1] == 1), "wrong route for full-width operand");
+        check(visited[0] == 0 && (!opens || visited[1] == 1), "wrong route for full-width operand");
         const auto actual = states_gpu.download(stream);
         Tile expected = filled(0);
         for (unsigned r = 0; r < width; ++r) {
             const uint32_t g = members[0].gene[r];
-            if (g >= genes || (masked && !observed[g])) continue;
+            if (malformed_span || g >= genes || (masked && !observed[g])) continue;
             set(expected, r, 0, float(g + 1));
             set(expected, r, 1, float(g));
             for (unsigned c = 2; c < width; ++c) set(expected, r, c, float(g + c));
@@ -337,13 +378,25 @@ void test_contiguous_route(int device, const gpu::Stream& stream) {
         check_tile(actual[0], expected);
     };
 
-    run(false);
+    run(true);
     input.observed = observed_gpu.read();
     run(true);
     input.observed = {};
     members[0].gene[1] = members[0].gene[0];
+    members[0].gene[2] = rt::no_tile_gene;
+    publish_maps();
+    check(maps[0].row_offset == 0, "repeated row was encoded as a contiguous operand");
+    run(true);
+    for (size_t i = features.size() - 1; i; --i) features[i] = features[i - 1];
+    features_gpu.upload(features, stream);
+    ++input.features.data;
+    --input.features.count;
+    run(true);
+    maps[0].row_offset = width + 1;
+    maps_gpu.upload(maps, stream);
+    run(true, true);
+
     members[0].gene[2] = genes;
-    members[0].gene[3] = rt::no_tile_gene;
     members_gpu.upload(members, stream);
     run(false);
 }
@@ -482,7 +535,7 @@ int main() try {
     const gpu::DeviceGuard guard(device);
     const gpu::Stream stream(device);
     test_routing(device,stream);
-    test_contiguous_route(device,stream);
+    test_prepared_route(device,stream);
     test_learned_route(device,stream);
     return 0;
 } catch (const std::exception& e) {

@@ -1,5 +1,6 @@
 #include <Cellerator/ops/routing/tile_router_cuda.cuh>
 #include <Cellerator/ops/matrix/tile_mix_cuda.cuh>
+#include <Cellerator/tensor/tile_access_cuda.cuh>
 #include <float.h>
 
 namespace cellerator::ops::routing {
@@ -88,14 +89,14 @@ __global__ void empty_routes(TileRouteCounts *counts, uint32_t cell_count) {
     if (cell < cell_count) counts[cell] = {};
 }
 
-template<bool Mix>
-__global__ void route_cells(TileRouteCudaInput input, TileRouteCudaExperts experts,
-    uint32_t budget, float min_gain, TileRouteCudaStorage storage) {
+template<bool Mix, bool Prepared>
+__global__ void route_cells(TileRouteCudaInput input, TileRoutePreparedRows prepared,
+    TileRouteCudaExperts experts, uint32_t budget, float min_gain, TileRouteCudaStorage storage) {
     const unsigned warp = threadIdx.x/warp_size, lane = threadIdx.x%warp_size;
     const size_t cell = size_t(blockIdx.x)*warps + warp;
     if (cell >= input.cell_count) return;
 
-    const uint32_t tile_count = uint32_t(input.members.count);
+    const uint32_t tile_count = uint32_t(input.menus.count);
     const uint32_t *seeds = input.seeds.data + cell*input.seed_stride;
     const size_t output_base = cell*budget;
     uint32_t *visited = storage.visited.data + output_base;
@@ -135,22 +136,17 @@ __global__ void route_cells(TileRouteCudaInput input, TileRouteCudaExperts exper
         }
         tile = __shfl_sync(warp_mask, tile, 0);
         if (tile == no_tile_gene) break;
-        const tensor::TileRowMap rows{input.members.data[tile].gene, 0};
+        tensor::TileRowMap rows{nullptr, input.gene_count};
+        if constexpr (Prepared)
+            tensor::bind_tile_rows(prepared.maps.data[tile], prepared.row_slots.data,
+                                   prepared.row_slots.count, &rows);
+        else rows = {input.members.data[tile].gene, 0};
+
         const __half *state = nullptr;
-        if constexpr (Mix) {
-            if (features.channel_count == width && !features.observed) {
-                const uint32_t first = rows.rows[0];
-                const __half *direct = tensor::tile_direct_operand(features, {nullptr, first}, 0);
-                if (direct) {
-                    const bool ordered = lane >= width
-                        || tensor::tile_row_matches_contiguous(rows, lane, first, features.row_count);
-                    if (__all_sync(warp_mask, ordered)) state = direct;
-                }
-            }
-        }
+        if constexpr (Mix && Prepared) state = tensor::tile_direct_operand(features, rows, 0);
         // Raw gates can read a state repeatedly. Keep its gathered rows in shared memory.
         if (!state) {
-            tensor::tile_load_operand(features, rows, 0, gathered, lane, warp_size);
+            tensor::tile_load_operand_warp<!Prepared>(features, rows, 0, gathered, lane);
             __syncwarp();
             state = gathered;
         }
@@ -196,10 +192,10 @@ __global__ void route_cells(TileRouteCudaInput input, TileRouteCudaExperts exper
     if (lane == 0) storage.counts.data[cell] = {opened, scored};
 }
 
-} // namespace
-
-cudaError_t enqueue_tile_routes(TileRouteCudaInput input, TileRouteCudaExperts experts,
-    uint32_t budget, float min_gain, TileRouteCudaStorage storage, cudaStream_t stream) noexcept {
+template<bool Prepared>
+cudaError_t enqueue_routes(TileRouteCudaInput input, TileRoutePreparedRows prepared,
+    TileRouteCudaExperts experts, uint32_t budget, float min_gain,
+    TileRouteCudaStorage storage, cudaStream_t stream) noexcept {
     if (!(min_gain >= -FLT_MAX && min_gain <= FLT_MAX) || input.seed_count > budget)
         return cudaErrorInvalidValue;
     if (!input.cell_count) return cudaSuccess;
@@ -216,7 +212,7 @@ cudaError_t enqueue_tile_routes(TileRouteCudaInput input, TileRouteCudaExperts e
         return cudaPeekAtLastError();
     }
 
-    const size_t tiles = input.members.count;
+    const size_t tiles = Prepared ? prepared.maps.count : input.members.count;
     const bool mixed = experts.left.count != 0;
     if (tiles > UINT32_MAX || input.menus.count != tiles || input.seed_count > tiles
         || !input.channel_count || input.channel_count > width
@@ -229,9 +225,13 @@ cudaError_t enqueue_tile_routes(TileRouteCudaInput input, TileRouteCudaExperts e
         || !product(input.cell_count - 1, input.seed_stride, seed_prefix)
         || seed_prefix > SIZE_MAX - input.seed_count) return cudaErrorInvalidValue;
 
-    ByteRange reads[7] = {};
-    if (!used_range(input.members, tiles, device, reads[0])
-        || !used_range(input.menus, tiles, device, reads[1])
+    ByteRange reads[8] = {};
+    if constexpr (Prepared) {
+        if (!used_range(prepared.maps, tiles, device, reads[0])
+            || !used_range(prepared.row_slots, prepared.row_slots.count, device, reads[7]))
+            return cudaErrorInvalidValue;
+    } else if (!used_range(input.members, tiles, device, reads[0])) return cudaErrorInvalidValue;
+    if (!used_range(input.menus, tiles, device, reads[1])
         || !used_range(input.features, features, device, reads[2])
         || !used_range(input.observed, input.observed.count ? genes : 0, device, reads[3])
         || !used_range(input.seeds, seed_prefix + input.seed_count, device, reads[4])
@@ -248,10 +248,26 @@ cudaError_t enqueue_tile_routes(TileRouteCudaInput input, TileRouteCudaExperts e
 
     const unsigned blocks = unsigned((size_t(input.cell_count) + warps - 1)/warps);
     if (mixed)
-        route_cells<true><<<blocks, warps*warp_size, 0, stream>>>(input, experts, budget, min_gain, storage);
+        route_cells<true, Prepared><<<blocks, warps*warp_size, 0, stream>>>(
+            input, prepared, experts, budget, min_gain, storage);
     else
-        route_cells<false><<<blocks, warps*warp_size, 0, stream>>>(input, experts, budget, min_gain, storage);
+        route_cells<false, Prepared><<<blocks, warps*warp_size, 0, stream>>>(
+            input, prepared, experts, budget, min_gain, storage);
     return cudaPeekAtLastError();
+}
+
+} // namespace
+
+cudaError_t enqueue_tile_routes(TileRouteCudaInput input, TileRouteCudaExperts experts,
+    uint32_t budget, float min_gain, TileRouteCudaStorage storage, cudaStream_t stream) noexcept {
+    return enqueue_routes<false>(input, {}, experts, budget, min_gain, storage, stream);
+}
+
+cudaError_t enqueue_tile_routes(TileRouteCudaInput input, TileRoutePreparedRows prepared,
+    TileRouteCudaExperts experts, uint32_t budget, float min_gain,
+    TileRouteCudaStorage storage, cudaStream_t stream) noexcept {
+    if (input.members.count) return cudaErrorInvalidValue;
+    return enqueue_routes<true>(input, prepared, experts, budget, min_gain, storage, stream);
 }
 
 } // namespace cellerator::ops::routing

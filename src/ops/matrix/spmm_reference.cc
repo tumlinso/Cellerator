@@ -1,10 +1,5 @@
-#include <Cellerator/reference/referee.hh>
+#include "spmm_reference.hh"
 #include <Cellerator/common/real/fp16.cuh>
-
-#include <algorithm>
-#include <cmath>
-#include <cstring>
-#include <limits>
 
 namespace cellerator::layout::projection {
 
@@ -42,12 +37,12 @@ bool decode_scalar(const scalar_value &scalar, double *out) noexcept {
     if (out == nullptr) return false;
     if (scalar.type_code == static_cast<u32>(real::value_f32)) {
         float value = 0.0f;
-        std::memcpy(&value, &scalar.bits, sizeof(value));
+        __builtin_memcpy(&value, &scalar.bits, sizeof(value));
         *out = value;
         return true;
     }
     if (scalar.type_code == static_cast<u32>(real::value_f64)) {
-        std::memcpy(out, &scalar.bits, sizeof(*out));
+        __builtin_memcpy(out, &scalar.bits, sizeof(*out));
         return true;
     }
     return false;
@@ -81,16 +76,16 @@ bool bias_epilogue(epilogue_kind kind) noexcept {
 double apply_epilogue(double value, double bias, epilogue_kind kind) noexcept {
     if (bias_epilogue(kind)) value += bias;
     if (kind == epilogue_kind::relu || kind == epilogue_kind::bias_relu) {
-        return std::fmax(value, 0.0);
+        return __builtin_fmax(value, 0.0);
     }
     if (kind == epilogue_kind::gelu_exact_erf
         || kind == epilogue_kind::bias_gelu_exact_erf) {
-        return 0.5 * value * (1.0 + std::erf(value * 0.7071067811865475244));
+        return 0.5 * value * (1.0 + __builtin_erf(value * 0.7071067811865475244));
     }
     if (kind == epilogue_kind::gelu_tanh_approximate
         || kind == epilogue_kind::bias_gelu_tanh_approximate) {
         return 0.5 * value
-            * (1.0 + std::tanh(0.7978845608028653559
+            * (1.0 + __builtin_tanh(0.7978845608028653559
                 * (value + 0.044715 * value * value * value)));
     }
     return value;
@@ -111,7 +106,7 @@ referee_status build_spmm_reference(
         return fail(referee_status_code::invalid_argument, validation.message);
     }
     if (request.m != 0u
-        && request.n > std::numeric_limits<u64>::max() / request.m) {
+        && request.n > UINT64_MAX / request.m) {
         return fail(referee_status_code::overflow, "reference element count overflows");
     }
     const u64 output_count = request.m * request.n;
@@ -243,7 +238,7 @@ referee_status build_spmm_reference(
             }
             double &value = reference[row * request.n + column];
             value = apply_epilogue(value, bias_value, request.epilogue.kind);
-            if (!std::isfinite(value)) {
+            if (!__builtin_isfinite(value)) {
                 return fail(referee_status_code::non_finite_reference,
                     "reference result contains a non-finite value");
             }

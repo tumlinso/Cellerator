@@ -1,4 +1,16 @@
 get_filename_component(_ce_ops_root "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)
+
+# Independent host reference linked by tests and benchmarks.
+add_library(cellerator_spmm_reference STATIC EXCLUDE_FROM_ALL
+    spmm_reference.cc spmm_reference_operation.cc spmm_reference_signature.cc)
+target_include_directories(cellerator_spmm_reference PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(cellerator_spmm_reference PUBLIC Cellerator::headers)
+target_compile_definitions(cellerator_spmm_reference PUBLIC
+    CELLERATOR_ENABLE_CUDA=$<BOOL:${CELLERATOR_HAS_CUDA}>)
+if(CELLERATOR_HAS_CUDA)
+    target_link_libraries(cellerator_spmm_reference PUBLIC CUDA::cudart)
+endif()
+
 add_library(cellerator_op_matrix_patch STATIC patch.cc patch_provider.cc)
 add_library(Cellerator::matrix_patch ALIAS cellerator_op_matrix_patch)
 target_include_directories(cellerator_op_matrix_patch PUBLIC

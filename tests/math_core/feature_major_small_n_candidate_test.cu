@@ -1,7 +1,7 @@
 #include <Cellerator/ops/relation/csr_fallback_candidate.hh>
 #include <Cellerator/ops/relation/feature_major_small_n_candidate.hh>
 #include <Cellerator/ops/relation/row_masked_n1_candidate.hh>
-#include <Cellerator/reference/referee.hh>
+#include "spmm_reference.hh"
 #include <Cellerator/execution/planning/operation_planning.hh>
 
 #include <Cellerator/geometry/persistence/execution_image_v2.hh>

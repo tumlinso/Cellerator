@@ -36,9 +36,10 @@ ctest --test-dir build/host-consumer --output-on-failure
 ```
 
 Expect `cell_consumer_event_forward` and `cell_consumer_multimodal` to pass.
-For independent reference arithmetic and physical projection, the
-[installed reference consumer](../tests/package/reference_consumer/CMakeLists.txt)
-requests `spmm_reference` and `physical_projection` by component name.
+The [installed projection consumer](../tests/package/projection_consumer/CMakeLists.txt)
+requests `physical_projection` by component name.
+The [SpMM reference checks](../tests/math_reference/CMakeLists.txt) run from
+the source build.
 
 ## Choose a component
 

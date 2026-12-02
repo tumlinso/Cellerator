@@ -29,10 +29,12 @@ cudaError_t enqueue_tile_operands(TileOperandSource source, TileOperandList list
 
 // Add the FP32 tile gradients [request][lane][channel within block] into a
 // tight FP32 [cell][canonical row][channel] output. The mask, row tables,
-// active requests, and shape must match forward. Aliases and duplicate rows
-// accumulate. Inputs and outputs are disjoint. The caller initializes the
-// gradient, and inactive entries are untouched. Concurrent contributions
-// use atomic addition, so their FP32 rounding order can vary between runs.
+// active requests, and shape must match forward. Primal values are ignored.
+// Each active tile gradient must be initialized, with zero for unused inputs.
+// The caller initializes state_gradient. Aliases and duplicate rows accumulate.
+// Padding, missing rows, malformed requests, and inactive entries add nothing.
+// The gradient output is disjoint from all inputs. FP32 atomic summation can
+// vary in rounding order between runs.
 cudaError_t enqueue_tile_operand_adjoint(TileOperandSource source, TileOperandList list,
     memory::const_array_view<float> tile_gradient, memory::array_view<float> state_gradient,
     cudaStream_t stream) noexcept;

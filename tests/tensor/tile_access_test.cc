@@ -127,7 +127,42 @@ static void check_overlap() {
     CHECK(left == 101 && left == right);
 }
 
+static void check_relocatable_maps() {
+    constexpr unsigned width = tensor::tile_width;
+    uint32_t rows[width + 1];
+    for (uint32_t &row : rows) row = tensor::no_tile_row;
+    rows[0] = 2;
+    rows[1] = 2;
+    rows[width] = 1;
+    constexpr tensor::TileOperandRows records[]{{0, 0}, {1, 0}, {0, 0}, {UINT32_MAX, 3}};
+    CHECK(tensor::validate_tile_maps(records, 4, rows, width + 1, 3));
+    CHECK(!tensor::validate_tile_maps(records, 4, rows, width, 3));
+    CHECK(!tensor::validate_tile_maps(records, 4, rows, SIZE_MAX, 3));
+    CHECK(!tensor::validate_tile_maps(records, SIZE_MAX, rows, width + 1, 3));
+    CHECK(!tensor::validate_tile_maps(nullptr, 1, rows, width + 1, 3));
+    CHECK(!tensor::validate_tile_maps(nullptr, 0, nullptr, 1, 3));
+    CHECK(tensor::validate_tile_maps(nullptr, 0, nullptr, 0, 0));
+    CHECK(tensor::validate_tile_maps(records + 3, 1, nullptr, 0, 3));
+    CHECK(!tensor::validate_tile_maps(records + 3, 1, nullptr, 0, 2));
+    rows[width] = 3;
+    CHECK(!tensor::validate_tile_maps(records, 4, rows, width + 1, 3));
+    CHECK(tensor::validate_tile_maps(records, 1, rows, width + 1, 3));
+
+    tensor::TileRowMap bound;
+    CHECK(tensor::bind_tile_rows(records[1], rows, width + 1, &bound));
+    CHECK(bound.rows == rows + 1 && tensor::tile_row_slot(bound, 0, 3) == 2);
+    CHECK(!tensor::bind_tile_rows(records[1], rows, width, &bound));
+    CHECK(!tensor::bind_tile_rows(records[1], rows, SIZE_MAX, &bound));
+    CHECK(!tensor::bind_tile_rows({UINT32_MAX - 1, 0}, rows, width + 1, &bound));
+    CHECK(!tensor::bind_tile_rows(records[1], nullptr, width + 1, &bound));
+    CHECK(!tensor::bind_tile_rows(records[1], rows, width + 1, nullptr));
+    CHECK(bound.rows == rows + 1);
+    CHECK(tensor::bind_tile_rows(records[3], nullptr, 0, &bound));
+    CHECK(!bound.rows && tensor::tile_row_slot(bound, 0, 3) == tensor::no_tile_row);
+}
+
 int main() {
     check_direct();
     check_overlap();
+    check_relocatable_maps();
 }

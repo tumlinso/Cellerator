@@ -14,7 +14,7 @@ under `include/Cellerator/`.
 - Layout owns projection construction, operand packing, format conversion, and
   physical order. Geometry owns sampled support and grouping. Preserve logical
   identity when realizing a layout.
-- Independent numerical references live under `components/reference/`.
+- The [independent SpMM reference](../../ops/matrix/spmm_reference.cc) belongs to matrix operations.
 
 See [the source layout guide](../../../docs/development/source-layout-cleanup.md)
 and [layout and execution](../../../docs/layout_execution.qmd). The CP-Math v1

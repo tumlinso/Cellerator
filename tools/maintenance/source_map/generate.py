@@ -67,7 +67,7 @@ COMPATIBILITY_RETIREMENTS = {
     'include/Cellerator/compute/gene_support_bitset.hh': 'include/Cellerator/geometry/discovery/gene_support_bitset.hh',
     'include/Cellerator/compute/math/native_tile_view.hh': 'include/Cellerator/layout/projection/native_tile_view.hh',
     'include/Cellerator/compute/math/native_training_slice.hh': 'include/Cellerator/compute/training/native_training_slice.hh',
-    'include/Cellerator/compute/math/operation.hh': 'components/reference/include/Cellerator/reference/operation.hh',
+    'include/Cellerator/compute/math/operation.hh': 'src/ops/matrix/spmm_reference_operation.hh',
     'include/Cellerator/compute/math/operation_core/builtin_catalog.hh': 'include/Cellerator/compute/operation/builtin_catalog.hh',
     'include/Cellerator/compute/math/operation_core/csr_fallback_candidate.hh': 'include/Cellerator/ops/relation/csr_fallback_candidate.hh',
     'include/Cellerator/compute/math/operation_core/cusparse_csr_candidate.hh': 'include/Cellerator/compute/candidate/cusparse_csr_candidate.hh',
@@ -78,7 +78,7 @@ COMPATIBILITY_RETIREMENTS = {
     'include/Cellerator/compute/math/operation_core/transpose_backward_candidate.hh': 'include/Cellerator/compute/candidate/transpose_backward_candidate.hh',
     'include/Cellerator/compute/math/packed_dense_operand.hh': 'include/Cellerator/layout/projection/packed_dense_operand.hh',
     'include/Cellerator/compute/math/physical_bell.hh': 'include/Cellerator/layout/projection/bell.hh',
-    'include/Cellerator/compute/math/referee.hh': 'components/reference/include/Cellerator/reference/referee.hh',
+    'include/Cellerator/compute/math/referee.hh': 'src/ops/matrix/spmm_reference.hh',
     'include/Cellerator/compute/math/tensor_core/v100_dense_fragment_candidate.hh': 'include/Cellerator/compute/candidate/tensor_core/v100_dense_fragment_candidate.hh',
     'include/Cellerator/compute/math/tensor_core/v100_dense_fragment_plan.hh': 'include/Cellerator/compute/candidate/tensor_core/v100_dense_fragment_plan.hh',
     'include/Cellerator/compute/matrix/convert/transpose.cuh': 'include/Cellerator/layout/conversion/compressed.cuh',
@@ -205,8 +205,8 @@ def classify(p):
         entry = next((entry for entry in entries if entry['original_path'] == p), {})
         owner = entry.get('canonical_path', archive)
         return ('retired compatibility source or forwarding header', owner, 'use the canonical owner where retained; recover exact historical bytes from planning/archive/docs/history/compat', 'record_retired_compatibility_source', 'retired path; historical evidence does not qualify the migrated owner', 'canonical numerical reference and projection consumers', 'archive manifest and migrated consumer checks', archive)
-    if p.startswith('components/reference/'):
-        return ('independent SpMM numerical reference and request validation', 'Cellerator::spmm_reference in components/reference/CMakeLists.txt', 'retain a shared oracle for numerical validation', 'retain_numerical_reference_owner', 'host reference and installed package', 'candidate tests, numerical validation and benchmark reporting', 'cpMathOperationContractTest, cpMathRefereeFoundationTest and the installed reference consumer', 'preserve numerical signatures, precision, transpose and epilogue meanings')
+    if p.startswith('src/ops/matrix/spmm_reference'):
+        return ('independent SpMM numerical reference and request validation', 'cellerator_spmm_reference in src/ops/matrix/CMakeLists.txt', 'retain a shared oracle for numerical validation', 'retain_numerical_reference_owner', 'internal host reference', 'candidate tests, numerical validation and benchmark reporting', 'cpMathOperationContractTest and cpMathRefereeFoundationTest', 'preserve numerical signatures, precision, transpose and epilogue meanings')
     if p.startswith(('src/layout/conversion/', 'include/Cellerator/layout/conversion/')):
         return ('CUDA compressed conversion and bucket transforms', 'Cellerator::compute_matrix_convert in src/layout/conversion/CMakeLists.txt', 'materialize reordered or converted sparse arrays in supplied storage', 'retain_layout_conversion', 'CUDA implementation and detached component callers', 'native sparse conversion and CellShard callers', 'coreSparseLayoutRuntimeTest', 'preserve index widths, order maps and caller stream semantics')
     if p in {'src/layout/projection/CMakeLists.txt', 'src/layout/projection/csr.cc', 'src/layout/projection/native_tile_view.cc', 'src/layout/projection/bell.cc', 'src/layout/projection/bell_candidates.cc', 'src/layout/projection/packed_dense_operand.cu', 'include/Cellerator/layout/projection/bell.hh', 'include/Cellerator/layout/projection/packed_dense_operand.hh', 'include/Cellerator/layout/projection/dense_layout.hh', 'include/Cellerator/layout/projection/native_tile_view.hh'}:

@@ -2,6 +2,7 @@
 
 #include <Cellerator/memory/tiled/Tile.hh>
 #include <Cellerator/memory/view.hh>
+#include <Cellerator/tensor/tile_access.hh>
 #include <cuda_fp16.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -19,11 +20,8 @@ static_assert(sizeof(MixHalfTile) == 512);
 struct TileMixJob { uint32_t x, l, r; };
 struct TileCrossPair { uint32_t k, q; };
 
-// Device metadata uses indices so a layout can be rebound to another batch.
-// A row offset addresses sixteen uint32_t entries (UINT32_MAX pads a lane).
-// UINT32_MAX as the offset selects rows first_row + lane instead.
-struct TileOperandRows { uint32_t row_offset, first_row; };
-struct TileOperandRequest { uint32_t cell, map, channel_block; };
+using tensor::TileOperandRows;
+using tensor::TileOperandRequest;
 
 // Strides count half elements. A channel block has up to sixteen channels
 // at unit stride. Values may be row-major or channel-block-major within a

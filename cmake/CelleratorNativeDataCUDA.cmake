@@ -180,6 +180,8 @@ install(EXPORT ${_cellerator_native_data_cuda_export} NAMESPACE Cellerator::
 
 install(FILES "${PROJECT_SOURCE_DIR}/include/Cellerator/ops/matrix/feature_major_tiles.cuh"
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/Cellerator/ops/matrix" COMPONENT NativeDataCUDA)
+install(FILES "${PROJECT_SOURCE_DIR}/include/Cellerator/tensor/tile_access_cuda.cuh"
+    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/Cellerator/tensor" COMPONENT NativeDataCUDA)
 install(FILES
     "${PROJECT_SOURCE_DIR}/include/Cellerator/execution/preparation/readiness/value_readiness.cuh"
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/Cellerator/execution/preparation/readiness"

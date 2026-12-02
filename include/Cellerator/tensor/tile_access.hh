@@ -11,6 +11,11 @@ inline constexpr unsigned tile_elements = tile_width*tile_width;
 inline constexpr unsigned tile_operand_alignment = 32;
 inline constexpr uint32_t no_tile_row = UINT32_MAX;
 
+// Relocatable descriptors index caller-owned tables. The indexed form uses
+// sixteen entries at row_offset. UINT32_MAX selects first_row + lane.
+struct TileOperandRows { uint32_t row_offset, first_row; };
+struct TileOperandRequest { uint32_t cell, map, channel_block; };
+
 // The indexed form borrows sixteen ordered canonical row IDs. Repeats retain
 // their lane positions. A null array denotes a consecutive range that pads
 // on the right at row_count. Retain the indices through all consumers.
@@ -33,6 +38,18 @@ struct TileStateView {
     size_t row_stride = 0;
     size_t block_stride = 0;
 };
+
+namespace tile_access_detail {
+
+template<class T>
+CELLERATOR_HOST_DEVICE CELLERATOR_CUDA_FORCEINLINE bool valid_address_span(
+    const T *data, size_t count) noexcept {
+    const uintptr_t address = uintptr_t(data);
+    return !count || (address && address%alignof(T) == 0 &&
+        count <= (UINTPTR_MAX - address)/sizeof(T));
+}
+
+} // namespace tile_access_detail
 
 CELLERATOR_HOST_DEVICE constexpr unsigned tile_block_channels(uint32_t channel_count,
                                                               unsigned block) noexcept {
@@ -74,12 +91,11 @@ template<class T>
 inline bool valid_tile_state(TileStateView<T> state, size_t value_count,
                              size_t observed_count) noexcept {
     if (state.observed ? observed_count < state.row_count : observed_count != 0) return false;
+    if (!tile_access_detail::valid_address_span(state.observed, observed_count)) return false;
     size_t required;
     if (!tile_state_value_count(state.row_count, state.channel_count, state.row_stride,
                                 state.block_stride, &required)) return false;
-    if (!required) return true;
-    return state.values && uintptr_t(state.values)%alignof(T) == 0 &&
-        required <= value_count && value_count <= SIZE_MAX/sizeof(T);
+    return required <= value_count && tile_access_detail::valid_address_span(state.values, value_count);
 }
 
 // Preparation for host-readable metadata. Raw indexed maps must name all
@@ -87,6 +103,7 @@ inline bool valid_tile_state(TileStateView<T> state, size_t value_count,
 // original array or uses the implicit form when its order is consecutive.
 inline bool validate_tile_rows(TileRowMap map, uint32_t row_count) noexcept {
     if (!map.rows) return map.first_row <= row_count;
+    if (!tile_access_detail::valid_address_span(map.rows, tile_width)) return false;
     for (unsigned lane = 0; lane < tile_width; ++lane)
         if (map.rows[lane] != no_tile_row && map.rows[lane] >= row_count) return false;
     return true;
@@ -106,10 +123,46 @@ inline bool prepare_tile_rows(const uint32_t *rows, size_t count, uint32_t first
     return true;
 }
 
+// Bind one descriptor from metadata readable in the caller's placement.
+// Check the index span before offsetting row_slots. Row IDs and the implicit
+// first_row can be checked once with validate_tile_maps. Failure leaves out
+// unchanged. The bound map borrows the row table until its last consumer.
+CELLERATOR_HOST_DEVICE CELLERATOR_CUDA_FORCEINLINE bool bind_tile_rows(
+    TileOperandRows record, const uint32_t *row_slots, size_t row_slot_count,
+    TileRowMap *out) noexcept {
+    if (!out) return false;
+    const size_t offset = record.row_offset;
+    const uint32_t *rows = nullptr;
+    if (record.row_offset != UINT32_MAX) {
+        if (offset > row_slot_count || row_slot_count - offset < tile_width ||
+            !tile_access_detail::valid_address_span(row_slots, row_slot_count)) return false;
+        rows = row_slots + offset;
+    }
+    *out = {rows, record.first_row};
+    return true;
+}
+
+// Validate the relocatable tables in host-readable storage before publishing
+// them. Descriptors may share or overlap row ranges. Row IDs are canonical and
+// an implicit first_row equal to row_count represents an all-padding tile.
+inline bool validate_tile_maps(const TileOperandRows *maps, size_t map_count,
+                               const uint32_t *row_slots, size_t row_slot_count,
+                               uint32_t row_count) noexcept {
+    if (!tile_access_detail::valid_address_span(maps, map_count) ||
+        !tile_access_detail::valid_address_span(row_slots, row_slot_count)) return false;
+    for (size_t i = 0; i < map_count; ++i) {
+        TileRowMap map;
+        if (!bind_tile_rows(maps[i], row_slots, row_slot_count, &map) ||
+            !validate_tile_rows(map, row_count)) return false;
+    }
+    return true;
+}
+
+template<bool Indexed = false>
 CELLERATOR_HOST_DEVICE CELLERATOR_CUDA_FORCEINLINE uint32_t tile_row_slot(
     TileRowMap map, unsigned lane, uint32_t row_count) noexcept {
     if (lane >= tile_width) return no_tile_row;
-    if (map.rows) {
+    if (Indexed || map.rows) {
         const uint32_t row = map.rows[lane];
         return row < row_count ? row : no_tile_row;
     }
@@ -117,21 +170,13 @@ CELLERATOR_HOST_DEVICE CELLERATOR_CUDA_FORCEINLINE uint32_t tile_row_slot(
     return map.first_row + lane;
 }
 
-// A caller can combine these per-lane checks when binding an indexed view at
-// execution time. All sixteen lanes must match to use its implicit equivalent.
-CELLERATOR_HOST_DEVICE CELLERATOR_CUDA_FORCEINLINE bool tile_row_matches_contiguous(
-    TileRowMap map, unsigned lane, uint32_t first_row, uint32_t row_count) noexcept {
-    const uint32_t expected = tile_row_slot({nullptr, first_row}, lane, row_count);
-    return expected != no_tile_row && tile_row_slot(map, lane, row_count) == expected;
-}
-
 // This also gives the canonical destination for an operand's input adjoint.
 // Sum repeated lane contributions at that destination. Padding and unobserved
 // lanes have no destination, and tail columns have no adjoint.
-template<class T>
+template<class T, bool Indexed = false>
 CELLERATOR_HOST_DEVICE CELLERATOR_CUDA_FORCEINLINE uint32_t tile_live_row(
     TileStateView<T> state, TileRowMap map, unsigned lane) noexcept {
-    const uint32_t row = tile_row_slot(map, lane, state.row_count);
+    const uint32_t row = tile_row_slot<Indexed>(map, lane, state.row_count);
     if (row != no_tile_row && state.observed && !state.observed[row]) return no_tile_row;
     return row;
 }
@@ -168,14 +213,15 @@ CELLERATOR_HOST_DEVICE CELLERATOR_CUDA_FORCEINLINE const T *tile_direct_operand(
 // Materialize one 16x16 operand from a validated state into disjoint caller
 // storage. first and step select flat elements for a thread, with step in
 // [1, tile_elements]. Cooperative callers synchronize before consuming dst.
-template<class T>
+// The Indexed specialization requires a non-null ordered row array.
+template<class T, bool Indexed = false>
 CELLERATOR_HOST_DEVICE CELLERATOR_CUDA_FORCEINLINE void tile_load_operand(
     TileStateView<T> state, TileRowMap map, unsigned block, T *dst,
     unsigned first = 0, unsigned step = 1) noexcept {
     const unsigned width = tile_block_channels(state.channel_count, block);
     for (unsigned i = first; i < tile_elements; i += step) {
         const unsigned column = i%tile_width;
-        const uint32_t row = column < width ? tile_live_row(state, map, i/tile_width) : no_tile_row;
+        const uint32_t row = column < width ? tile_live_row<T, Indexed>(state, map, i/tile_width) : no_tile_row;
         dst[i] = row == no_tile_row ? T{}
             : state.values[row*state.row_stride + block*state.block_stride + column];
     }

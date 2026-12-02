@@ -1,8 +1,5 @@
-#include <Cellerator/reference/operation.hh>
+#include "spmm_reference_operation.hh"
 #include <Cellerator/common/real/format_codes.hh>
-
-#include <cstring>
-#include <limits>
 
 namespace cellerator::layout::projection {
 
@@ -81,7 +78,7 @@ scalar_value make_scalar(float value) noexcept {
     scalar_value result;
     result.type_code = static_cast<u32>(real::value_f32);
     static_assert(sizeof(value) <= sizeof(result.bits), "scalar payload is too small");
-    std::memcpy(&result.bits, &value, sizeof(value));
+    __builtin_memcpy(&result.bits, &value, sizeof(value));
     return result;
 }
 
@@ -89,19 +86,19 @@ scalar_value make_scalar(double value) noexcept {
     scalar_value result;
     result.type_code = static_cast<u32>(real::value_f64);
     static_assert(sizeof(value) == sizeof(result.bits), "scalar payload size changed");
-    std::memcpy(&result.bits, &value, sizeof(value));
+    __builtin_memcpy(&result.bits, &value, sizeof(value));
     return result;
 }
 
 bool scalar_is_zero(const scalar_value &value) noexcept {
     if (value.type_code == static_cast<u32>(real::value_f32)) {
         float decoded = 0.0f;
-        std::memcpy(&decoded, &value.bits, sizeof(decoded));
+        __builtin_memcpy(&decoded, &value.bits, sizeof(decoded));
         return decoded == 0.0f;
     }
     if (value.type_code == static_cast<u32>(real::value_f64)) {
         double decoded = 0.0;
-        std::memcpy(&decoded, &value.bits, sizeof(decoded));
+        __builtin_memcpy(&decoded, &value.bits, sizeof(decoded));
         return decoded == 0.0;
     }
     return false;
@@ -128,11 +125,11 @@ request_validation_result validate_spmm_request(const spmm_request &request) noe
             "nonzero sparse_nnz requires nonzero M and K");
     }
     const bool sparse_shape_overflow = request.m != 0u
-        && request.k > std::numeric_limits<u64>::max() / request.m;
+        && request.k > UINT64_MAX / request.m;
     const bool output_shape_overflow = request.m != 0u
-        && request.n > std::numeric_limits<u64>::max() / request.m;
+        && request.n > UINT64_MAX / request.m;
     const bool dense_shape_overflow = request.k != 0u
-        && request.n > std::numeric_limits<u64>::max() / request.k;
+        && request.n > UINT64_MAX / request.k;
     if (sparse_shape_overflow || dense_shape_overflow || output_shape_overflow
         || (!sparse_shape_overflow && request.sparse_nnz > request.m * request.k)) {
         return error(request_validation_code::invalid_shape,

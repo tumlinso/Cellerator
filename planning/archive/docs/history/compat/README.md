@@ -14,10 +14,11 @@ retain their historical claims and dependencies. They are not instructions for
 the current build, current API documentation, or new qualification evidence.
 Restore the recorded source revision to reproduce the original build context.
 
-Current numerical request validation, signatures and independent SpMM referees
-live under `include/Cellerator/math/reference` and `src/math/reference`, linked
-as `Cellerator::spmm_reference`. The retained request schema is a reference
-contract; it does not replace the supported operation or execution APIs.
+At the compatibility retirement, numerical request validation, signatures and
+the independent SpMM reference moved to `include/Cellerator/math/reference`
+and `src/math/reference` and were exported as `Cellerator::spmm_reference`.
+The [contributor routing guide](../../../../../docs/development/routing.md)
+records the current source owner.
 
 Borrowed CSR adaptation, BELL lowering and operand packing belong to
 `include/Cellerator/layout/projection` and `src/layout/projection`. The existing
@@ -34,6 +35,6 @@ test and benchmark owners. Four legacy `compute/math` headers forward to shipped
 canonical headers. The unused execution-plan header is archived here and is no
 longer installed. No current target compiles or links an archived source.
 
-The installed-consumer fixture is
-`tests/package/reference_consumer`. Host checks use `CELLERATOR_ENABLE_CUDA=OFF`;
-device compilation, execution, sanitizers and measurements remain separate.
+The installed-consumer fixture for that migration was
+`tests/package/reference_consumer`. Host checks used `CELLERATOR_ENABLE_CUDA=OFF`.
+Device compilation, execution, sanitizers and measurements were tracked separately.

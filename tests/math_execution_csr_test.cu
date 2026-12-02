@@ -1,5 +1,5 @@
 #include <Cellerator/layout/projection/packed_dense_operand_cuda.hh>
-#include <Cellerator/reference/referee.hh>
+#include "spmm_reference.hh"
 
 #include <cuda_runtime_api.h>
 

@@ -154,7 +154,8 @@ void test_operand_access(int device, const gpu::Stream &stream) {
 
     DeviceArray<__half, values.size()> values_gpu(device);
     DeviceArray<uint8_t, observed.size()> observed_gpu(device);
-    DeviceArray<uint32_t, row_slots.size()> row_slots_gpu(device), count_gpu(device);
+    DeviceArray<uint32_t, row_slots.size()> row_slots_gpu(device);
+    DeviceArray<uint32_t, 1> count_gpu(device);
     DeviceArray<matrix::TileOperandRows, maps.size()> maps_gpu(device);
     DeviceArray<matrix::TileOperandRequest, capacity> requests_gpu(device);
     DeviceArray<HalfTile, capacity> operands_gpu(device);
@@ -162,8 +163,7 @@ void test_operand_access(int device, const gpu::Stream &stream) {
     DeviceArray<TileMixJob, jobs.size()> jobs_gpu(device);
     DeviceArray<TileCrossPair, pairs.size()> pairs_gpu(device);
     DeviceArray<uint32_t, offsets.size()> offsets_gpu(device);
-    // The active-count view holds one entry even with a larger allocation.
-    const std::array<uint32_t, width> live_count{active}, invalid_count{capacity + 1};
+    const std::array<uint32_t, 1> live_count{active}, invalid_count{capacity + 1};
     const HalfTile sentinel = filled(canary);
     std::array<HalfTile, capacity> initial{};
     initial.fill(sentinel);
@@ -181,7 +181,7 @@ void test_operand_access(int device, const gpu::Stream &stream) {
     offsets_gpu.upload(offsets, stream);
     const matrix::TileOperandSource source{values_gpu.read(), observed_gpu.read(), maps_gpu.read(),
         row_slots_gpu.read(), cells, rows, channels, cell_stride, row_stride, channel_block_stride};
-    const matrix::TileOperandList list{requests_gpu.read(), count_gpu.read(1)};
+    const matrix::TileOperandList list{requests_gpu.read(), count_gpu.read()};
 
     require(matrix::enqueue_tile_operands(source, list, operands_gpu.write(capacity - 1), stream.get())
         == cudaErrorInvalidValue, "operand loader accepted a short bank");
@@ -241,17 +241,19 @@ void test_operand_access(int device, const gpu::Stream &stream) {
     DeviceArray<float, canonical_size> gradient_gpu(device);
     upstream_gpu.upload(upstream, stream);
     gradient_gpu.upload(baseline, stream);
-    require(matrix::enqueue_tile_operand_adjoint(source, list, upstream_gpu.read(),
+    auto gradient_source = source;
+    gradient_source.values = {};
+    require(matrix::enqueue_tile_operand_adjoint(gradient_source, list, upstream_gpu.read(),
         gradient_gpu.write(canonical_size - 1), stream.get()) == cudaErrorInvalidValue,
         "operand adjoint accepted short canonical storage");
-    gpu::check(matrix::enqueue_tile_operand_adjoint(source, list, upstream_gpu.read(),
+    gpu::check(matrix::enqueue_tile_operand_adjoint(gradient_source, list, upstream_gpu.read(),
         gradient_gpu.write(), stream.get()), "reduce operand gradients");
     require(gradient_gpu.download(stream) == expected_gradient, "canonical gradient with aliases and masks");
 
     count_gpu.upload(invalid_count, stream);
     gpu::check(matrix::enqueue_tile_operands(source, list, operands_gpu.write(), stream.get()),
         "ignore oversized active operand count");
-    gpu::check(matrix::enqueue_tile_operand_adjoint(source, list, upstream_gpu.read(),
+    gpu::check(matrix::enqueue_tile_operand_adjoint(gradient_source, list, upstream_gpu.read(),
         gradient_gpu.write(), stream.get()), "ignore oversized active adjoint count");
     const auto after_invalid = operands_gpu.download(stream);
     for (unsigned n = 0; n < capacity; ++n)

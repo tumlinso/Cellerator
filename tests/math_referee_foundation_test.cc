@@ -1,4 +1,4 @@
-#include <Cellerator/reference/referee.hh>
+#include "spmm_reference.hh"
 
 #include <bench/math/benchmark_support.hh>
 

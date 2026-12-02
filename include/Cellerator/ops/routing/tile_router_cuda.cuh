@@ -18,6 +18,11 @@ struct TileRouteCudaInput {
     memory::const_array_view<uint32_t> seeds;
 };
 
+struct TileRoutePreparedRows {
+    memory::const_array_view<tensor::TileOperandRows> maps;
+    memory::const_array_view<uint32_t> row_slots;
+};
+
 struct TileRouteCudaExperts {
     memory::const_array_view<matrix::MixHalfTile> left, right;
 };
@@ -39,8 +44,7 @@ struct TileRouteCudaStorage {
 //
 // Experts with both views empty score the gathered tile directly. Supplying
 // both views (one FP16 tile per logical ID) scores the result of L*(X*R),
-// using the existing mixer. An aligned full-width contiguous input without an
-// observation mask is loaded directly. The rank-one gate readout accumulates in FP32.
+// using the existing mixer. The rank-one gate readout accumulates in FP32.
 // Nominate only finite scores strictly above min_gain, using the maximum for
 // repeated destinations. Equal scores favor the lower destination ID.
 //
@@ -58,5 +62,17 @@ struct TileRouteCudaStorage {
 // writes. Keep storage, contents, and the stream valid through completion.
 cudaError_t enqueue_tile_routes(TileRouteCudaInput input, TileRouteCudaExperts experts,
     uint32_t budget, float min_gain, TileRouteCudaStorage storage, cudaStream_t stream) noexcept;
+
+// Prepared layouts supply one relocatable map per logical tile and leave
+// input.members empty. Validate host-readable maps and row slots with
+// tensor::validate_tile_maps before publishing the arrays to the device.
+// An implicit full-width aligned operand can be borrowed by the mixer when
+// the observation mask is absent. Indexed maps always retain their lane order.
+// A malformed map span yields an all-padding operand. The maps and slots
+// reside on the current device and remain immutable through stream completion.
+// Other inputs and outputs follow the contract above.
+cudaError_t enqueue_tile_routes(TileRouteCudaInput input, TileRoutePreparedRows prepared,
+    TileRouteCudaExperts experts, uint32_t budget, float min_gain,
+    TileRouteCudaStorage storage, cudaStream_t stream) noexcept;
 
 } // namespace cellerator::ops::routing

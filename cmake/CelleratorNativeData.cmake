@@ -249,6 +249,7 @@ foreach(_header IN ITEMS
         ops/mechanism/omission.hh
         layout/cell_packing_geometry.hh
         execution/preparation/cell_packing_binding.hh
+        tensor/tile_access.hh
         tensor/block_masked/layout.hh
         tensor/block_masked/view.hh
         tensor/block_masked/row_view.hh

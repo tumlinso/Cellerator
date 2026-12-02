@@ -20,14 +20,16 @@ destination once. Equal scores favor the lower logical tile ID. The caller
 sets the maximum number of visits and provides that many scratch slots.
 [Native route and model types](../../include/Cellerator/ops/routing/tile_router.hh)
 
-`Cellerator::tile_routing_cuda` applies the same policy on Volta. It gathers
+`Cellerator::tile_routing_cuda` applies the same policy on Volta. It reads
 only opened tiles from resident `[cell][gene][channel]` FP16 data, with an
-optional canonical observation mask. It can feed each tile through the
+optional canonical observation mask. Prepared consecutive rows can supply an
+aligned operand directly. Indexed rows use a gather. It can feed each tile through the
 existing two-sided FP16 mixer, then let the mixed state choose the next tile.
 Gate scores accumulate in FP32. Optional saved states are immediately reusable
 16×16 FP16 tiles. Dense input preparation, transfer, and preparing the shared
 menus have separate costs.
-[CUDA entry point](../../include/Cellerator/ops/routing/tile_router_cuda.cuh)
+[CUDA entry point](../../include/Cellerator/ops/routing/tile_router_cuda.cuh) ·
+[Shared feature-by-channel access](tile-access.md)
 
 ## Learning a source tile
 

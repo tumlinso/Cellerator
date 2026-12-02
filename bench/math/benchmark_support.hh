@@ -2,7 +2,7 @@
 
 #include "../benchmark_mutex.hh"
 
-#include <Cellerator/reference/referee.hh>
+#include "spmm_reference.hh"
 
 #if CELLERATOR_ENABLE_CUDA || defined(__CUDACC__)
 #include <cuda_runtime_api.h>
